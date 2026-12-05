@@ -1,0 +1,9 @@
+{
+  "session_id": "11111111-2222-3333-4444-555555555555",
+  "transcript_path": "/Users/tester/.claude/projects/-Users-tester-work-demo/11111111-2222-3333-4444-555555555555.jsonl",
+  "cwd": "/Users/tester/work/demo",
+  "prompt_id": "16a1bf82-5fd9-44b3-bc4b-fd5aa8bea892",
+  "permission_mode": "auto",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "설치 방법을 정리해 줘"
+}
