@@ -254,3 +254,45 @@ def test_read_hook_disabled(cfg_path, brain, log_dir):
     n = write_note(brain / "base" / "a.md", "n-7")
     run_hook("post-tool-use", json.dumps(read_payload(n)), {"SB_DISABLE_HOOKS": "1"}, NOW, cfg_path, log_dir)
     assert not (brain / "usage").exists()
+
+
+# --- session-start ---
+
+def start_payload(**kw):
+    return {**load_fixture("session_start_startup"), **kw}
+
+
+def test_session_start_json(cfg_path, brain, log_dir):
+    from sb.session_start import SB_GUIDE
+    out = json.loads(run_hook("session-start", json.dumps(start_payload()), {}, NOW, cfg_path, log_dir))
+    assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert out["hookSpecificOutput"]["additionalContext"] == SB_GUIDE
+    assert "systemMessage" not in out
+
+
+def test_session_start_system_message(cfg_path, brain, log_dir):
+    brain.rmdir()
+    out = json.loads(run_hook("session-start", json.dumps(start_payload(source="resume")), {}, NOW, cfg_path, log_dir))
+    assert "수집·사용 기록을 건너뜀" in out["systemMessage"]
+
+
+def test_session_start_disabled_still_guides(cfg_path, brain, log_dir):
+    out = json.loads(run_hook("session-start", json.dumps(start_payload()), {"SB_DISABLE_HOOKS": "1"}, NOW, cfg_path, log_dir))
+    assert "수집이 꺼져 있다" in out["hookSpecificOutput"]["additionalContext"]
+
+
+def test_session_start_on_exception_still_guide(cfg_path, brain, log_dir, monkeypatch):
+    import sb.hooks
+    from sb.session_start import SB_GUIDE
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(sb.hooks, "build_context", boom)
+    out = json.loads(run_hook("session-start", json.dumps(start_payload()), {}, NOW, cfg_path, log_dir))
+    assert out["hookSpecificOutput"]["additionalContext"] == SB_GUIDE
+    assert len(errors(log_dir)) == 1
+
+
+def test_session_start_bad_input_still_guide(cfg_path, log_dir):
+    out = json.loads(run_hook("session-start", "{", {}, NOW, cfg_path, log_dir))
+    assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart"

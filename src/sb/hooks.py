@@ -10,6 +10,7 @@ from sb.config import SB_HOME, Config, ConfigError, brain_available, load_config
 from sb.inbox import append_entry, make_entry
 from sb.textclean import clean_obj, clean_text
 from sb.usage import record_read
+from sb.session_start import SB_GUIDE, build_context
 
 ERROR_LOG_NAME = "hook-errors.log"
 
@@ -117,8 +118,36 @@ _COLLECTORS = {
 }
 
 
+def _session_start_output(context: str, warnings: list) -> str:
+    out: dict = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
+    if warnings:
+        out["systemMessage"] = "\n".join(warnings)
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _session_start(stdin_text: str, env: Mapping[str, str], now: datetime,
+                   config_path: Path, log_dir: Path) -> str:
+    """안내는 어떤 경우에도 나간다 (D24, D72)."""
+    try:
+        payload = json.loads(stdin_text)
+        if not isinstance(payload, dict):
+            raise ValueError("hook 입력이 JSON 객체가 아님")
+        cwd = payload.get("cwd") or ""
+        try:
+            cfg = load_config(config_path)
+        except ConfigError:
+            cfg = None
+        context, warnings = build_context(cfg, Path(cwd) if cwd else None, collection_disabled(env, cwd))
+        return _session_start_output(context, warnings)
+    except Exception as e:
+        _log_error(Path(log_dir), now, "session-start", e)
+        return _session_start_output(SB_GUIDE, [])
+
+
 def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
              config_path: Path, log_dir: Path) -> str:
+    if event == "session-start":
+        return _session_start(stdin_text, env, now, config_path, log_dir)
     try:
         payload = json.loads(stdin_text)
         if not isinstance(payload, dict):
