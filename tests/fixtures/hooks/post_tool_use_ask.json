@@ -2,7 +2,7 @@
   "session_id": "11111111-2222-3333-4444-555555555555",
   "transcript_path": "/Users/tester/.claude/projects/-Users-tester-work-demo/11111111-2222-3333-4444-555555555555.jsonl",
   "cwd": "/Users/tester/work/demo",
-  "scratchpad_dir": "/private/tmp/claude-501/s/973930289616/scratchpad",
+  "scratchpad_dir": "/private/tmp/tester/scratchpad",
   "prompt_id": "cdb80f55-9c14-4e9c-9a40-af76a7603cdc",
   "permission_mode": "auto",
   "effort": {

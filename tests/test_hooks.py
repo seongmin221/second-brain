@@ -114,3 +114,107 @@ def test_bad_session_id_not_written(cfg_path, brain, log_dir):
 def test_unknown_event_returns_empty(cfg_path, brain, log_dir):
     assert run_hook("nope", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
     assert not inbox(brain).exists()
+
+
+# --- stop ---
+
+def stop_payload(**kw):
+    return {**load_fixture("stop"), **kw}
+
+
+def test_stop_records_last_message(cfg_path, brain, log_dir):
+    p = stop_payload(last_assistant_message="결론은 A다.\n```py\nx=1\n```\nsk-ant-" + "k" * 30)
+    assert run_hook("stop", json.dumps(p), {}, NOW, cfg_path, log_dir) == ""
+    e = read_lines(inbox(brain))[-1]
+    assert e["kind"] == "assistant" and e["source"] == "hook"
+    assert e["text"] == "결론은 A다.\n[코드 1줄 생략]\n[REDACTED]"
+
+
+@pytest.mark.parametrize("msg", ["", "   ", None])
+def test_stop_empty_message_skipped(cfg_path, brain, log_dir, msg):
+    p = stop_payload(last_assistant_message=msg)
+    run_hook("stop", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    assert not inbox(brain).exists() and errors(log_dir) == []
+
+
+def test_stop_missing_field_skipped(cfg_path, brain, log_dir):
+    p = stop_payload()
+    del p["last_assistant_message"]
+    run_hook("stop", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    assert not inbox(brain).exists()
+
+
+def test_stop_disabled_by_env(cfg_path, brain, log_dir):
+    run_hook("stop", json.dumps(stop_payload()), {"SB_DISABLE_HOOKS": "1"}, NOW, cfg_path, log_dir)
+    assert not inbox(brain).exists()
+
+
+# --- post-tool-use: AskUserQuestion ---
+
+def ask_payload():
+    return load_fixture("post_tool_use_ask")
+
+
+def test_ask_user_question_recorded(cfg_path, brain, log_dir):
+    assert run_hook("post-tool-use", json.dumps(ask_payload()), {}, NOW, cfg_path, log_dir) == ""
+    e = read_lines(inbox(brain))[-1]
+    assert e["kind"] == "qa"
+    assert e["items"] == [{"question": "오늘 점심으로 어떤 걸 먹고 싶으세요?", "header": "점심 메뉴",
+                           "options": ["한식", "양식"], "multi": False, "answer": "한식"}]
+    assert "raw_response" not in e
+
+
+def test_ask_multi_select(cfg_path, brain, log_dir):
+    p = ask_payload()
+    q = p["tool_input"]["questions"][0]["question"]
+    for part in ("tool_input", "tool_response"):
+        p[part]["questions"][0]["multiSelect"] = True
+        p[part]["answers"] = {q: "한식, 양식"}
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    item = read_lines(inbox(brain))[-1]["items"][0]
+    assert item["multi"] is True and item["answer"] == "한식, 양식"
+
+
+def test_ask_answer_from_tool_input_when_response_lacks_it(cfg_path, brain, log_dir):
+    p = ask_payload()
+    del p["tool_response"]["answers"]
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    assert read_lines(inbox(brain))[-1]["items"][0]["answer"] == "한식"
+
+
+def test_ask_answer_missing_keeps_raw(cfg_path, brain, log_dir):
+    p = ask_payload()
+    p["tool_input"].pop("answers")
+    p["tool_response"] = "User declined token=abc123"
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    e = read_lines(inbox(brain))[-1]
+    assert e["items"][0]["answer"] is None
+    assert e["raw_response"] == "User declined token=[REDACTED]"
+
+
+def test_ask_annotation_notes_recorded(cfg_path, brain, log_dir):
+    p = ask_payload()
+    q = p["tool_input"]["questions"][0]["question"]
+    p["tool_response"]["annotations"] = {q: {"notes": "점심은 가볍게. password=abc", "preview": "x"}}
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    item = read_lines(inbox(brain))[-1]["items"][0]
+    assert item["notes"] == "점심은 가볍게. password=[REDACTED]"
+
+
+def test_ask_empty_annotations_no_notes_key(cfg_path, brain, log_dir):
+    run_hook("post-tool-use", json.dumps(ask_payload()), {}, NOW, cfg_path, log_dir)
+    assert "notes" not in read_lines(inbox(brain))[-1]["items"][0]
+
+
+def test_ask_secret_in_answer_redacted(cfg_path, brain, log_dir):
+    p = ask_payload()
+    q = p["tool_input"]["questions"][0]["question"]
+    p["tool_response"]["answers"] = {q: "ghp_" + "a" * 36}
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    assert read_lines(inbox(brain))[-1]["items"][0]["answer"] == "[REDACTED]"
+
+
+def test_other_tool_ignored(cfg_path, brain, log_dir):
+    p = {**ask_payload(), "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""}}
+    assert run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir) == ""
+    assert not inbox(brain).exists()

@@ -8,7 +8,7 @@ from typing import Mapping
 
 from sb.config import SB_HOME, Config, ConfigError, brain_available, load_config
 from sb.inbox import append_entry, make_entry
-from sb.textclean import clean_text
+from sb.textclean import clean_obj, clean_text
 
 ERROR_LOG_NAME = "hook-errors.log"
 
@@ -47,8 +47,64 @@ def _user_prompt(cfg: Config, payload: dict, now: datetime) -> None:
         append_entry(cfg, _entry(cfg, payload, "user", now, text=clean_text(prompt)))
 
 
+def _stop(cfg: Config, payload: dict, now: datetime) -> None:
+    """그 턴의 마지막 응답 글 (Task 1 판정 A: last_assistant_message만 쓴다)."""
+    msg = payload.get("last_assistant_message")
+    if isinstance(msg, str) and msg.strip():
+        append_entry(cfg, _entry(cfg, payload, "assistant", now, text=clean_text(msg), source="hook"))
+
+
+def _dict_at(obj: object, key: str) -> dict:
+    value = obj.get(key) if isinstance(obj, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def _ask_user_question(cfg: Config, payload: dict, now: datetime) -> None:
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    response = payload.get("tool_response")
+    answers = _dict_at(response, "answers") or _dict_at(tool_input, "answers")
+    annotations = _dict_at(response, "annotations") or _dict_at(tool_input, "annotations")
+    items = []
+    found = False
+    for q in tool_input.get("questions") or []:
+        if not isinstance(q, dict):
+            continue
+        text = q.get("question", "")
+        answer = answers.get(text)
+        found = found or isinstance(answer, str)
+        item = {
+            "question": clean_text(text),
+            "header": clean_text(q.get("header", "")),
+            "options": [clean_text(o.get("label", "")) for o in q.get("options") or [] if isinstance(o, dict)],
+            "multi": bool(q.get("multiSelect")),
+            "answer": clean_text(answer) if isinstance(answer, str) else None,
+        }
+        note = annotations.get(text)
+        notes = note.get("notes") if isinstance(note, dict) else note
+        if isinstance(notes, str) and notes.strip():
+            item["notes"] = clean_text(notes)
+        items.append(item)
+    fields = {"items": items}
+    if not found:
+        fields["raw_response"] = clean_obj(response)
+    append_entry(cfg, _entry(cfg, payload, "qa", now, **fields))
+
+
+_TOOL_COLLECTORS = {
+    "AskUserQuestion": _ask_user_question,
+}
+
+
+def _post_tool_use(cfg: Config, payload: dict, now: datetime) -> None:
+    handler = _TOOL_COLLECTORS.get(payload.get("tool_name"))
+    if handler is not None:
+        handler(cfg, payload, now)
+
+
 _COLLECTORS = {
     "user-prompt": _user_prompt,
+    "stop": _stop,
+    "post-tool-use": _post_tool_use,
 }
 
 
