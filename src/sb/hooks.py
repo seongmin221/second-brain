@@ -9,6 +9,7 @@ from typing import Mapping
 from sb.config import SB_HOME, Config, ConfigError, brain_available, load_config
 from sb.inbox import append_entry, make_entry
 from sb.textclean import clean_obj, clean_text
+from sb.usage import record_read
 
 ERROR_LOG_NAME = "hook-errors.log"
 
@@ -90,8 +91,16 @@ def _ask_user_question(cfg: Config, payload: dict, now: datetime) -> None:
     append_entry(cfg, _entry(cfg, payload, "qa", now, **fields))
 
 
+def _read(cfg: Config, payload: dict, now: datetime) -> None:
+    tool_input = payload.get("tool_input")
+    file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if isinstance(file_path, str) and file_path:
+        record_read(cfg, Path(file_path), now)
+
+
 _TOOL_COLLECTORS = {
     "AskUserQuestion": _ask_user_question,
+    "Read": _read,
 }
 
 

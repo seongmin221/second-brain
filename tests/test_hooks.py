@@ -218,3 +218,39 @@ def test_other_tool_ignored(cfg_path, brain, log_dir):
     p = {**ask_payload(), "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""}}
     assert run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir) == ""
     assert not inbox(brain).exists()
+
+
+# --- post-tool-use: Read ---
+
+def read_payload(file_path):
+    p = load_fixture("post_tool_use_read")
+    p["tool_input"] = {"file_path": str(file_path)}
+    return p
+
+
+def write_note(path, note_id):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"---\nid: {note_id}\n---\n본문\n", encoding="utf-8")
+    return path
+
+
+def test_read_hook_end_to_end(cfg_path, brain, log_dir):
+    n = write_note(brain / "base" / "a.md", "n-7")
+    assert run_hook("post-tool-use", json.dumps(read_payload(n)), {}, NOW, cfg_path, log_dir) == ""
+    assert read_lines(brain / "usage" / "personal-macbook-air.jsonl") == [
+        {"ts": "2026-12-05T10:00:00+09:00", "id": "n-7", "event": "read"}]
+    assert not (brain / "inbox").exists()
+
+
+def test_read_hook_brain_missing(tmp_path, cfg_path, brain, log_dir):
+    other = write_note(tmp_path / "elsewhere" / "base" / "a.md", "n-8")
+    import shutil
+    shutil.rmtree(brain)
+    run_hook("post-tool-use", json.dumps(read_payload(other)), {}, NOW, cfg_path, log_dir)
+    assert not brain.exists() and errors(log_dir) == []
+
+
+def test_read_hook_disabled(cfg_path, brain, log_dir):
+    n = write_note(brain / "base" / "a.md", "n-7")
+    run_hook("post-tool-use", json.dumps(read_payload(n)), {"SB_DISABLE_HOOKS": "1"}, NOW, cfg_path, log_dir)
+    assert not (brain / "usage").exists()
