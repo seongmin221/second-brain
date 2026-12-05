@@ -52,6 +52,30 @@ def _roots(args: List[str]) -> int:
     return 0
 
 
+def _install(args: List[str]) -> int:
+    import argparse
+
+    from sb.config import ConfigError, config_from_dict
+    from sb.install import InstallError, install
+
+    parser = argparse.ArgumentParser(prog="sb install")
+    parser.add_argument("--purpose", required=True, choices=["personal", "work"])
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--brain-root", required=True)
+    parser.add_argument("--force-config", action="store_true")
+    ns = parser.parse_args(args)
+    try:
+        cfg = config_from_dict({"purpose": ns.purpose, "device": ns.device,
+                                "brain_root": ns.brain_root, "messenger": None})
+        app = Path(__file__).resolve().parents[2]
+        done = install(app, cfg, Path.home(), datetime.now().astimezone(), ns.force_config)
+    except (ConfigError, InstallError) as e:
+        sys.stderr.write(f"sb install: {e}\n")
+        return 1
+    sys.stdout.write("\n".join(done) + "\n")
+    return 0
+
+
 def main(argv: List[str]) -> int:
     if not argv:
         sys.stderr.write(USAGE)
@@ -63,5 +87,7 @@ def main(argv: List[str]) -> int:
         return _note(args)
     if cmd == "roots":
         return _roots(args)
+    if cmd == "install":
+        return _install(args)
     sys.stderr.write(USAGE)
     return 2

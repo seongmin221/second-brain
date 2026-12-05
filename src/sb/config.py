@@ -35,6 +35,10 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         raise ConfigError(f"설정 파일이 없음: {path}") from e
     except (OSError, ValueError) as e:
         raise ConfigError(f"설정 파일을 읽지 못함: {path} ({e})") from e
+    return config_from_dict(data)
+
+
+def config_from_dict(data: object) -> Config:
     if not isinstance(data, dict):
         raise ConfigError("설정은 JSON 객체여야 함")
     purpose = data.get("purpose")
@@ -51,6 +55,11 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Config:
         if not isinstance(messenger, dict) or not isinstance(messenger.get("type"), str):
             raise ConfigError("messenger는 null 또는 type이 있는 객체여야 함")
     return Config(purpose, device, Path(root).expanduser(), messenger)
+
+
+def config_to_dict(cfg: Config) -> dict:
+    return {"version": 1, "purpose": cfg.purpose, "device": cfg.device,
+            "brain_root": str(cfg.brain_root), "messenger": cfg.messenger}
 
 
 def valid_session_id(session_id: object) -> bool:

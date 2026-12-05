@@ -1,0 +1,210 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from sb.config import Config
+from sb.install import BRAIN_DIRS, InstallError, init_brain, install, merge_settings
+
+NOW = datetime(2026, 12, 5, 10, 0, tzinfo=timezone(timedelta(hours=9)))
+REPO = Path(__file__).resolve().parent.parent
+SB = Path("/h/.local/bin/sb")
+EXISTING = {"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "~/.claude/scripts/recap.sh"}]}],
+                      "Stop": [{"hooks": [{"type": "command", "command": "notify.sh"}]}]},
+            "permissions": {"allow": ["Bash(git status:*)"]},
+            "model": "opus"}
+
+
+def cmds(settings, event):
+    return [h["command"] for e in settings["hooks"].get(event, []) for h in e["hooks"]]
+
+
+def test_merge_keeps_existing_and_adds_sb():
+    out = merge_settings(EXISTING, SB)
+    assert "notify.sh" in cmds(out, "Stop") and "/h/.local/bin/sb hook stop" in cmds(out, "Stop")
+    assert "~/.claude/scripts/recap.sh" in cmds(out, "SessionStart")
+    assert "/h/.local/bin/sb hook session-start" in cmds(out, "SessionStart")
+    assert cmds(out, "UserPromptSubmit") == ["/h/.local/bin/sb hook user-prompt"]
+    assert out["hooks"]["PostToolUse"][0]["matcher"] == "AskUserQuestion|Read"
+    assert cmds(out, "PostToolUse") == ["/h/.local/bin/sb hook post-tool-use"]
+    assert all(h["timeout"] == 10 for ev in ("UserPromptSubmit", "PostToolUse", "Stop", "SessionStart")
+               for e in out["hooks"][ev] for h in e["hooks"] if "/.local/bin/sb hook" in h["command"])
+    assert not any("matcher" in e for e in out["hooks"]["SessionStart"] if "sb hook" in e["hooks"][0]["command"])
+    assert {"Bash(sb-note:*)", "Bash(sb roots)", "Bash(git status:*)"} <= set(out["permissions"]["allow"])
+    assert out["model"] == "opus"
+    assert len(EXISTING["hooks"]["SessionStart"]) == 1 and "UserPromptSubmit" not in EXISTING["hooks"]
+
+
+def test_merge_is_idempotent():
+    once = merge_settings(EXISTING, SB)
+    assert merge_settings(once, SB) == once
+
+
+def test_merge_replaces_old_sb_path():
+    old = merge_settings({}, Path("/old/.local/bin/sb"))
+    out = merge_settings(old, SB)
+    assert cmds(out, "Stop") == ["/h/.local/bin/sb hook stop"]
+
+
+def test_merge_empty_settings():
+    out = merge_settings({}, SB)
+    assert set(out["hooks"]) == {"UserPromptSubmit", "PostToolUse", "Stop", "SessionStart"}
+
+
+def fake_app(tmp_path):
+    app = tmp_path / "app"
+    (app / "bin").mkdir(parents=True)
+    for n in ("sb", "sb-note"):
+        (app / "bin" / n).write_text("#!/bin/sh\n", encoding="utf-8")
+    (app / "skill" / "second-brain").mkdir(parents=True)
+    return app
+
+
+@pytest.fixture
+def env(tmp_path):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(json.dumps(EXISTING), encoding="utf-8")
+    cloud = tmp_path / "cloud"
+    cloud.mkdir()
+    cfg = Config("personal", "macbook-air", cloud / "second-brain", None)
+    return fake_app(tmp_path), home, cfg
+
+
+def test_install_creates_everything(env):
+    app, home, cfg = env
+    done = install(app, cfg, home, NOW)
+    assert done
+    for d in BRAIN_DIRS:
+        assert (cfg.brain_root / d).is_dir()
+    assert (cfg.brain_root / "important" / "index.md").read_text(encoding="utf-8").startswith("# 장기기억")
+    assert (cfg.brain_root / "base" / "index.md").read_text(encoding="utf-8").startswith("# 단기기억")
+    assert os.readlink(home / ".local" / "bin" / "sb") == str(app / "bin" / "sb")
+    assert os.readlink(home / ".local" / "bin" / "sb-note") == str(app / "bin" / "sb-note")
+    assert os.readlink(home / ".claude" / "skills" / "second-brain") == str(app / "skill" / "second-brain")
+    conf = json.loads((home / ".second-brain" / "config.json").read_text(encoding="utf-8"))
+    assert conf == {"version": 1, "purpose": "personal", "device": "macbook-air",
+                    "brain_root": str(cfg.brain_root), "messenger": None}
+    assert (home / ".second-brain" / "logs").is_dir() and (home / ".second-brain" / "run").is_dir()
+    settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert f"{home}/.local/bin/sb hook stop" in cmds(settings, "Stop") and "notify.sh" in cmds(settings, "Stop")
+    backups = list((home / ".claude").glob("settings.json.bak-*"))
+    assert [b.name for b in backups] == ["settings.json.bak-20261205100000"]
+    assert json.loads(backups[0].read_text(encoding="utf-8")) == EXISTING
+
+
+def test_install_twice_is_stable(env):
+    app, home, cfg = env
+    install(app, cfg, home, NOW)
+    first = (home / ".claude" / "settings.json").read_text(encoding="utf-8")
+    install(app, cfg, home, NOW + timedelta(seconds=1))
+    assert (home / ".claude" / "settings.json").read_text(encoding="utf-8") == first
+
+
+def test_install_without_settings_file(env):
+    app, home, cfg = env
+    (home / ".claude" / "settings.json").unlink()
+    install(app, cfg, home, NOW)
+    settings = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    assert "Stop" in settings["hooks"]
+
+
+def test_install_keeps_existing_index(env):
+    app, home, cfg = env
+    (cfg.brain_root / "important").mkdir(parents=True)
+    (cfg.brain_root / "important" / "index.md").write_text("기존", encoding="utf-8")
+    install(app, cfg, home, NOW)
+    assert (cfg.brain_root / "important" / "index.md").read_text(encoding="utf-8") == "기존"
+
+
+def test_install_refuses_non_link(env):
+    app, home, cfg = env
+    (home / ".local" / "bin").mkdir(parents=True)
+    (home / ".local" / "bin" / "sb").write_text("mine", encoding="utf-8")
+    before = (home / ".claude" / "settings.json").read_text(encoding="utf-8")
+    with pytest.raises(InstallError):
+        install(app, cfg, home, NOW)
+    assert (home / ".claude" / "settings.json").read_text(encoding="utf-8") == before
+    assert not (home / ".second-brain" / "config.json").exists() and not cfg.brain_root.exists()
+
+
+def test_install_refuses_different_config(env):
+    app, home, cfg = env
+    install(app, cfg, home, NOW)
+    other = Config("work", "macbook-air", cfg.brain_root, None)
+    with pytest.raises(InstallError):
+        install(app, other, home, NOW)
+    install(app, other, home, NOW, force_config=True)
+    assert json.loads((home / ".second-brain" / "config.json").read_text(encoding="utf-8"))["purpose"] == "work"
+
+
+def test_install_refuses_broken_settings(env):
+    app, home, cfg = env
+    (home / ".claude" / "settings.json").write_text("{", encoding="utf-8")
+    with pytest.raises(InstallError):
+        install(app, cfg, home, NOW)
+    assert (home / ".claude" / "settings.json").read_text(encoding="utf-8") == "{"
+
+
+def test_init_brain_parent_missing(tmp_path):
+    with pytest.raises(InstallError):
+        init_brain(tmp_path / "works-gone" / "second-brain")
+    assert not (tmp_path / "works-gone").exists()
+
+
+# --- install-app.sh: 임시 저장소를 clone해 실제로 설치 ---
+
+def git(cwd, *args):
+    subprocess.run(["git", *args], cwd=str(cwd), check=True, capture_output=True,
+                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"})
+
+
+@pytest.fixture
+def source_repo(tmp_path):
+    src = tmp_path / "source"
+    src.mkdir()
+    for d in ("bin", "src", "skill", "scripts"):
+        shutil.copytree(REPO / d, src / d, ignore=shutil.ignore_patterns("__pycache__"))
+    git(src, "init", "-q", "-b", "main")
+    git(src, "add", "-A")
+    git(src, "commit", "-q", "-m", "init")
+    return src
+
+
+def run_install_app(tmp_path, source, *extra):
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "cloud").mkdir(exist_ok=True)
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "SB_APP_DIR": str(tmp_path / "app")}
+    return subprocess.run(
+        ["bash", str(REPO / "scripts" / "install-app.sh"), "--source", str(source), *extra, "--",
+         "--purpose", "personal", "--device", "macbook-air", "--brain-root", str(tmp_path / "cloud" / "second-brain")],
+        capture_output=True, text=True, env=env)
+
+
+def test_install_app_clones_and_installs(tmp_path, source_repo):
+    r = run_install_app(tmp_path, source_repo)
+    assert r.returncode == 0, r.stderr
+    app = tmp_path / "app"
+    head = subprocess.run(["git", "-C", str(app), "rev-parse", "--abbrev-ref", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    assert head == "HEAD"  # detached
+    home = tmp_path / "home"
+    assert os.path.realpath(home / ".local" / "bin" / "sb") == os.path.realpath(app / "bin" / "sb")
+    assert (tmp_path / "cloud" / "second-brain" / "inbox").is_dir()
+    r2 = run_install_app(tmp_path, source_repo)  # 다시 실행하면 갱신
+    assert r2.returncode == 0, r2.stderr
+
+
+def test_install_app_stops_on_dirty_app(tmp_path, source_repo):
+    assert run_install_app(tmp_path, source_repo).returncode == 0
+    (tmp_path / "app" / "bin" / "sb").write_text("changed", encoding="utf-8")
+    r = run_install_app(tmp_path, source_repo)
+    assert r.returncode != 0 and "커밋 안 된 변경" in r.stderr
