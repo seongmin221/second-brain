@@ -21,3 +21,15 @@ def write_cfg(dir_: Path, **values) -> Path:
     p = dir_ / "config.json"
     p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     return p
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _isolated_sb_home(tmp_path, monkeypatch):
+    """세션 시작 사본(cache)이 실제 ~/.second-brain에 쓰이지 않게 한다."""
+    import sb.session_start
+    home = tmp_path / "sbhome"
+    monkeypatch.setattr(sb.session_start, "SB_HOME", home)
+    return home

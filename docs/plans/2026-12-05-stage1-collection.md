@@ -465,6 +465,15 @@ def test_read_hook_brain_missing(...)         # 저장소 없음 → usage 파�
     - 전체가 `CONTEXT_LIMIT`를 넘으면: 현재 상태를 먼저, 그다음 장기기억을 뒤에서부터 줄 단위로 잘라 맞추고, 자른 자리에 `…(잘림)` 한 줄을 넣고, 경고 `"Second Brain: 세션 컨텍스트가 {n}자라 {CONTEXT_LIMIT}자에 맞춰 줄임"`.
   - hook 출력: `{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}`. 경고가 있으면 최상위에 `"systemMessage": "\n".join(경고)`. 모든 `source`(startup·resume·clear·compact·fork)에서 같다. 예외가 나도 안내만 든 JSON을 낸다.
 
+**D83 장기기억 항상 넣기 (2026-12-05 사용자 결정, 이 Task에 더함):** 모든 세션에 장기기억이 들어간다. 최신본이 없으면 이 기기가 마지막으로 본 사본을 넣고 사본이라고 표시한다.
+- 원본(`important/index.md`, 지금 프로젝트의 `projects/<이름>.md`)은 데몬 스레드에서 **둘 합쳐 3초**(`READ_BUDGET`) 안에 읽는다. 멈춘 마운트에서는 stat도 막히므로 저장소 확인·stat·읽기를 모두 스레드에서 하고 `join(timeout)`으로 기다린다.
+- 읽기 전에 `os.stat(...).st_flags & 0x40000000`(`SF_DATALESS`)로 아직 내려받지 않은 iCloud 파일인지 본다. 그렇다면 읽지 않는다.
+- 읽으면 로컬 사본을 원자적으로 쓴다: `~/.second-brain/cache/<purpose>/important-index.md`, `~/.second-brain/cache/<purpose>/projects/<이름>.md`. 쓰기 실패는 오류 로그만.
+- 내려받지 않음·시간 초과·읽기 오류·저장소 없음이면 사본을 넣고, 블록 첫 줄에 `(로컬 사본: <사본 수정 시각 YYYY-MM-DD HH:MM> 기준. 원본을 읽지 못함)`, `systemMessage`에 `Second Brain: 장기기억 원본을 읽지 못해(<이유>) 로컬 사본(<시각> 기준)을 넣음`. 사본도 없으면 지금처럼 경고만. 9,500자 상한은 사본에도 같다.
+- 원본 파일이 정상적으로 없으면(새 brain) 사본을 쓰지도, 지우지도, 넣지도 않는다.
+- 막힌 읽기 스레드가 남으면 hook은 stdout을 쓰고 flush한 뒤 `os._exit(0)`으로 바로 끝난다 (테스트: 읽기가 영원히 막혀도 4초 안에 사본이 든 JSON).
+- 내려받지 않음·시간 초과이고 iCloud 경로면 떼어 낸 python 프로세스(`src/sb/prefetch.py`)가 그 파일을 한 번 읽어 내려받게 한다. 10분 상한, 파일마다 잠금 파일(`~/.second-brain/cache/prefetch/`), WORKS는 건너뜀. 이 기기(macOS 26.2)의 `brctl`에는 `download`가 없어 쓰지 않는다 (`docs/notes/icloud-download.md`).
+
 `SB_GUIDE` 원문:
 
 ```
@@ -574,6 +583,7 @@ def test_skill_frontmatter():                     # skill/second-brain/SKILL.md 
     1. `home/.second-brain/config.json`: 없으면 쓴다. 있고 내용이 다르면 `force_config` 없이는 `InstallError`. 비교는 install이 정하는 값(`purpose`, `device`, `brain_root`)만 한다. 다시 쓸 때(`force_config` 포함)도 기존 파일의 `messenger`와 1단계가 모르는 키는 그대로 이어 쓴다. 기존 파일이 깨져 있으면 `force_config`일 때만 새로 쓴다 (2026-12-05 리뷰 뒤 사용자 결정). `home/.second-brain/{logs,run}`을 만든다.
     2. `init_brain(cfg.brain_root)`
     3. 링크: `home/.local/bin/sb` → `app/bin/sb`, `home/.local/bin/sb-note` → `app/bin/sb-note`, `home/.claude/skills/second-brain` → `app/skill/second-brain`
+    3-1. (D83) 장기기억 원본을 한 번 읽어 로컬 사본을 만든다(있을 때). `important/index.md`가 아직 내려받지 않은(dataless) 파일이면 한 일 목록에 "경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요"를 넣는다. 설치는 실패시키지 않는다.
     4. `home/.claude/settings.json`을 `settings.json.bak-<YYYYmmddHHMMSS>`로 복사한 뒤 `merge_settings(…, home/".local/bin/sb")` 결과를 `indent=2, ensure_ascii=False`로 원자적으로 쓴다. 파일이 없으면 `{}`에서 시작한다.
     - 1–3 중 하나라도 실패하면 settings.json은 바꾸지 않는다.
   - CLI: `sb install --purpose <personal|work> --device <이름> --brain-root <경로> [--force-config]`. `app`은 `bin/sb`의 링크를 푼 위치의 상위 폴더.

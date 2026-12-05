@@ -1,12 +1,32 @@
-"""SessionStart 컨텍스트: sb-note 안내 + 장기기억 + 지금 프로젝트 작업 일지의 "현재 상태" (D24, D72, D81).
-Claude Code의 additionalContext 상한(10,000자) 안인 9,500자에 맞춘다."""
+"""SessionStart 컨텍스트: sb-note 안내 + 장기기억 + 지금 프로젝트 작업 일지의 "현재 상태" (D24, D72, D81, D83).
+Claude Code의 additionalContext 상한(10,000자) 안인 9,500자에 맞춘다.
+
+D83: 원본은 데몬 스레드에서 전체 READ_BUDGET초 안에 읽는다. 읽으면 로컬 사본(~/.second-brain/cache/<purpose>/)을
+고쳐 쓰고, 못 읽으면(내려받지 않음·시간 초과·오류·저장소 없음) 사본을 "로컬 사본" 표시와 함께 넣는다.
+원본 파일이 정상적으로 없으면 사본을 쓰지도 쓰지 않는다(새 brain과 읽기 실패를 구분)."""
 from __future__ import annotations
 
+import os
+import threading
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
-from sb.config import Config, brain_available
+from sb import config as _config
+from sb.config import Config
+from sb.fsio import atomic_write_text
+from sb.prefetch import request_download as _request_download
 from sb.project import project_name
+
+SB_HOME = _config.SB_HOME  # 테스트가 바꾼다
+READ_BUDGET = 3.0
+SF_DATALESS = 0x40000000  # <sys/stat.h>; 3.9 stat 모듈에는 없다
+_stat = os.stat
+
+OK, MISSING, DATALESS, ERROR, TIMEOUT, NO_BRAIN = "ok", "missing", "dataless", "error", "timeout", "no_brain"
+_REASONS = {DATALESS: "아직 내려받지 않음", TIMEOUT: "시간 초과"}
+
+_workers: List[threading.Thread] = []
 
 CONTEXT_LIMIT = 9500
 TRUNCATED = "…(잘림)"
@@ -29,7 +49,11 @@ def _read_text(path: Path) -> str:
 
 
 def current_state(project_file: Path) -> Optional[str]:
-    lines = _read_text(project_file).splitlines()
+    return parse_current_state(_read_text(project_file))
+
+
+def parse_current_state(text: str) -> Optional[str]:
+    lines = text.splitlines()
     try:
         start = next(i for i, l in enumerate(lines) if l.strip() == "## 현재 상태")
     except StopIteration:
@@ -43,16 +67,68 @@ def current_state(project_file: Path) -> Optional[str]:
     return text if text.strip() else None
 
 
-def _read_optional(path: Path, label: str, warns: List[str], reader=None) -> Optional[str]:
-    """label은 조사까지 붙여 받는다 (예: "장기기억을", "작업 일지를").
-    UTF-8이 아닌 파일(UnicodeDecodeError)도 그 부분만 빼고 경고한다."""
+def is_dataless(path: Path) -> bool:
+    return bool(getattr(_stat(path), "st_flags", 0) & SF_DATALESS)
+
+
+def read_sources(brain_root: Path, paths: List[Path], budget: float) -> Dict[Path, Tuple[str, object]]:
+    """원본을 데몬 스레드에서 읽는다. 결과는 경로 → (상태, 글 또는 예외 이름).
+    budget 안에 끝나지 않은 경로는 TIMEOUT이다. 멈춘 마운트에서는 stat도 막히므로 저장소 확인까지 스레드에서 한다."""
+    results: Dict[Path, Tuple[str, object]] = {}
+
+    def work() -> None:
+        try:
+            if not brain_root.is_dir():
+                for p in paths:
+                    results[p] = (NO_BRAIN, None)
+                return
+        except OSError as e:
+            for p in paths:
+                results[p] = (ERROR, type(e).__name__)
+            return
+        for p in paths:
+            try:
+                if is_dataless(p):
+                    results[p] = (DATALESS, None)
+                    continue
+                results[p] = (OK, _read_text(p))
+            except FileNotFoundError:
+                results[p] = (MISSING, None)
+            except (OSError, ValueError) as e:
+                results[p] = (ERROR, type(e).__name__)
+
+    worker = threading.Thread(target=work, name="sb-read", daemon=True)
+    _workers.append(worker)
+    worker.start()
+    worker.join(budget)
+    return {p: results.get(p, (TIMEOUT, None)) for p in paths}
+
+
+def reads_pending() -> bool:
+    """막힌 읽기 스레드가 남아 있으면 True. 그때 hook은 출력 뒤 os._exit(0)으로 바로 끝낸다."""
+    return any(w.is_alive() for w in _workers)
+
+
+def cache_dir(sb_home: Path, purpose: str) -> Path:
+    return sb_home / "cache" / purpose
+
+
+def _cache_paths(sb_home: Path, cfg: Config, project: Optional[str]) -> Dict[str, Path]:
+    base = cache_dir(sb_home, cfg.purpose)
+    out = {"index": base / "important-index.md"}
+    if project:
+        out["project"] = base / "projects" / f"{project}.md"
+    return out
+
+
+def _read_cache(path: Path) -> Optional[Tuple[str, str]]:
+    """(글, "YYYY-MM-DD HH:MM") 또는 None."""
     try:
-        if not path.exists():
-            return None
-        return (reader or _read_text)(path)
-    except (OSError, ValueError) as e:
-        warns.append(f"Second Brain: {label} 읽지 못해 건너뜀 ({type(e).__name__})")
+        text = path.read_text(encoding="utf-8")
+        stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    except (OSError, ValueError):
         return None
+    return text, stamp
 
 
 def _cap(lines: List[str], limit: int) -> Tuple[List[str], bool]:
@@ -69,28 +145,73 @@ def _block(header: str, lines: List[str], cut: bool) -> str:
     return header + "\n".join(lines + ([TRUNCATED] if cut else []))
 
 
-def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bool) -> Tuple[str, List[str]]:
+def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bool,
+                  sb_home: Optional[Path] = None, budget: float = READ_BUDGET,
+                  on_error: Optional[Callable[[Exception], None]] = None) -> Tuple[str, List[str]]:
     guide = SB_GUIDE + (OFF_LINE if collection_off else "")
-    warns: List[str] = []
     if cfg is None:
         return guide, ["Second Brain: 설정 파일(~/.second-brain/config.json)이 없음"]
-    if not brain_available(cfg):
-        return guide, [f"Second Brain: 저장소({cfg.brain_root})가 없어 이 세션은 수집·사용 기록을 건너뜀"]
+    sb_home = Path(sb_home) if sb_home is not None else SB_HOME
+    warns: List[str] = []
 
-    index = _read_optional(cfg.brain_root / "important" / "index.md", "장기기억을", warns)
-    index_lines = index.rstrip("\n").splitlines() if index and index.strip() else []
-
-    state_lines: List[str] = []
     try:
         project = project_name(Path(cwd)) if cwd else None
     except OSError:  # 상위 폴더 권한 등으로 .git을 못 보면 작업 일지만 건너뛴다
         project = None
+    sources = {"index": cfg.brain_root / "important" / "index.md"}
     if project:
-        state = _read_optional(cfg.brain_root / "projects" / f"{project}.md", "작업 일지를", warns, current_state)
-        state_lines = state.splitlines() if state else []
+        sources["project"] = cfg.brain_root / "projects" / f"{project}.md"
+    caches = _cache_paths(sb_home, cfg, project)
+    results = read_sources(cfg.brain_root, list(sources.values()), budget)
+    if any(status == NO_BRAIN for status, _ in results.values()):
+        warns.append(f"Second Brain: 저장소({cfg.brain_root})가 없어 이 세션은 수집·사용 기록을 건너뜀")
 
-    index_header = "\n\n## 장기기억\n"
-    state_header = f"\n\n## 작업 일지 현재 상태 ({project})\n"
+    texts: Dict[str, Tuple[str, Optional[str]]] = {}  # key → (글, 사본 시각 또는 None)
+    labels = {"index": "장기기억", "project": "작업 일지"}
+    for key, src in sources.items():
+        status, value = results[src]
+        if status == OK:
+            texts[key] = (str(value), None)
+            try:
+                atomic_write_text(caches[key], str(value))
+            except Exception as e:  # 사본 쓰기 실패는 오류 로그만
+                if on_error is not None:
+                    on_error(e)
+            continue
+        if status == MISSING:
+            continue
+        if status in (DATALESS, TIMEOUT):
+            try:
+                _request_download(src, sb_home)
+            except Exception as e:
+                if on_error is not None:
+                    on_error(e)
+        reason = _REASONS.get(status, str(value)) if status != NO_BRAIN else "저장소 없음"
+        cached = _read_cache(caches[key])
+        if cached is None:
+            if status != NO_BRAIN:
+                warns.append(f"Second Brain: {labels[key]}{'을' if key == 'index' else '를'} 읽지 못해 건너뜀 ({reason})")
+            continue
+        texts[key] = cached
+        warns.append(f"Second Brain: {labels[key]} 원본을 읽지 못해({reason}) 로컬 사본({cached[1]} 기준)을 넣음")
+
+    def mark(stamp: Optional[str]) -> str:
+        return f"(로컬 사본: {stamp} 기준. 원본을 읽지 못함)\n" if stamp else ""
+
+    index_lines: List[str] = []
+    index_stamp = None
+    if "index" in texts and texts["index"][0].strip():
+        index_lines = texts["index"][0].rstrip("\n").splitlines()
+        index_stamp = texts["index"][1]
+    state_lines: List[str] = []
+    state_stamp = None
+    if "project" in texts:
+        state = parse_current_state(texts["project"][0])
+        state_lines = state.splitlines() if state else []
+        state_stamp = texts["project"][1]
+
+    index_header = "\n\n## 장기기억\n" + mark(index_stamp)
+    state_header = f"\n\n## 작업 일지 현재 상태 ({project})\n" + mark(state_stamp)
     index_cut = state_cut = False
 
     def render() -> str:
@@ -118,3 +239,28 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
     if original > CONTEXT_LIMIT:
         warns.append(f"Second Brain: 세션 컨텍스트가 {original}자라 {CONTEXT_LIMIT}자에 맞춰 줄임")
     return ctx, warns
+
+
+
+def refresh_longterm_cache(cfg: Config, sb_home: Path, budget: float = READ_BUDGET) -> List[str]:
+    """설치 끝에 장기기억 원본을 한 번 읽어 사본을 만든다 (D83 §4). 한 일·경고를 한 줄씩 돌려준다.
+    설치를 실패시키지 않는다."""
+    index = cfg.brain_root / "important" / "index.md"
+    cache = cache_dir(Path(sb_home), cfg.purpose) / "important-index.md"
+    status, value = read_sources(cfg.brain_root, [index], budget)[index]
+    keep = (f"경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요: {cfg.brain_root}")
+    if status == OK:
+        try:
+            atomic_write_text(cache, str(value))
+        except OSError as e:
+            return [f"장기기억 사본을 쓰지 못함 ({type(e).__name__}): {cache}"]
+        return [f"장기기억 사본 만듦: {cache}"]
+    if status in (DATALESS, TIMEOUT):
+        try:
+            _request_download(index, Path(sb_home))
+        except Exception:
+            pass
+        return [keep]
+    if status == MISSING:
+        return []
+    return [f"장기기억 원본을 읽지 못해 사본을 만들지 않음 ({value or status})"]

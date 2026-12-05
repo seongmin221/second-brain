@@ -26,6 +26,11 @@ def _hook(args: List[str]) -> int:
                    datetime.now().astimezone(), _config_path(), LOG_DIR)
     if out:
         sys.stdout.write(out)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    from sb.session_start import reads_pending
+    if reads_pending():  # 멈춘 마운트·내려받는 중인 파일에 막힌 읽기 스레드를 기다리지 않는다 (D83)
+        os._exit(0)
     return 0
 
 

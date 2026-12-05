@@ -277,3 +277,40 @@ def test_force_config_over_broken_file_writes_fresh(env):
     install(app, cfg, home, NOW, force_config=True)
     after = json.loads(p.read_text(encoding="utf-8"))
     assert after["purpose"] == "personal" and after["messenger"] is None
+
+
+# --- D83 §4: 설치 끝에 장기기억 사본, dataless 경고 ---
+
+def test_install_creates_longterm_cache(env):
+    app, home, cfg = env
+    (cfg.brain_root / "important").mkdir(parents=True)
+    (cfg.brain_root / "important" / "index.md").write_text("- 패턴 A\n", encoding="utf-8")
+    done = install(app, cfg, home, NOW)
+    cache = home / ".second-brain" / "cache" / "personal" / "important-index.md"
+    assert cache.read_text(encoding="utf-8") == "- 패턴 A\n"
+    assert any("장기기억 사본" in d for d in done)
+
+
+def test_install_seed_index_is_cached(env):
+    app, home, cfg = env
+    install(app, cfg, home, NOW)  # 시드 index.md도 사본으로
+    assert (home / ".second-brain" / "cache" / "personal" / "important-index.md").exists()
+
+
+def test_install_warns_when_brain_dataless(env, monkeypatch):
+    import sb.session_start as ss
+    app, home, cfg = env
+    real_stat = os.stat
+
+    class St:
+        st_flags = ss.SF_DATALESS
+        st_mtime = 0
+
+    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == cfg.brain_root / "important" / "index.md"
+                        else real_stat(p))
+    monkeypatch.setattr(ss, "_request_download", lambda p, h: None)
+    (cfg.brain_root / "important").mkdir(parents=True)
+    (cfg.brain_root / "important" / "index.md").write_text("x", encoding="utf-8")
+    done = install(app, cfg, home, NOW)
+    assert any("Keep Downloaded" in d and str(cfg.brain_root) in d for d in done)
+    assert (home / ".claude" / "settings.json").exists()  # 설치는 실패하지 않는다

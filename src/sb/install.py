@@ -176,6 +176,8 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
         (sb_home / d).mkdir(parents=True, exist_ok=True)
     done += init_brain(cfg.brain_root)
     done += [link(src, dst) for src, dst in links]
+    from sb.session_start import refresh_longterm_cache
+    done += refresh_longterm_cache(cfg, sb_home)
     merged = merge_settings(settings, home / ".local" / "bin" / "sb")
     if merged != settings:
         if settings_path.exists():

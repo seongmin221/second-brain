@@ -143,7 +143,8 @@ def _session_start(stdin_text: str, env: Mapping[str, str], now: datetime,
             cfg = load_config(config_path)
         except ConfigError as e:
             cfg, cfg_error = None, e
-        context, warnings = build_context(cfg, Path(cwd) if cwd else None, collection_disabled(env, cwd))
+        context, warnings = build_context(cfg, Path(cwd) if cwd else None, collection_disabled(env, cwd),
+                                          on_error=lambda e: _log_error(Path(log_dir), now, "session-start", e))
         if cfg_error is not None and Path(config_path).exists():  # 파일은 있는데 깨졌으면 "없음"이 아니라 그 이유를 알린다
             warnings = [f"Second Brain: {cfg_error}"]
         return _session_start_output(context, warnings)

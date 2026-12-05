@@ -121,9 +121,13 @@ def test_non_utf8_index_drops_only_index(cfg, repo_cwd):
 def test_unreadable_project_file_warning_particle(cfg, repo_cwd, monkeypatch):
     write(cfg.brain_root / "projects" / "second-brain.md", "## 현재 상태\n- x\n")
 
+    real = ss._read_text
+
     def boom(path):
-        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
-    monkeypatch.setattr(ss, "current_state", boom)
+        if path.name == "second-brain.md":
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+        return real(path)
+    monkeypatch.setattr(ss, "_read_text", boom)  # D83 뒤 원본은 _read_text로만 읽는다
     _, warns = build_context(cfg, repo_cwd, False)
     assert warns == ["Second Brain: 작업 일지를 읽지 못해 건너뜀 (OSError)"]
 
