@@ -202,7 +202,7 @@ def test_atomic_write_replaces(tmp_path)
 **Interfaces:**
 - Produces:
   - `REDACTED = "[REDACTED]"`
-  - `strip_code_blocks(text: str) -> str`: 줄 맨 앞(앞 공백 3칸까지)의 ```` ``` ```` 또는 `~~~` 3개 이상으로 열고, 같은 문자로 같은 길이 이상인 줄로 닫는 블록을 `[코드 n줄 생략]` 한 줄로 바꾼다. 닫히지 않은 블록은 글 끝까지를 블록으로 본다. 인라인 `` `code` ``는 그대로 둔다.
+  - `strip_code_blocks(text: str) -> str`: 줄 맨 앞(앞 공백 3칸까지)의 ```` ``` ```` 또는 `~~~` 3개 이상으로 열고, 같은 문자로 같은 길이 이상인 줄로 닫는 블록을 `[코드 n줄 생략]` 한 줄로 바꾼다. 닫히지 않은 블록은 글 끝까지를 블록으로 본다. 인라인 `` `code` ``는 그대로 둔다. 같은 줄 안에서 백틱이 다시 나오는 줄(예: ```` ```ls``` ````)은 펜스가 아니라 인라인 코드로 본다(CommonMark: 백틱 펜스의 info 문자열에는 백틱이 없다). 4칸 이상 들여쓴 펜스는 CommonMark상 펜스가 아니므로 그대로 둔다.
   - `redact(text: str) -> str`: 아래 패턴만 가린다.
   - `clean_text(text: str) -> str`: `redact(strip_code_blocks(text))`
   - `clean_obj(obj)`: dict·list 안의 문자열에 `clean_text`를 재귀 적용 (키는 그대로)
@@ -210,7 +210,10 @@ def test_atomic_write_replaces(tmp_path)
 `redact` 패턴(이 값 그대로):
 - `-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----` (DOTALL) → 통째로 `[REDACTED]`
 - `gh[opsu]_[A-Za-z0-9]{20,}`, `github_pat_[A-Za-z0-9_]{20,}`, `xox[abprs]-[A-Za-z0-9-]{10,}`, `xapp-[A-Za-z0-9-]{10,}`, `AKIA[0-9A-Z]{16}`, `sk-[A-Za-z0-9_-]{20,}`, `sk-ant-[A-Za-z0-9_-]{20,}`, `AIza[0-9A-Za-z_-]{35}`, `eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`(JWT), `Bearer\s+[A-Za-z0-9._~+/=-]{20,}`
-- `(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)(\s*[:=]\s*)\S+` → 키와 구분자는 두고 값만 가린다.
+- `(?i)(?<![A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)([\"']?\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)` → 키와 구분자는 두고 값만 가린다.
+  - 키 앞은 `\b`가 아니라 "영숫자가 아님"으로 본다. 그래서 `DB_PASSWORD=`, `AWS_SECRET_ACCESS_KEY=`, `access_token=`, `client_secret:`처럼 `_` 뒤에 오는 키도 잡는다.
+  - 키 뒤의 따옴표와 따옴표로 감싼 값도 받는다. 그래서 JSON의 `"password": "값"`도 값 전체를 가린다.
+  - (2026-12-05 코드 리뷰로 바꿈. 처음 규칙은 `\b(...)(\s*[:=]\s*)\S+`였다.)
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
@@ -568,7 +571,7 @@ def test_skill_frontmatter():                     # skill/second-brain/SKILL.md 
   - `init_brain(brain_root: Path) -> list[str]`: `brain_root`의 상위 폴더가 없으면 `InstallError`(WORKS 미마운트 등). 있으면 `brain_root`와 `BRAIN_DIRS`를 만들고, 없을 때만 `important/index.md` = `"# 장기기억\n\n<!-- 중앙 루틴이 만든다. 손으로 고치지 않는다 (D22). -->\n"`, `base/index.md` = 같은 꼴(`# 단기기억`)을 만든다. 이미 있는 파일은 건드리지 않는다.
   - `link(src: Path, dst: Path) -> str`: `dst`가 없거나 링크면 (다시) 건다. 링크가 아닌 파일·폴더면 `InstallError`.
   - `install(app: Path, cfg: Config, home: Path, now: datetime, force_config: bool = False) -> list[str]`: 한 일을 한 줄씩 돌려준다. 순서:
-    1. `home/.second-brain/config.json`: 없으면 쓴다. 있고 내용이 다르면 `force_config` 없이는 `InstallError`. `home/.second-brain/{logs,run}`을 만든다.
+    1. `home/.second-brain/config.json`: 없으면 쓴다. 있고 내용이 다르면 `force_config` 없이는 `InstallError`. 비교는 install이 정하는 값(`purpose`, `device`, `brain_root`)만 한다. 다시 쓸 때(`force_config` 포함)도 기존 파일의 `messenger`와 1단계가 모르는 키는 그대로 이어 쓴다. 기존 파일이 깨져 있으면 `force_config`일 때만 새로 쓴다 (2026-12-05 리뷰 뒤 사용자 결정). `home/.second-brain/{logs,run}`을 만든다.
     2. `init_brain(cfg.brain_root)`
     3. 링크: `home/.local/bin/sb` → `app/bin/sb`, `home/.local/bin/sb-note` → `app/bin/sb-note`, `home/.claude/skills/second-brain` → `app/skill/second-brain`
     4. `home/.claude/settings.json`을 `settings.json.bak-<YYYYmmddHHMMSS>`로 복사한 뒤 `merge_settings(…, home/".local/bin/sb")` 결과를 `indent=2, ensure_ascii=False`로 원자적으로 쓴다. 파일이 없으면 `{}`에서 시작한다.

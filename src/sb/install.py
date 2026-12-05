@@ -9,7 +9,7 @@ import shlex
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from sb.config import Config, ConfigError, config_from_dict, config_to_dict
 from sb.fsio import atomic_write_text
@@ -28,6 +28,26 @@ _SEEDS = {
 
 class InstallError(Exception):
     pass
+
+
+# install 명령이 정하는 설정 키. 나머지(messenger, 뒤 단계가 더할 키)는 다시 설치해도 유지한다.
+INSTALL_KEYS = ("version", "purpose", "device", "brain_root")
+
+
+def _read_existing_config(path: Path) -> Optional[dict]:
+    """읽을 수 있고 올바른 설정이면 원래 dict, 아니면 None (그때만 새로 쓴다)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        config_from_dict(data)
+    except (OSError, ValueError, ConfigError):
+        return None
+    return data
+
+
+def _norm(conf: dict, key: str) -> object:
+    if key == "brain_root":
+        return str(Path(conf[key]).expanduser())
+    return conf.get(key)
 
 
 def _is_sb_hook(hook: object) -> bool:
@@ -130,9 +150,12 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
     # 사전 점검: 하나라도 걸리면 아무것도 쓰지 않는다
     write_config = True
     if config_path.exists():
-        try:
-            same = config_to_dict(config_from_dict(json.loads(config_path.read_text(encoding="utf-8")))) == new_conf
-        except (OSError, ValueError, ConfigError):
+        existing = _read_existing_config(config_path)
+        if existing is not None:
+            # install이 정하는 값만 비교하고, messenger와 1단계가 모르는 키는 그대로 이어 쓴다
+            new_conf = {**existing, **{k: new_conf[k] for k in INSTALL_KEYS}}
+            same = all(_norm(existing, k) == new_conf[k] for k in INSTALL_KEYS if k != "version")
+        else:
             same = False
         if same:
             write_config = False

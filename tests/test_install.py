@@ -230,3 +230,50 @@ def test_install_app_relative_source_updates(tmp_path, source_repo):
         capture_output=True, text=True, env=env, cwd=str(source_repo))
     assert r.returncode == 0, r.stderr
     assert (tmp_path / "app" / "NEW").exists()
+
+
+# --- 재설치 때 messenger와 1단계가 모르는 키 유지 ---
+
+def write_existing_config(home, cfg, **extra):
+    conf = {"version": 1, "purpose": cfg.purpose, "device": cfg.device, "brain_root": str(cfg.brain_root),
+            "messenger": {"type": "slack", "channel": "D123"}, "future_key": {"a": 1}}
+    conf.update(extra)
+    p = home / ".second-brain" / "config.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(conf, ensure_ascii=False), encoding="utf-8")
+    return p, conf
+
+
+def test_reinstall_same_values_keeps_messenger(env):
+    app, home, cfg = env
+    p, conf = write_existing_config(home, cfg)
+    install(app, cfg, home, NOW)  # messenger가 있어도 같은 설정으로 본다
+    assert json.loads(p.read_text(encoding="utf-8")) == conf
+
+
+def test_force_config_keeps_messenger_and_unknown_keys(env):
+    app, home, cfg = env
+    p, conf = write_existing_config(home, cfg)
+    other = Config("work", "macbook-pro", cfg.brain_root, None)
+    install(app, other, home, NOW, force_config=True)
+    after = json.loads(p.read_text(encoding="utf-8"))
+    assert (after["purpose"], after["device"]) == ("work", "macbook-pro")
+    assert after["messenger"] == {"type": "slack", "channel": "D123"}
+    assert after["future_key"] == {"a": 1}
+
+
+def test_different_values_without_force_still_refused(env):
+    app, home, cfg = env
+    write_existing_config(home, cfg)
+    with pytest.raises(InstallError):
+        install(app, Config("work", "macbook-air", cfg.brain_root, None), home, NOW)
+
+
+def test_force_config_over_broken_file_writes_fresh(env):
+    app, home, cfg = env
+    p = home / ".second-brain" / "config.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("{", encoding="utf-8")
+    install(app, cfg, home, NOW, force_config=True)
+    after = json.loads(p.read_text(encoding="utf-8"))
+    assert after["purpose"] == "personal" and after["messenger"] is None
