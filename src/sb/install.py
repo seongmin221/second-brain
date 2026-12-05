@@ -97,8 +97,10 @@ def init_brain(brain_root: Path) -> List[str]:
     done = []
     for d in BRAIN_DIRS:
         p = brain_root / d
-        if not p.is_dir():
-            p.mkdir(parents=True)
+        existed = p.is_dir()
+        # 두 번·동시 실행, iCloud가 같은 폴더를 함께 만드는 경우에도 실패하지 않게 exist_ok
+        p.mkdir(parents=True, exist_ok=True)
+        if not existed:
             done.append(f"폴더 만듦: {p}")
     for rel, text in _SEEDS.items():
         p = brain_root / rel

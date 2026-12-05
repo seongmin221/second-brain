@@ -19,6 +19,8 @@ def collection_disabled(env: Mapping[str, str], cwd: str, sb_home: Path = SB_HOM
     """루틴·봇의 claude -p 세션은 수집·사용 기록을 끈다 (D25, D33)."""
     if env.get("SB_DISABLE_HOOKS") == "1":
         return True
+    if env.get("CLAUDE_HOOK_SPAWNED") == "1":  # 다른 hook이 떼어 낸 claude -p (예: log-conversation)
+        return True
     if not cwd:
         return False
     try:

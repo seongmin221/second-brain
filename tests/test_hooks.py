@@ -326,3 +326,19 @@ def test_bin_hook_non_utf8_locale(tmp_path, cfg_path, brain):
                        input=json.dumps(prompt_payload(prompt="한글 질문"), ensure_ascii=False).encode("utf-8"),
                        capture_output=True, env=env)
     assert r.returncode == 0 and read_lines(inbox(brain))[-1]["text"] == "한글 질문"
+
+
+# --- 다른 hook이 떼어 낸 claude -p(log-conversation 등)는 수집하지 않는다 ---
+
+def test_collection_disabled_for_hook_spawned_session(tmp_path):
+    assert collection_disabled({"CLAUDE_HOOK_SPAWNED": "1"}, "/w", tmp_path / ".second-brain")
+    assert not collection_disabled({"CLAUDE_HOOK_SPAWNED": "0"}, "/w", tmp_path / ".second-brain")
+
+
+def test_hook_spawned_session_not_collected(cfg_path, brain, log_dir):
+    env = {"CLAUDE_HOOK_SPAWNED": "1"}
+    run_hook("user-prompt", json.dumps(prompt_payload()), env, NOW, cfg_path, log_dir)
+    run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), env, NOW, cfg_path, log_dir)
+    n = write_note(brain / "base" / "a.md", "n-1")
+    run_hook("post-tool-use", json.dumps(read_payload(n)), env, NOW, cfg_path, log_dir)
+    assert not (brain / "inbox").exists() and not (brain / "usage").exists()

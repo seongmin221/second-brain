@@ -25,6 +25,7 @@
 - hook은 어떤 경우에도 exit 0으로 끝나고 세션을 막지 않는다. 예외는 `~/.second-brain/logs/hook-errors.log`에 `<ts> <event> <예외 클래스>: <메시지>` 한 줄로 남긴다.
 - stdout에는 `session-start`만 JSON 객체 하나를 쓴다. 나머지 hook은 stdout에 아무것도 쓰지 않는다.
 - 수집 끄기: 환경 변수 `SB_DISABLE_HOOKS=1`이거나 hook 입력의 `cwd`가 `~/.second-brain/` 아래(루틴 실행 폴더 `~/.second-brain/run` 포함)이면 수집·사용 기록 hook과 `sb-note`는 아무것도 쓰지 않는다. 2단계 이후 루틴·봇은 `~/.second-brain/run`에서 `SB_DISABLE_HOOKS=1`로 `claude -p`를 띄운다 (D25, D33).
+- 다른 hook이 떼어 낸 `claude -p` 세션(예: 사용자의 log-conversation hook, Stop·SessionEnd·PreCompact 때 실행)은 `CLAUDE_HOOK_SPAWNED=1`을 갖는다. 이것도 끄기로 본다(수집·사용 기록·`sb-note` 모두). Task 11 실제 설치에서 자동 세션 파일이 수집함에 생겨 더했다 (2026-12-05).
 - 용도마다 저장소는 하나다. 설정의 `brain_root`만 쓰고, 그 경로가 지금 없으면(예: 회사용 기기에서 WORKS가 없음) 수집과 사용 기록을 건너뛴다. 다른 곳에 대신 쓰지 않는다 (D35, D61).
 - 수집함 본문 정리(D68): 자유 텍스트 필드에만 한다. 펜스 코드 블록(```` ``` ````·`~~~`)은 `[코드 n줄 생략]`(n은 여는·닫는 줄을 뺀 본문 줄 수)으로 바꾸고, 알려진 형식의 비밀값만 가리고(`[REDACTED]`), 길이는 자르지 않는다. 구조 값(`ts`, `session_id`, `device`, `cwd`, `kind`, `transcript_path`)은 그대로 둔다.
 - 수집함에는 도구 호출·도구 결과·파일 내용을 적지 않는다. 예외는 `AskUserQuestion`의 질문·선택지·답이다.
@@ -581,7 +582,7 @@ def test_skill_frontmatter():                     # skill/second-brain/SKILL.md 
   - `link(src: Path, dst: Path) -> str`: `dst`가 없거나 링크면 (다시) 건다. 링크가 아닌 파일·폴더면 `InstallError`.
   - `install(app: Path, cfg: Config, home: Path, now: datetime, force_config: bool = False) -> list[str]`: 한 일을 한 줄씩 돌려준다. 순서:
     1. `home/.second-brain/config.json`: 없으면 쓴다. 있고 내용이 다르면 `force_config` 없이는 `InstallError`. 비교는 install이 정하는 값(`purpose`, `device`, `brain_root`)만 한다. 다시 쓸 때(`force_config` 포함)도 기존 파일의 `messenger`와 1단계가 모르는 키는 그대로 이어 쓴다. 기존 파일이 깨져 있으면 `force_config`일 때만 새로 쓴다 (2026-12-05 리뷰 뒤 사용자 결정). `home/.second-brain/{logs,run}`을 만든다.
-    2. `init_brain(cfg.brain_root)`
+    2. `init_brain(cfg.brain_root)` — 폴더는 `mkdir(parents=True, exist_ok=True)`로 만든다. Task 11 첫 설치에서 iCloud 경로의 같은 폴더가 동시에 만들어져 실패했기 때문이다 (2026-12-05).
     3. 링크: `home/.local/bin/sb` → `app/bin/sb`, `home/.local/bin/sb-note` → `app/bin/sb-note`, `home/.claude/skills/second-brain` → `app/skill/second-brain`
     3-1. (D83) 장기기억 원본을 한 번 읽어 로컬 사본을 만든다(있을 때). `important/index.md`가 아직 내려받지 않은(dataless) 파일이면 한 일 목록에 "경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요"를 넣는다. 설치는 실패시키지 않는다.
     4. `home/.claude/settings.json`을 `settings.json.bak-<YYYYmmddHHMMSS>`로 복사한 뒤 `merge_settings(…, home/".local/bin/sb")` 결과를 `indent=2, ensure_ascii=False`로 원자적으로 쓴다. 파일이 없으면 `{}`에서 시작한다.

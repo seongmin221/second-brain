@@ -144,3 +144,8 @@ def test_broken_config_says_broken(tmp_path):
     bad.write_text("{", encoding="utf-8")
     code, out, err = run_note(["decision", "x"], ENV, "/w", NOW, bad)
     assert code == 1 and "잘못되어" in err
+
+
+def test_hook_spawned_session_note_skipped(cfg_path, brain):
+    code, out, _ = run_note(["decision", "x"], {**ENV, "CLAUDE_HOOK_SPAWNED": "1"}, "/w", NOW, cfg_path)
+    assert (code, out) == (0, "sb-note: 건너뜀 (수집 꺼짐)\n") and not inbox(brain).exists()

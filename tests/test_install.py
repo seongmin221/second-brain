@@ -314,3 +314,27 @@ def test_install_warns_when_brain_dataless(env, monkeypatch):
     done = install(app, cfg, home, NOW)
     assert any("Keep Downloaded" in d and str(cfg.brain_root) in d for d in done)
     assert (home / ".claude" / "settings.json").exists()  # 설치는 실패하지 않는다
+
+
+# --- 실제 설치에서 찾은 것: 같은 폴더가 동시에 만들어져도 init_brain이 실패하지 않는다 ---
+
+def test_init_brain_twice_is_safe(tmp_path):
+    root = tmp_path / "second-brain"
+    init_brain(root)
+    assert init_brain(root) == []
+
+
+def test_init_brain_tolerates_folder_created_concurrently(tmp_path, monkeypatch):
+    root = tmp_path / "second-brain"
+    for d in BRAIN_DIRS:
+        (root / d).mkdir(parents=True)
+    # is_dir 확인 때는 없었는데 mkdir 때는 다른 쪽(iCloud 등)이 이미 만든 상황: 경로마다 첫 확인만 "없음"
+    seen = set()
+
+    def racy_is_dir(self):
+        if self.parent in (root, root / "archive") and self not in seen:
+            seen.add(self)
+            return False
+        return os.path.isdir(str(self))
+    monkeypatch.setattr(Path, "is_dir", racy_is_dir)
+    init_brain(root)  # FileExistsError가 나면 실패
