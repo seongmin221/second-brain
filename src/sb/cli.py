@@ -29,6 +29,14 @@ def _hook(args: List[str]) -> int:
     return 0
 
 
+def _note(args: List[str]) -> int:
+    from sb.note import run_note
+    code, out, err = run_note(args, os.environ, os.getcwd(), datetime.now().astimezone(), _config_path())
+    sys.stdout.write(out)
+    sys.stderr.write(err)
+    return code
+
+
 def main(argv: List[str]) -> int:
     if not argv:
         sys.stderr.write(USAGE)
@@ -36,5 +44,7 @@ def main(argv: List[str]) -> int:
     cmd, args = argv[0], argv[1:]
     if cmd == "hook":
         return _hook(args)
+    if cmd == "note":
+        return _note(args)
     sys.stderr.write(USAGE)
     return 2
