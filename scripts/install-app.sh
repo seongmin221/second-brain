@@ -17,6 +17,12 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# 로컬 경로 source는 절대 경로로 바꾼다. 상대 경로를 remote set-url에 넣으면 설치본 기준으로 풀려
+# (예: ".") 설치본이 자기 자신에서 fetch하고, 갱신이 안 된 채 성공처럼 끝난다.
+if [ -d "$SOURCE" ]; then
+  SOURCE="$(cd "$SOURCE" && pwd)"
+fi
+
 if [ ! -d "$APP/.git" ]; then
   mkdir -p "$(dirname "$APP")"
   git clone --quiet "$SOURCE" "$APP"

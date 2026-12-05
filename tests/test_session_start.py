@@ -107,3 +107,29 @@ def test_no_cwd_means_no_project(cfg, tmp_path, monkeypatch):
     monkeypatch.chdir(repo)
     ctx, _ = build_context(cfg, None, False)
     assert "엉뚱한 프로젝트" not in ctx
+
+
+def test_non_utf8_index_drops_only_index(cfg, repo_cwd):
+    (cfg.brain_root / "important").mkdir(parents=True)
+    (cfg.brain_root / "important" / "index.md").write_bytes("장기기억".encode("cp949"))
+    write(cfg.brain_root / "projects" / "second-brain.md", "## 현재 상태\n- 지금 할 일\n")
+    ctx, warns = build_context(cfg, repo_cwd, False)
+    assert "- 지금 할 일" in ctx
+    assert warns == ["Second Brain: 장기기억을 읽지 못해 건너뜀 (UnicodeDecodeError)"]
+
+
+def test_unreadable_project_file_warning_particle(cfg, repo_cwd, monkeypatch):
+    write(cfg.brain_root / "projects" / "second-brain.md", "## 현재 상태\n- x\n")
+
+    def boom(path):
+        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+    monkeypatch.setattr(ss, "current_state", boom)
+    _, warns = build_context(cfg, repo_cwd, False)
+    assert warns == ["Second Brain: 작업 일지를 읽지 못해 건너뜀 (OSError)"]
+
+
+def test_huge_state_trimmed(cfg, repo_cwd):
+    write(cfg.brain_root / "projects" / "second-brain.md",
+          "## 현재 상태\n" + "".join(f"- 할 일 {i}\n" for i in range(200000)))
+    ctx, warns = build_context(cfg, repo_cwd, False)
+    assert len(ctx) <= CONTEXT_LIMIT and "- 할 일 0" in ctx and "…(잘림)" in ctx

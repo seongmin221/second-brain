@@ -20,3 +20,16 @@ def test_atomic_write_replaces(tmp_path):
     atomic_write_text(p, "b")
     assert p.read_text(encoding="utf-8") == "b"
     assert [x.name for x in p.parent.iterdir()] == ["f.txt"]
+
+
+def test_atomic_write_keeps_symlink_and_mode(tmp_path):
+    import os
+    target = tmp_path / "dotfiles" / "settings.json"
+    target.parent.mkdir()
+    target.write_text("old", encoding="utf-8")
+    os.chmod(target, 0o644)
+    link = tmp_path / "settings.json"
+    link.symlink_to(target)
+    atomic_write_text(link, "new")
+    assert link.is_symlink() and target.read_text(encoding="utf-8") == "new"
+    assert (os.stat(target).st_mode & 0o777) == 0o644

@@ -61,6 +61,11 @@ def _dict_at(obj: object, key: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _str(value: object) -> str:
+    """도구 입력의 글 필드가 문자열이 아니어도 질문 기록 전체를 잃지 않게 한다."""
+    return value if isinstance(value, str) else ""
+
+
 def _ask_user_question(cfg: Config, payload: dict, now: datetime) -> None:
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     response = payload.get("tool_response")
@@ -71,13 +76,13 @@ def _ask_user_question(cfg: Config, payload: dict, now: datetime) -> None:
     for q in tool_input.get("questions") or []:
         if not isinstance(q, dict):
             continue
-        text = q.get("question", "")
+        text = _str(q.get("question"))
         answer = answers.get(text)
         found = found or isinstance(answer, str)
         item = {
             "question": clean_text(text),
-            "header": clean_text(q.get("header", "")),
-            "options": [clean_text(o.get("label", "")) for o in q.get("options") or [] if isinstance(o, dict)],
+            "header": clean_text(_str(q.get("header"))),
+            "options": [clean_text(_str(o.get("label"))) for o in q.get("options") or [] if isinstance(o, dict)],
             "multi": bool(q.get("multiSelect")),
             "answer": clean_text(answer) if isinstance(answer, str) else None,
         }
@@ -133,11 +138,14 @@ def _session_start(stdin_text: str, env: Mapping[str, str], now: datetime,
         if not isinstance(payload, dict):
             raise ValueError("hook 입력이 JSON 객체가 아님")
         cwd = payload.get("cwd") or ""
+        cfg_error = None
         try:
             cfg = load_config(config_path)
-        except ConfigError:
-            cfg = None
+        except ConfigError as e:
+            cfg, cfg_error = None, e
         context, warnings = build_context(cfg, Path(cwd) if cwd else None, collection_disabled(env, cwd))
+        if cfg_error is not None and Path(config_path).exists():  # 파일은 있는데 깨졌으면 "없음"이 아니라 그 이유를 알린다
+            warnings = [f"Second Brain: {cfg_error}"]
         return _session_start_output(context, warnings)
     except Exception as e:
         _log_error(Path(log_dir), now, "session-start", e)

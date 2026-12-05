@@ -66,3 +66,24 @@ def test_clean_text_does_both():
 
 def test_clean_obj_nested():
     assert clean_obj({"a": ["token: abc123"], "k": 1}) == {"a": ["token: [REDACTED]"], "k": 1}
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("DB_PASSWORD=hunter2", "DB_PASSWORD=[REDACTED]"),
+    ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
+    ("client_secret: abc123", "client_secret: [REDACTED]"),
+    ("access_token=abcdef", "access_token=[REDACTED]"),
+    ("OPENAI_API_KEY=abc", "OPENAI_API_KEY=[REDACTED]"),
+    ('{"password": "hunter 2", "x": 1}', '{"password": [REDACTED], "x": 1}'),
+])
+def test_key_value_with_prefix_or_quotes(text, expected):
+    assert redact(text) == expected
+
+
+def test_key_value_word_not_key_kept():
+    assert redact("tokenizer: bert") == "tokenizer: bert"
+
+
+def test_single_line_triple_backticks_are_inline():
+    t = "```ls``` 실행해 줘\n다음 줄은 결정"
+    assert strip_code_blocks(t) == t

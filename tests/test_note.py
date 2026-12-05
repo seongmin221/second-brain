@@ -137,3 +137,10 @@ def test_bin_entry_point(tmp_path, cfg_path, brain):
                        cwd=str(tmp_path))
     assert (r.returncode, r.stdout) == (0, "sb-note: 기록됨\n")
     assert read_lines(inbox(brain))[-1]["note_kind"] == "scope"
+
+
+def test_broken_config_says_broken(tmp_path):
+    bad = tmp_path / "config.json"
+    bad.write_text("{", encoding="utf-8")
+    code, out, err = run_note(["decision", "x"], ENV, "/w", NOW, bad)
+    assert code == 1 and "잘못되어" in err

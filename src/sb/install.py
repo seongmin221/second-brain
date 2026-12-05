@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import shlex
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -52,7 +53,8 @@ def merge_settings(settings: dict, sb_bin: Path) -> dict:
             del hooks[event]
 
     def cmd(event: str) -> dict:
-        return {"type": "command", "command": f"{sb_bin} hook {event}", "timeout": HOOK_TIMEOUT}
+        # 홈 경로에 공백이 있어도 셸이 나누지 않게 따옴표로 감싼다 (_SB_HOOK_RE가 sb' hook 꼴도 알아본다).
+        return {"type": "command", "command": f"{shlex.quote(str(sb_bin))} hook {event}", "timeout": HOOK_TIMEOUT}
 
     hooks.setdefault("UserPromptSubmit", []).append({"hooks": [cmd("user-prompt")]})
     hooks.setdefault("PostToolUse", []).append({"matcher": "AskUserQuestion|Read", "hooks": [cmd("post-tool-use")]})

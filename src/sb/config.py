@@ -12,8 +12,9 @@ DEFAULT_CONFIG_PATH = SB_HOME / "config.json"
 LOG_DIR = SB_HOME / "logs"
 
 PURPOSES = ("personal", "work")
-_DEVICE_RE = re.compile(r"^[a-z0-9-]+$")
-_SESSION_RE = re.compile(r"^[A-Za-z0-9-]+$")
+# $는 끝의 줄바꿈 앞에서도 맞으므로 \Z로 문자열 끝을 고정한다.
+_DEVICE_RE = re.compile(r"^[a-z0-9-]+\Z")
+_SESSION_RE = re.compile(r"^[A-Za-z0-9-]+\Z")
 
 
 class ConfigError(Exception):
@@ -50,11 +51,14 @@ def config_from_dict(data: object) -> Config:
     root = data.get("brain_root")
     if not isinstance(root, str) or not root.strip():
         raise ConfigError("brain_root가 없음")
+    brain_root = Path(root).expanduser()
+    if not brain_root.is_absolute():  # 상대 경로는 hook마다 다른 작업 폴더 기준으로 풀려 엉뚱한 곳에 쓴다
+        raise ConfigError(f"brain_root는 절대 경로여야 함: {root!r}")
     messenger = data.get("messenger")
     if messenger is not None:
         if not isinstance(messenger, dict) or not isinstance(messenger.get("type"), str):
             raise ConfigError("messenger는 null 또는 type이 있는 객체여야 함")
-    return Config(purpose, device, Path(root).expanduser(), messenger)
+    return Config(purpose, device, brain_root, messenger)
 
 
 def config_to_dict(cfg: Config) -> dict:

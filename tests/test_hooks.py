@@ -296,3 +296,33 @@ def test_session_start_on_exception_still_guide(cfg_path, brain, log_dir, monkey
 def test_session_start_bad_input_still_guide(cfg_path, log_dir):
     out = json.loads(run_hook("session-start", "{", {}, NOW, cfg_path, log_dir))
     assert out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+
+
+def test_session_start_broken_config_says_why(tmp_path, log_dir):
+    bad = tmp_path / "config.json"
+    bad.write_text("{", encoding="utf-8")
+    out = json.loads(run_hook("session-start", json.dumps(start_payload()), {}, NOW, bad, log_dir))
+    assert "설정 파일을 읽지 못함" in out["systemMessage"]
+
+
+def test_ask_non_string_fields_still_recorded(cfg_path, brain, log_dir):
+    p = ask_payload()
+    p["tool_input"]["questions"][0]["header"] = None
+    p["tool_input"]["questions"][0]["options"][0]["label"] = None
+    run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir)
+    item = read_lines(inbox(brain))[-1]["items"][0]
+    assert item["header"] == "" and item["options"][0] == "" and item["answer"] == "한식"
+
+
+def test_bin_hook_non_utf8_locale(tmp_path, cfg_path, brain):
+    import subprocess
+    repo = Path(__file__).resolve().parent.parent
+    env = {"LC_ALL": "en_US.ISO8859-1", "HOME": str(tmp_path), "SB_CONFIG": str(cfg_path)}
+    r = subprocess.run([str(repo / "bin" / "sb"), "hook", "session-start"], input=json.dumps(start_payload()).encode("utf-8"),
+                       capture_output=True, env=env)
+    assert r.returncode == 0, r.stderr
+    assert "## Second Brain" in json.loads(r.stdout.decode("utf-8"))["hookSpecificOutput"]["additionalContext"]
+    r = subprocess.run([str(repo / "bin" / "sb"), "hook", "user-prompt"],
+                       input=json.dumps(prompt_payload(prompt="한글 질문"), ensure_ascii=False).encode("utf-8"),
+                       capture_output=True, env=env)
+    assert r.returncode == 0 and read_lines(inbox(brain))[-1]["text"] == "한글 질문"

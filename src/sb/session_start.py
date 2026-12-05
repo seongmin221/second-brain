@@ -44,13 +44,25 @@ def current_state(project_file: Path) -> Optional[str]:
 
 
 def _read_optional(path: Path, label: str, warns: List[str], reader=None) -> Optional[str]:
-    if not path.exists():
-        return None
+    """label은 조사까지 붙여 받는다 (예: "장기기억을", "작업 일지를").
+    UTF-8이 아닌 파일(UnicodeDecodeError)도 그 부분만 빼고 경고한다."""
     try:
+        if not path.exists():
+            return None
         return (reader or _read_text)(path)
-    except OSError as e:
-        warns.append(f"Second Brain: {label}을 읽지 못해 건너뜀 ({type(e).__name__})")
+    except (OSError, ValueError) as e:
+        warns.append(f"Second Brain: {label} 읽지 못해 건너뜀 ({type(e).__name__})")
         return None
+
+
+def _cap(lines: List[str], limit: int) -> Tuple[List[str], bool]:
+    """limit자를 넘는 뒷줄은 어차피 들어갈 수 없으므로 미리 버린다 (아래 줄 단위 맞춤이 느려지지 않게)."""
+    total = 0
+    for i, line in enumerate(lines):
+        total += len(line) + 1
+        if total > limit:
+            return lines[:i], True
+    return lines, False
 
 
 def _block(header: str, lines: List[str], cut: bool) -> str:
@@ -65,13 +77,16 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
     if not brain_available(cfg):
         return guide, [f"Second Brain: 저장소({cfg.brain_root})가 없어 이 세션은 수집·사용 기록을 건너뜀"]
 
-    index = _read_optional(cfg.brain_root / "important" / "index.md", "장기기억", warns)
+    index = _read_optional(cfg.brain_root / "important" / "index.md", "장기기억을", warns)
     index_lines = index.rstrip("\n").splitlines() if index and index.strip() else []
 
     state_lines: List[str] = []
-    project = project_name(Path(cwd)) if cwd else None
+    try:
+        project = project_name(Path(cwd)) if cwd else None
+    except OSError:  # 상위 폴더 권한 등으로 .git을 못 보면 작업 일지만 건너뛴다
+        project = None
     if project:
-        state = _read_optional(cfg.brain_root / "projects" / f"{project}.md", "작업 일지", warns, current_state)
+        state = _read_optional(cfg.brain_root / "projects" / f"{project}.md", "작업 일지를", warns, current_state)
         state_lines = state.splitlines() if state else []
 
     index_header = "\n\n## 장기기억\n"
@@ -88,6 +103,10 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
 
     ctx = render()
     original = len(ctx)
+    if original > CONTEXT_LIMIT:
+        state_lines, state_cut = _cap(state_lines, CONTEXT_LIMIT)
+        index_lines, index_cut = _cap(index_lines, CONTEXT_LIMIT)
+        ctx = render()
     while len(ctx) > CONTEXT_LIMIT and state_lines:
         state_lines.pop()
         state_cut = True

@@ -208,3 +208,25 @@ def test_install_app_stops_on_dirty_app(tmp_path, source_repo):
     (tmp_path / "app" / "bin" / "sb").write_text("changed", encoding="utf-8")
     r = run_install_app(tmp_path, source_repo)
     assert r.returncode != 0 and "커밋 안 된 변경" in r.stderr
+
+
+def test_merge_quotes_path_with_space():
+    sb = Path("/Users/John Smith/.local/bin/sb")
+    out = merge_settings({}, sb)
+    assert cmds(out, "Stop") == ["'/Users/John Smith/.local/bin/sb' hook stop"]
+    assert merge_settings(out, sb) == out
+
+
+def test_install_app_relative_source_updates(tmp_path, source_repo):
+    assert run_install_app(tmp_path, source_repo).returncode == 0
+    (source_repo / "NEW").write_text("x", encoding="utf-8")
+    git(source_repo, "add", "-A")
+    git(source_repo, "commit", "-q", "-m", "two")
+    home = tmp_path / "home"
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "SB_APP_DIR": str(tmp_path / "app")}
+    r = subprocess.run(
+        ["bash", str(REPO / "scripts" / "install-app.sh"), "--source", ".", "--",
+         "--purpose", "personal", "--device", "macbook-air", "--brain-root", str(tmp_path / "cloud" / "second-brain")],
+        capture_output=True, text=True, env=env, cwd=str(source_repo))
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "app" / "NEW").exists()

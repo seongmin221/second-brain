@@ -82,3 +82,15 @@ def test_brain_unavailable_when_missing(tmp_path):
 def test_search_roots_only_existing(tmp_path):
     (tmp_path / "base").mkdir()
     assert search_roots(Config("personal", "m", tmp_path, None)) == [tmp_path / "base"]
+
+
+def test_relative_brain_root_rejected(tmp_path):
+    with pytest.raises(ConfigError):
+        load_config(write_cfg(tmp_path, brain_root="second-brain"))
+
+
+def test_trailing_newline_ids_rejected(tmp_path):
+    from sb.config import valid_session_id
+    assert not valid_session_id("abc\n")
+    with pytest.raises(ConfigError):
+        load_config(write_cfg(tmp_path, device="macbook\n"))

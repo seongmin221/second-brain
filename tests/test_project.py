@@ -41,3 +41,20 @@ def test_home_is_none(tmp_path):
 def test_root_is_none(tmp_path):
     from pathlib import Path
     assert project_name(Path("/"), home=tmp_path) is None
+
+
+def test_bare_repo_worktree_uses_repo_name(tmp_path):
+    bare = tmp_path / "code" / "proj.git"
+    (bare / "worktrees" / "w").mkdir(parents=True)
+    wt = tmp_path / "w"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {bare}/worktrees/w\n", encoding="utf-8")
+    assert project_name(wt, home=tmp_path / "home") == "proj"
+
+
+def test_home_git_is_not_a_project(tmp_path):
+    home = tmp_path / "home"
+    (home / ".git").mkdir(parents=True)
+    (home / "Desktop").mkdir()
+    assert project_name(home, home=home) is None
+    assert project_name(home / "Desktop", home=home) == "Desktop"

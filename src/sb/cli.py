@@ -41,8 +41,8 @@ def _roots(args: List[str]) -> int:
     from sb.config import ConfigError, brain_available, load_config, search_roots
     try:
         cfg = load_config(_config_path())
-    except ConfigError:
-        sys.stderr.write("sb roots: 설정 파일이 없음\n")
+    except ConfigError as e:
+        sys.stderr.write(f"sb roots: {e}\n")
         return 1
     if not brain_available(cfg):
         sys.stderr.write(f"sb roots: 저장소가 없음: {cfg.brain_root}\n")
@@ -65,8 +65,9 @@ def _install(args: List[str]) -> int:
     parser.add_argument("--force-config", action="store_true")
     ns = parser.parse_args(args)
     try:
+        brain_root = os.path.abspath(os.path.expanduser(ns.brain_root))  # 상대 경로는 지금 폴더 기준으로 고정
         cfg = config_from_dict({"purpose": ns.purpose, "device": ns.device,
-                                "brain_root": ns.brain_root, "messenger": None})
+                                "brain_root": brain_root, "messenger": None})
         app = Path(__file__).resolve().parents[2]
         done = install(app, cfg, Path.home(), datetime.now().astimezone(), ns.force_config)
     except (ConfigError, InstallError) as e:
@@ -76,7 +77,17 @@ def _install(args: List[str]) -> int:
     return 0
 
 
+def _utf8_stdio() -> None:
+    """hook 입력·출력은 UTF-8 JSON이다. 로캘이 UTF-8이 아니어도 깨지거나 인코딩 오류로 죽지 않게 맞춘다."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: List[str]) -> int:
+    _utf8_stdio()
     if not argv:
         sys.stderr.write(USAGE)
         return 2

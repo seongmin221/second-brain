@@ -70,8 +70,10 @@ def run_note(argv: List[str], env: Mapping[str, str], cwd: str, now: datetime,
         return 1, "", "sb-note: 세션 id(CLAUDE_CODE_SESSION_ID)가 없어 기록하지 않음\n"
     try:
         cfg = load_config(config_path)
-    except ConfigError:
-        return 1, "", "sb-note: 설정 파일이 없어 기록하지 않음\n"
+    except ConfigError as e:
+        if not Path(config_path).exists():
+            return 1, "", "sb-note: 설정 파일이 없어 기록하지 않음\n"
+        return 1, "", f"sb-note: 설정 파일이 잘못되어 기록하지 않음 ({e})\n"
     if not brain_available(cfg):
         return 0, f"sb-note: 건너뜀 (저장소 없음: {cfg.brain_root})\n", ""
     fields = {"note_kind": cmd.kind, "text": clean_text(cmd.text)}
