@@ -257,7 +257,7 @@ def test_clean_obj_nested():                  # {"a": ["token: abc123"], "k": 1}
 {"v": 1, "ts": "2026-12-05T10:00:00+09:00", "session_id": "...", "device": "macbook-air",
  "cwd": "/Users/...", "kind": "user", "transcript_path": "/Users/.../x.jsonl", "text": "..."}
 ```
-- `kind`: `user`(사용자 메시지), `qa`(질문 답변), `assistant`(Claude 답변), `note`(sb-note 메모)
+- `kind`: `user`(사용자 메시지), `agent`(다른 에이전트가 `hc send`로 보낸 메시지), `qa`(질문 답변), `assistant`(Claude 답변), `note`(sb-note 메모)
 - `ts`는 로컬 시간대 ISO8601 초 단위. `transcript_path`는 hook 입력에 있을 때만 넣는다 (설계 "함께 적는 것").
 
 **Interfaces:**
@@ -268,6 +268,7 @@ def test_clean_obj_nested():                  # {"a": ["token: abc123"], "k": 1}
   - `hooks.collection_disabled(env: Mapping[str, str], cwd: str, sb_home: Path = SB_HOME) -> bool`: Global Constraints의 끄기 규칙
   - `hooks.run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime, config_path: Path, log_dir: Path) -> str`: 돌려준 문자열이 stdout이다. `event`는 `user-prompt`, `post-tool-use`, `stop`, `session-start`. 이 Task는 `user-prompt`만 처리하고 나머지는 `""`(Task 5·7·8이 채운다).
   - `user-prompt`: `kind "user"`, `text = clean_text(payload["prompt"])`. 빈 프롬프트는 적지 않는다.
+    - 프롬프트가 `<hc from=`으로 시작하면(앞 공백 허용) `kind "agent"`로 적고, 보낸 주소가 있으면 `"from"`(예: `"t10"`)을 더한다. 본문 정리는 같다. 사용자 글이 아니므로 2단계 추출이 사용자 결정으로 보지 않게 하려는 것이다 (2026-12-05 사용자 결정).
   - `cli.main(["hook", event])`: stdin을 읽고 `run_hook`을 부르고 결과를 그대로 쓰고 0. `config_path`는 env `SB_CONFIG`, 없으면 `DEFAULT_CONFIG_PATH`.
 
 - [ ] **Step 1: 실패하는 테스트 작성**

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Mapping
@@ -45,10 +46,21 @@ def _entry(cfg: Config, payload: dict, kind: str, now: datetime, **fields) -> di
                       transcript_path=payload.get("transcript_path"), **fields)
 
 
+# hc send로 받은 에이전트 사이 메시지 (예: <hc from="t10">…</hc>). 사용자 글이 아니므로 kind "agent".
+_HC_RE = re.compile(r"""\A\s*<hc\s+from=(?:"([^"]*)"|'([^']*)'|([^\s>]*))""")
+
+
 def _user_prompt(cfg: Config, payload: dict, now: datetime) -> None:
     prompt = payload.get("prompt")
-    if isinstance(prompt, str) and prompt.strip():
+    if not (isinstance(prompt, str) and prompt.strip()):
+        return
+    m = _HC_RE.match(prompt)
+    if m is None:
         append_entry(cfg, _entry(cfg, payload, "user", now, text=clean_text(prompt)))
+        return
+    sender = next((g for g in m.groups() if g), None)
+    extra = {"from": sender} if sender else {}
+    append_entry(cfg, _entry(cfg, payload, "agent", now, text=clean_text(prompt), **extra))
 
 
 def _stop(cfg: Config, payload: dict, now: datetime) -> None:

@@ -342,3 +342,35 @@ def test_hook_spawned_session_not_collected(cfg_path, brain, log_dir):
     n = write_note(brain / "base" / "a.md", "n-1")
     run_hook("post-tool-use", json.dumps(read_payload(n)), env, NOW, cfg_path, log_dir)
     assert not (brain / "inbox").exists() and not (brain / "usage").exists()
+
+
+# --- hc send로 받은 에이전트 사이 메시지는 사용자 글이 아니다 (kind "agent") ---
+
+def _last_entry(brain):
+    return read_lines(brain / "inbox" / f"{load_fixture('user_prompt_submit')['session_id']}.jsonl")[-1]
+
+
+def test_hc_message_recorded_as_agent(cfg_path, brain, log_dir):
+    prompt = '<hc from="t10">매니저: 사용자 결정 2-A. token=abcdef123456 로 간다\n```\nls\n```\n</hc>'
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt=prompt)), {}, NOW, cfg_path, log_dir)
+    e = _last_entry(brain)
+    assert e["kind"] == "agent" and e["from"] == "t10"
+    assert "abcdef123456" not in e["text"] and "[코드 1줄 생략]" in e["text"]
+
+
+def test_hc_message_leading_whitespace(cfg_path, brain, log_dir):
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt="\n  <hc from='t1'>대기</hc>")), {}, NOW, cfg_path, log_dir)
+    e = _last_entry(brain)
+    assert e["kind"] == "agent" and e["from"] == "t1"
+
+
+def test_hc_message_without_from_address(cfg_path, brain, log_dir):
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt="<hc from=>x</hc>")), {}, NOW, cfg_path, log_dir)
+    e = _last_entry(brain)
+    assert e["kind"] == "agent" and "from" not in e
+
+
+def test_hc_mentioned_later_is_user(cfg_path, brain, log_dir):
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt='이거 봐 <hc from="t10">x</hc>')), {}, NOW, cfg_path, log_dir)
+    e = _last_entry(brain)
+    assert e["kind"] == "user" and "from" not in e
