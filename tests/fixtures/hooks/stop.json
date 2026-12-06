@@ -1,0 +1,15 @@
+{
+  "session_id": "11111111-2222-3333-4444-555555555555",
+  "transcript_path": "/Users/tester/.claude/projects/-Users-tester-work-demo/11111111-2222-3333-4444-555555555555.jsonl",
+  "cwd": "/Users/tester/work/demo",
+  "prompt_id": "16a1bf82-5fd9-44b3-bc4b-fd5aa8bea892",
+  "permission_mode": "auto",
+  "effort": {
+    "level": "medium"
+  },
+  "hook_event_name": "Stop",
+  "stop_hook_active": false,
+  "last_assistant_message": "결론은 A안입니다.\n\n```python\nprint(1)\n```",
+  "background_tasks": [],
+  "session_crons": []
+}
