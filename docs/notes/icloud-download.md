@@ -10,15 +10,19 @@
 - `brctl help`의 명령 목록: `diagnose`, `log`, `dump`, `status`, `accounts`, `quota`, `monitor`, `spotlight`. **`download`(와 `evict`)가 없다.** 예전 macOS에 있던 `brctl download <경로>`는 이 버전에서 쓸 수 없다.
 - `fileproviderctl` 도움말에도 내려받기(materialize, download) 명령이 없다.
 
-## 고른 방법 (결정 B, 2026-12-05 사용자 결정)
+## 내려받기 요청은 하지 않는다 (D84, 2026-12-06)
 
-내려받지 않은(dataless) 파일은 읽으면 iCloud가 내려받는다. 그래서 SessionStart가 원본을 못 읽었을 때(내려받지 않음 또는 3초 초과) 떼어 낸 python 프로세스가 그 파일을 한 번 끝까지 읽는다 (`src/sb/prefetch.py`).
+처음(결정 B, 2026-12-05)에는 SessionStart가 원본을 못 읽으면 떼어 낸 python 프로세스가 그 파일을 한 번 읽어 내려받게 했다 (`src/sb/prefetch.py`). 실제 기기에서 이것이 작동하지 않아 없앴다.
 
-- brctl 확인은 하지 않는다 (이 기기에 없음).
-- iCloud 경로(`~/Library/Mobile Documents/` 아래)만. WORKS는 건너뛴다.
-- `start_new_session=True`, 입출력 DEVNULL, 기다리지 않는다.
-- 떼어 낸 프로세스는 스스로 10분(`MAX_SECONDS = 600`) 상한을 두고 넘으면 끝낸다. macOS에는 `timeout` 명령이 없다.
-- 같은 파일에 이미 돌고 있으면 또 띄우지 않는다. 잠금 파일은 `~/.second-brain/cache/prefetch/<경로 sha1>.lock`이고 안에 자식 pid를 적는다. pid가 죽었거나 잠금이 상한+1분보다 오래됐으면 새로 띄운다.
+2026-12-06, MacBook Air · user에서 확인한 것:
+- Mac mini가 쓴 수집함 파일(dataless, `st_flags` 0x40000060)을 Claude Code가 띄운 프로세스(Bash 도구, 샌드박스 끔 포함)에서 읽으면 곧바로 `OSError(11, 'Resource deadlock avoided')`가 난다. 기다려도 내려받지 않는다.
+- 같은 파일을 일반 터미널에서 `head`로 읽으면 내려받아지고 내용이 나온다.
+- hook도 Claude Code가 띄우므로, hook에서 떼어 낸 프로세스도 같은 제한을 받는다고 본다. 그래서 그 내려받기 요청은 아무 일도 하지 않았다.
+
+지금 방식:
+- 최신본 보장은 brain 폴더의 Finder "다운로드 상태 유지(Keep Downloaded)" 설정이 맡는다. 설치기가 끝에 확인해 경고한다.
+- SessionStart는 원본이 dataless면 로컬 사본을 넣고, `systemMessage`에 Keep Downloaded 설정 경고를 한 줄 더한다. 시간 초과·읽기 오류에는 이 경고를 붙이지 않는다 (원인이 다를 수 있다).
+- Claude Code 밖에서 내려받는 LaunchAgent는 기기마다 백그라운드 작업이 늘어 만들지 않았다. Keep Downloaded가 켜져 있으면 필요 없다.
 
 ## dataless 판별
 

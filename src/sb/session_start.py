@@ -3,7 +3,10 @@ Claude Code의 additionalContext 상한(10,000자) 안인 9,500자에 맞춘다.
 
 D83: 원본은 데몬 스레드에서 전체 READ_BUDGET초 안에 읽는다. 읽으면 로컬 사본(~/.second-brain/cache/<purpose>/)을
 고쳐 쓰고, 못 읽으면(내려받지 않음·시간 초과·오류·저장소 없음) 사본을 "로컬 사본" 표시와 함께 넣는다.
-원본 파일이 정상적으로 없으면 사본을 쓰지도 쓰지 않는다(새 brain과 읽기 실패를 구분)."""
+원본 파일이 정상적으로 없으면 사본을 쓰지도 쓰지 않는다(새 brain과 읽기 실패를 구분).
+
+D84: Claude Code가 띄운 프로세스는 내려받지 않은 iCloud 파일을 내려받지 못한다(EDEADLK). 그래서 hook에서
+내려받기를 요청하지 않고, 원본이 내려받아지지 않았으면 Keep Downloaded 설정을 경고한다."""
 from __future__ import annotations
 
 import os
@@ -15,7 +18,6 @@ from typing import Callable, Dict, List, Optional, Tuple
 from sb import config as _config
 from sb.config import Config
 from sb.fsio import atomic_write_text
-from sb.prefetch import request_download as _request_download
 from sb.project import project_name
 
 SB_HOME = _config.SB_HOME  # 테스트가 바꾼다
@@ -180,12 +182,6 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
             continue
         if status == MISSING:
             continue
-        if status in (DATALESS, TIMEOUT):
-            try:
-                _request_download(src, sb_home)
-            except Exception as e:
-                if on_error is not None:
-                    on_error(e)
         reason = _REASONS.get(status, str(value)) if status != NO_BRAIN else "저장소 없음"
         cached = _read_cache(caches[key])
         if cached is None:
@@ -194,6 +190,8 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
             continue
         texts[key] = cached
         warns.append(f"Second Brain: {labels[key]} 원본을 읽지 못해({reason}) 로컬 사본({cached[1]} 기준)을 넣음")
+    if any(status == DATALESS for status, _ in results.values()):
+        warns.append(keep_downloaded_warning(cfg.brain_root))
 
     def mark(stamp: Optional[str]) -> str:
         return f"(로컬 사본: {stamp} 기준. 원본을 읽지 못함)\n" if stamp else ""
@@ -242,25 +240,27 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
 
 
 
+def keep_downloaded_warning(brain_root: Path) -> str:
+    return (f"Second Brain: 원본이 이 기기에 내려받아지지 않음. Finder에서 brain 폴더를 "
+            f"'다운로드 상태 유지(Keep Downloaded)'로 설정하세요: {brain_root}")
+
+
 def refresh_longterm_cache(cfg: Config, sb_home: Path, budget: float = READ_BUDGET) -> List[str]:
     """설치 끝에 장기기억 원본을 한 번 읽어 사본을 만든다 (D83 §4). 한 일·경고를 한 줄씩 돌려준다.
     설치를 실패시키지 않는다."""
     index = cfg.brain_root / "important" / "index.md"
     cache = cache_dir(Path(sb_home), cfg.purpose) / "important-index.md"
     status, value = read_sources(cfg.brain_root, [index], budget)[index]
-    keep = (f"경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요: {cfg.brain_root}")
     if status == OK:
         try:
             atomic_write_text(cache, str(value))
         except OSError as e:
             return [f"장기기억 사본을 쓰지 못함 ({type(e).__name__}): {cache}"]
         return [f"장기기억 사본 만듦: {cache}"]
-    if status in (DATALESS, TIMEOUT):
-        try:
-            _request_download(index, Path(sb_home))
-        except Exception:
-            pass
-        return [keep]
+    if status == DATALESS:
+        return ["경고: " + keep_downloaded_warning(cfg.brain_root)]
+    if status == TIMEOUT:
+        return [f"장기기억 원본을 {budget:g}초 안에 읽지 못해 사본을 만들지 않음"]
     if status == MISSING:
         return []
     return [f"장기기억 원본을 읽지 못해 사본을 만들지 않음 ({value or status})"]

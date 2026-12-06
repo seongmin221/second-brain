@@ -474,7 +474,7 @@ def test_read_hook_brain_missing(...)         # 저장소 없음 → usage 파�
 - 내려받지 않음·시간 초과·읽기 오류·저장소 없음이면 사본을 넣고, 블록 첫 줄에 `(로컬 사본: <사본 수정 시각 YYYY-MM-DD HH:MM> 기준. 원본을 읽지 못함)`, `systemMessage`에 `Second Brain: 장기기억 원본을 읽지 못해(<이유>) 로컬 사본(<시각> 기준)을 넣음`. 사본도 없으면 지금처럼 경고만. 9,500자 상한은 사본에도 같다.
 - 원본 파일이 정상적으로 없으면(새 brain) 사본을 쓰지도, 지우지도, 넣지도 않는다.
 - 막힌 읽기 스레드가 남으면 hook은 stdout을 쓰고 flush한 뒤 `os._exit(0)`으로 바로 끝난다 (테스트: 읽기가 영원히 막혀도 4초 안에 사본이 든 JSON).
-- 내려받지 않음·시간 초과이고 iCloud 경로면 떼어 낸 python 프로세스(`src/sb/prefetch.py`)가 그 파일을 한 번 읽어 내려받게 한다. 10분 상한, 파일마다 잠금 파일(`~/.second-brain/cache/prefetch/`), WORKS는 건너뜀. 이 기기(macOS 26.2)의 `brctl`에는 `download`가 없어 쓰지 않는다 (`docs/notes/icloud-download.md`).
+- ~~내려받지 않음·시간 초과이고 iCloud 경로면 떼어 낸 python 프로세스(`src/sb/prefetch.py`)가 그 파일을 한 번 읽어 내려받게 한다.~~ **D84(2026-12-06)로 없앰**: Claude Code가 띄운 프로세스는 iCloud 파일을 내려받지 못한다. 대신 원본이 내려받아지지 않았으면 `systemMessage`에 Keep Downloaded 설정 경고를 한 줄 넣는다 (`docs/notes/icloud-download.md`).
 
 `SB_GUIDE` 원문:
 

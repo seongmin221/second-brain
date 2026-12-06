@@ -197,33 +197,51 @@ def test_hook_exits_fast_when_read_blocks_forever(tmp_path):
     assert "시간 초과" in out["systemMessage"]
 
 
-# --- §3: 못 읽은 원본은 백그라운드 내려받기를 요청한다 ---
+# --- D84: 원본이 내려받아지지 않았으면 Keep Downloaded 설정을 경고한다 ---
 
-def test_dataless_and_timeout_request_download(cfg, repo_cwd, monkeypatch):
-    index = cfg.brain_root / "important" / "index.md"
-    write(index, "x\n")
-    asked = []
-    monkeypatch.setattr(ss, "_request_download", lambda p, home: asked.append(p))
+def _dataless(monkeypatch, target):
     real_stat = os.stat
 
     class St:
         st_flags = ss.SF_DATALESS
 
-    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == index else real_stat(p))
-    build_context(cfg, repo_cwd, False)
-    assert asked == [index]
-
-    monkeypatch.setattr(ss, "_stat", real_stat)
-    monkeypatch.setattr(ss, "_read_text", lambda p: time.sleep(5))
-    asked.clear()
-    build_context(cfg, repo_cwd, False, budget=0.2)
-    assert index in asked
+    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == target else real_stat(p))
 
 
-def test_read_error_does_not_request_download(cfg, repo_cwd, monkeypatch):
+def test_dataless_warns_keep_downloaded(cfg, repo_cwd, monkeypatch):
+    index = cfg.brain_root / "important" / "index.md"
+    write(index, "x\n")
+    _dataless(monkeypatch, index)
+    _, warns = build_context(cfg, repo_cwd, False)
+    keep = [w for w in warns if "Keep Downloaded" in w]
+    assert len(keep) == 1 and str(cfg.brain_root) in keep[0]
+
+
+def test_keep_downloaded_warned_once_for_two_dataless(cfg, repo_cwd, monkeypatch):
+    index = cfg.brain_root / "important" / "index.md"
+    write(index, "x\n")
+    proj = cfg.brain_root / "projects" / f"{repo_cwd.name}.md"
+    write(proj, "## 현재 상태\n- y\n")
+    real_stat = os.stat
+
+    class St:
+        st_flags = ss.SF_DATALESS
+
+    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) in (index, proj) else real_stat(p))
+    _, warns = build_context(cfg, repo_cwd, False)
+    assert sum("Keep Downloaded" in w for w in warns) == 1
+
+
+def test_timeout_and_error_do_not_warn_keep_downloaded(cfg, repo_cwd, monkeypatch):
     write(cfg.brain_root / "important" / "index.md", "x\n")
-    asked = []
-    monkeypatch.setattr(ss, "_request_download", lambda p, home: asked.append(p))
+    monkeypatch.setattr(ss, "_read_text", lambda p: time.sleep(5))
+    _, warns = build_context(cfg, repo_cwd, False, budget=0.2)
+    assert not any("Keep Downloaded" in w for w in warns)
     monkeypatch.setattr(ss, "_read_text", lambda p: (_ for _ in ()).throw(OSError("x")))
-    build_context(cfg, repo_cwd, False)
-    assert asked == []
+    _, warns = build_context(cfg, repo_cwd, False)
+    assert not any("Keep Downloaded" in w for w in warns)
+
+
+def test_no_prefetch_module():
+    import importlib.util
+    assert importlib.util.find_spec("sb.prefetch") is None

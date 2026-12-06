@@ -308,7 +308,6 @@ def test_install_warns_when_brain_dataless(env, monkeypatch):
 
     monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == cfg.brain_root / "important" / "index.md"
                         else real_stat(p))
-    monkeypatch.setattr(ss, "_request_download", lambda p, h: None)
     (cfg.brain_root / "important").mkdir(parents=True)
     (cfg.brain_root / "important" / "index.md").write_text("x", encoding="utf-8")
     done = install(app, cfg, home, NOW)
