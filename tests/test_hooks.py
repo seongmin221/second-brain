@@ -460,3 +460,23 @@ def test_brain_check_permission_error_logged(cfg_path, brain, log_dir, monkeypat
     assert run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
     assert not inbox(brain).exists()
     assert len(errors(log_dir)) == 1 and "user-prompt PermissionError" in errors(log_dir)[0]
+
+
+def test_unrecorded_tool_skips_brain_check(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    """기록하지 않는 도구(Bash 등)의 PostToolUse는 멈춘 마운트를 확인하지 않는다. Read는 전처럼 확인한다."""
+    import time
+    real_is_dir = Path.is_dir
+
+    def stalled(self):
+        if self == brain:
+            time.sleep(1.0)
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", stalled)
+    p = {**ask_payload(), "tool_name": "Bash", "tool_input": {"command": "ls"}, "tool_response": {"stdout": ""}}
+    start = time.monotonic()
+    assert run_hook("post-tool-use", json.dumps(p), {}, NOW, cfg_path, log_dir) == ""
+    assert time.monotonic() - start < 0.05
+    assert errors(log_dir) == [] and not stall_budget.reads_pending()
+    assert run_hook("post-tool-use", json.dumps(read_payload(str(brain / "base" / "n.md"))), {}, NOW,
+                    cfg_path, log_dir) == ""
+    assert len(_timeouts(log_dir)) == 1 and "post-tool-use" in _timeouts(log_dir)[0]

@@ -206,6 +206,8 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
         handler = _COLLECTORS.get(event)
         if handler is None:
             return ""
+        if event == "post-tool-use" and payload.get("tool_name") not in _TOOL_COLLECTORS:
+            return ""  # 기록하지 않는 도구는 저장소를 확인하지 않는다 (멈춘 마운트에서 도구마다 기다리지 않게)
         if collection_disabled(env, payload.get("cwd", "")):
             return ""
         try:
