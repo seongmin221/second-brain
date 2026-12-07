@@ -170,11 +170,6 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
     settings = _read_settings(settings_path)
 
     done: List[str] = []
-    if write_config:
-        atomic_write_text(config_path, json.dumps(new_conf, ensure_ascii=False, indent=2) + "\n")
-        done.append(f"설정 씀: {config_path}")
-    else:
-        done.append(f"설정 그대로: {config_path}")
     for d in ("logs", "run"):
         (sb_home / d).mkdir(parents=True, exist_ok=True)
     done += init_brain(cfg.brain_root)
@@ -191,4 +186,10 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
         done.append(f"hook 등록: {settings_path}")
     else:
         done.append(f"hook 그대로: {settings_path}")
+    # 설정은 마지막에 쓴다: 중간에 OSError(권한 등)로 멈추면 config.json이 남지 않아 "설치됨"으로 보이지 않는다.
+    if write_config:
+        atomic_write_text(config_path, json.dumps(new_conf, ensure_ascii=False, indent=2) + "\n")
+        done.append(f"설정 씀: {config_path}")
+    else:
+        done.append(f"설정 그대로: {config_path}")
     return done

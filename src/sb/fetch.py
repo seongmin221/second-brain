@@ -11,15 +11,17 @@ from __future__ import annotations
 
 import errno
 import os
+import sys
 import threading
 from pathlib import Path
-from typing import Callable, Iterable, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 
 from sb import session_start as _ss
 
 FETCH_BUDGET = 8.0  # hook timeout(10초)보다 짧게
 
-LOCAL, FETCHED, MISSING, BLOCKED, ERROR, TIMEOUT = "local", "fetched", "missing", "blocked", "error", "timeout"
+LOCAL, FETCHED, MISSING, BLOCKED, ERROR, TIMEOUT, OUTSIDE = (
+    "local", "fetched", "missing", "blocked", "error", "timeout", "outside")
 
 
 def _materialize(path: Path) -> None:
@@ -49,10 +51,14 @@ def _fetch_one(path: Path) -> str:
         return BLOCKED if e.errno == errno.EDEADLK else ERROR
 
 
-def fetch_file(path: Path, budget: float = FETCH_BUDGET) -> str:
+def fetch_file(path: Path, budget: float = FETCH_BUDGET, root: Optional[Path] = None) -> str:
+    """root를 주면 path가 그 아래일 때만 내려받는다(아니면 OUTSIDE). realpath도 멈춘 마운트에서 막힐 수 있어 스레드에서 비교한다."""
     result = {}
 
     def work() -> None:
+        if root is not None and not is_under(path, root):
+            result["status"] = OUTSIDE
+            return
         result["status"] = _fetch_one(Path(path))
 
     if not _run(work, budget):
@@ -82,9 +88,15 @@ def fetch_tree(roots: Iterable[Path], budget: float = FETCH_BUDGET, suffix: str 
 
 
 def is_under(path: Path, root: Path) -> bool:
-    """경로만 비교한다(실제 파일을 건드리지 않는다)."""
+    """심볼릭 링크를 푼 경로(realpath)로 비교한다. record_read의 resolve()와 맞추고, brain_root를 링크로 적어도
+    실제 경로로 Read하면(또는 그 반대) 내려받기를 건너뛰지 않게 한다. macOS 볼륨은 보통 대소문자를 가리지 않으므로
+    darwin에서는 casefold로 비교한다. realpath는 경로 조각을 lstat만 하므로 dataless 파일을 내려받지 않지만,
+    멈춘 마운트에서는 막힐 수 있어 스레드 안에서 부른다(fetch_file의 root)."""
+    p, r = os.path.realpath(str(path)), os.path.realpath(str(root))
+    if sys.platform == "darwin":
+        p, r = p.casefold(), r.casefold()
     try:
-        Path(os.path.abspath(str(path))).relative_to(Path(os.path.abspath(str(root))))
+        Path(p).relative_to(Path(r))
         return True
     except ValueError:
         return False

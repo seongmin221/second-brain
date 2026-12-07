@@ -112,6 +112,29 @@ def read_sources(brain_root: Path, paths: List[Path], budget: float) -> Dict[Pat
     return {p: results.get(p, (TIMEOUT, None)) for p in paths}
 
 
+def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check") -> Tuple[bool, object]:
+    """fn을 데몬 스레드에서 부르고 budget초만 기다린다. 끝났으면 (True, 결과), 아니면 (False, None).
+    멈춘 마운트에서 is_dir 같은 stat도 막히므로 저장소 확인에 쓴다. fn이 낸 예외는 부른 쪽에서 다시 낸다.
+    남은 스레드는 _workers에 올려, hook·sb roots가 출력 뒤 os._exit로 바로 끝나게 한다(reads_pending)."""
+    box: Dict[str, object] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as e:
+            box["error"] = e
+
+    worker = threading.Thread(target=work, name=name, daemon=True)
+    _workers.append(worker)
+    worker.start()
+    worker.join(budget)
+    if worker.is_alive():
+        return False, None
+    if "error" in box:
+        raise box["error"]  # type: ignore[misc]
+    return True, box.get("value")
+
+
 def reads_pending() -> bool:
     """막힌 읽기 스레드가 남아 있으면 True. 그때 hook은 출력 뒤 os._exit(0)으로 바로 끝낸다."""
     return any(w.is_alive() for w in _workers)

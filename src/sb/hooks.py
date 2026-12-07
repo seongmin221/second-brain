@@ -11,9 +11,10 @@ from sb.config import SB_HOME, Config, ConfigError, brain_available, load_config
 from sb.inbox import append_entry, make_entry
 from sb.textclean import clean_obj, clean_text
 from sb.usage import record_read
-from sb.session_start import SB_GUIDE, build_context
+from sb.session_start import SB_GUIDE, build_context, call_within
 
 ERROR_LOG_NAME = "hook-errors.log"
+BRAIN_CHECK_BUDGET = 3.0  # 멈춘 마운트에서 저장소 확인을 기다리는 시간. hook timeout(10초)보다 짧게
 
 
 def collection_disabled(env: Mapping[str, str], cwd: str, sb_home: Path = SB_HOME) -> bool:
@@ -182,9 +183,8 @@ def _pre_tool_use(stdin_text: str, config_path: Path) -> None:
         cfg = load_config(config_path)
     except ConfigError:
         return
-    from sb.fetch import fetch_file, is_under
-    if is_under(Path(file_path), cfg.brain_root):
-        fetch_file(Path(file_path))
+    from sb import fetch
+    fetch.fetch_file(Path(file_path), fetch.FETCH_BUDGET, root=cfg.brain_root)  # brain 밖이면 아무것도 하지 않는다
 
 
 def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
@@ -210,7 +210,9 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
             cfg = load_config(config_path)
         except ConfigError:
             return ""
-        if not brain_available(cfg):
+        # 멈춘 마운트에서는 is_dir도 막힌다. 시간 안에 답이 없으면 저장소가 없는 것처럼 건너뛴다.
+        finished, available = call_within(lambda: brain_available(cfg), BRAIN_CHECK_BUDGET)
+        if not (finished and available):
             return ""
         handler(cfg, payload, now)
         return ""

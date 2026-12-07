@@ -217,3 +217,60 @@ def test_session_start_reads_dataless_source(tmp_path, monkeypatch):
     _mark_dataless(monkeypatch, [index])
     ctx, warns = ss.build_context(cfg, None, False)
     assert "- 새것" in ctx and warns == []
+
+
+# --- PR #1 리뷰: brain_root를 심볼릭 링크·다른 대소문자로 적어도 Read 전에 내려받는다 ---
+
+@pytest.fixture
+def linked_brain(tmp_path):
+    real = tmp_path / "real-brain"
+    (real / "important").mkdir(parents=True)
+    note = real / "important" / "n.md"
+    note.write_text("x", encoding="utf-8")
+    link = tmp_path / "brain-link"
+    link.symlink_to(real, target_is_directory=True)
+    return real, link, note, tmp_path / "logs"
+
+
+def test_pre_read_real_path_when_root_is_symlink(linked_brain, tmp_path, monkeypatch):
+    real, link, note, log_dir = linked_brain
+    cfg_path = write_cfg(tmp_path, brain_root=str(link))
+    _mark_dataless(monkeypatch, [note])
+    opened = _record_materialize(monkeypatch)
+    assert _pre_read(note, cfg_path, log_dir) == ""
+    assert opened == [note]
+
+
+def test_pre_read_symlink_path_when_root_is_real(linked_brain, tmp_path, monkeypatch):
+    real, link, note, log_dir = linked_brain
+    cfg_path = write_cfg(tmp_path, brain_root=str(real))
+    via_link = link / "important" / "n.md"
+    _mark_dataless(monkeypatch, [via_link])
+    opened = _record_materialize(monkeypatch)
+    assert _pre_read(via_link, cfg_path, log_dir) == ""
+    assert opened == [via_link]
+
+
+def test_is_under_resolves_symlink(linked_brain):
+    real, link, note, _ = linked_brain
+    assert fetch.is_under(note, link) and fetch.is_under(link / "important" / "n.md", real)
+    assert not fetch.is_under(real.parent / "other.md", link)
+
+
+def test_is_under_case_insensitive_on_darwin(tmp_path, monkeypatch):
+    root = tmp_path / "Brain"
+    monkeypatch.setattr(fetch.sys, "platform", "darwin")
+    assert fetch.is_under(tmp_path / "brain" / "n.md", root)
+    monkeypatch.setattr(fetch.sys, "platform", "linux")
+    assert not fetch.is_under(tmp_path / "brain" / "n.md", root)
+
+
+def test_pre_read_stalled_path_check_returns_fast(brain_env, monkeypatch):
+    """경로 비교의 realpath도 멈춘 마운트에서 막힐 수 있어 내려받기 스레드 안에서 한다."""
+    brain, note, cfg_path, log_dir = brain_env
+    monkeypatch.setattr(ss, "_workers", [])
+    monkeypatch.setattr(fetch, "FETCH_BUDGET", 0.1)
+    monkeypatch.setattr(fetch, "is_under", lambda p, r: time.sleep(1.0) or True)
+    start = time.monotonic()
+    assert _pre_read(note, cfg_path, log_dir) == ""
+    assert time.monotonic() - start < 0.8

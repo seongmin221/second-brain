@@ -87,3 +87,41 @@ def test_key_value_word_not_key_kept():
 def test_single_line_triple_backticks_are_inline():
     t = "```ls``` 실행해 줘\n다음 줄은 결정"
     assert strip_code_blocks(t) == t
+
+
+# --- PR #1 리뷰: 토큰 패턴 왼쪽 경계, 키-값이 줄을 넘지 않음 ---
+
+@pytest.mark.parametrize("text", [
+    "branch feature/task-management-dashboard-v2 and risk-assessment-for-whole-project",
+    "desk-organizer-with-many-small-drawers",
+    "the-ghp_" + "a" * 36,
+    "MAKIA" + "A" * 16,
+    "plaxoxb-1234567890-abcdef",
+    "xAIza" + "a" * 35,
+])
+def test_token_inside_word_kept(text):
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize("prefix, suffix", [
+    ("", ""), ("값 ", " 끝"), ("KEY=", ""), ("key: ", ""), ('"', '"'), ("'", "'"),
+    ("(", ")"), ("줄\n", "\n줄"),
+])
+@pytest.mark.parametrize("secret", [
+    "sk-" + "y" * 32, "sk-ant-" + "x" * 30, "ghp_" + "a" * 36, "AKIA" + "A" * 16,
+    "xoxb-1234567890-abcdef", "AIza" + "a" * 35, "github_pat_" + "A1_" * 10, "xapp-1-A0-123-abcdef",
+])
+def test_token_redacted_at_boundaries(secret, prefix, suffix):
+    out = redact(prefix + secret + suffix)
+    assert secret not in out and REDACTED in out
+
+
+def test_key_value_does_not_cross_newline():
+    assert clean_text("Set the password:\nThen run make") == "Set the password:\nThen run make"
+    assert redact("token\n= abc") == "token\n= abc"
+    assert redact("secret =\nfoo") == "secret =\nfoo"
+
+
+def test_key_value_same_line_still_redacted():
+    assert redact("password: hunter2\n다음") == "password: [REDACTED]\n다음"
+    assert redact("token \t=\t abc") == "token \t=\t [REDACTED]"

@@ -37,3 +37,29 @@ def test_skill_frontmatter():
     assert "name: second-brain" in head and "description:" in head
     for rule in ("sb roots", "rg -i -l", "base/index.md", "Read 도구", "sb-note mark"):
         assert rule in text
+
+
+def test_roots_stalled_mount_fails_fast(tmp_path, capsys, monkeypatch):
+    """PR #1 리뷰: 멈춘 마운트에서 저장소 확인이 막혀도 sb roots는 budget 안에 끝난다."""
+    import time
+
+    import sb.cli as cli
+    import sb.fetch as fetch
+    import sb.session_start as ss
+    brain = tmp_path / "brain"
+    (brain / "base").mkdir(parents=True)
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path)))
+    monkeypatch.setattr(ss, "_workers", [])
+    monkeypatch.setattr(fetch, "FETCH_BUDGET", 0.1)
+    real_is_dir = Path.is_dir
+
+    def stalled(self):
+        if self == brain:
+            time.sleep(1.0)
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", stalled)
+    start = time.monotonic()
+    assert cli._roots([]) == 1
+    assert time.monotonic() - start < 0.8
+    out = capsys.readouterr()
+    assert out.out == "" and "확인하지 못함" in out.err and str(brain) in out.err

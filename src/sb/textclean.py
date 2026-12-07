@@ -9,24 +9,27 @@ REDACTED = "[REDACTED]"
 
 _FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
+# 토큰 앞은 영숫자·'_'·'-'가 아니어야 한다: task-management-…, risk-assessment-… 같은 낱말 속 "sk-"를 가리지 않게.
+_B = r"(?<![A-Za-z0-9_-])"
 _TOKEN_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.DOTALL),
-    re.compile(r"gh[opsu]_[A-Za-z0-9]{20,}"),
-    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"xox[abprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"xapp-[A-Za-z0-9-]{10,}"),
-    re.compile(r"AKIA[0-9A-Z]{16}"),
-    re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"sk-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
-    re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    re.compile(_B + r"gh[opsu]_[A-Za-z0-9]{20,}"),
+    re.compile(_B + r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(_B + r"xox[abprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(_B + r"xapp-[A-Za-z0-9-]{10,}"),
+    re.compile(_B + r"AKIA[0-9A-Z]{16}"),
+    re.compile(_B + r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    re.compile(_B + r"sk-[A-Za-z0-9_-]{20,}"),
+    re.compile(_B + r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(_B + r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]{20,}"),
 ]
 # 앞은 \b 대신 "영숫자가 아님"으로 본다: DB_PASSWORD=, AWS_SECRET_ACCESS_KEY=, client_secret: 처럼 '_' 뒤에 오는 키도 잡는다.
 # JSON의 "password": "값"도 잡도록 키 뒤 따옴표와 따옴표로 감싼 값을 받는다.
+# 키와 값은 같은 줄에 있어야 한다: "password:\n다음 줄"의 다음 줄 첫 낱말을 가리지 않게 공백은 [ \t]만 받는다.
 _KEY_VALUE = re.compile(
     r"(?i)(?<![A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key)"
-    r"([\"']?\s*[:=]\s*)(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)")
+    r"([\"']?[ \t]*[:=][ \t]*)(?:\"[^\"\n]*\"|'[^'\n]*'|\S+)")
 
 
 def strip_code_blocks(text: str) -> str:

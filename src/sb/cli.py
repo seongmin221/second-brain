@@ -49,12 +49,21 @@ def _roots(args: List[str]) -> int:
     except ConfigError as e:
         sys.stderr.write(f"sb roots: {e}\n")
         return 1
-    if not brain_available(cfg):
+    import time
+
+    from sb import fetch
+    from sb.session_start import call_within
+    start = time.monotonic()
+    # 멈춘 마운트에서는 is_dir도 막힌다. 저장소 확인까지 스레드에서 하고, 내려받기는 남은 시간만 쓴다.
+    checked, roots = call_within(lambda: search_roots(cfg) if brain_available(cfg) else None, fetch.FETCH_BUDGET)
+    if not checked:
+        sys.stderr.write(f"sb roots: 저장소를 {fetch.FETCH_BUDGET:g}초 안에 확인하지 못함 (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}\n")
+        return 1
+    if roots is None:
         sys.stderr.write(f"sb roots: 저장소가 없음: {cfg.brain_root}\n")
         return 1
-    roots = search_roots(cfg)
-    from sb import fetch
-    _, failed, finished = fetch.fetch_tree(roots, fetch.FETCH_BUDGET)  # rg가 dataless 파일을 못 열어서 (D85)
+    remaining = max(0.0, fetch.FETCH_BUDGET - (time.monotonic() - start))
+    _, failed, finished = fetch.fetch_tree(roots, remaining)  # rg가 dataless 파일을 못 열어서 (D85)
     if failed:
         sys.stderr.write(f"sb roots: {failed}개 파일을 내려받지 못함 (검색에서 빠질 수 있음)\n")
     if not finished:
@@ -82,7 +91,7 @@ def _install(args: List[str]) -> int:
                                 "brain_root": brain_root, "messenger": None})
         app = Path(__file__).resolve().parents[2]
         done = install(app, cfg, Path.home(), datetime.now().astimezone(), ns.force_config)
-    except (ConfigError, InstallError) as e:
+    except (ConfigError, InstallError, OSError) as e:  # 사전 점검 뒤 폴더·링크·파일 쓰기의 권한 오류 등도 traceback 없이 알린다
         sys.stderr.write(f"sb install: {e}\n")
         return 1
     sys.stdout.write("\n".join(done) + "\n")

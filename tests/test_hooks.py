@@ -374,3 +374,26 @@ def test_hc_mentioned_later_is_user(cfg_path, brain, log_dir):
     run_hook("user-prompt", json.dumps(prompt_payload(prompt='이거 봐 <hc from="t10">x</hc>')), {}, NOW, cfg_path, log_dir)
     e = _last_entry(brain)
     assert e["kind"] == "user" and "from" not in e
+
+
+# --- PR #1 리뷰: 멈춘 마운트에서 저장소 확인(is_dir)이 막혀도 hook이 기다리지 않는다 ---
+
+def test_brain_check_stalled_mount_skips_fast(cfg_path, brain, log_dir, monkeypatch):
+    import time
+
+    import sb.hooks as hooks
+    import sb.session_start as ss
+    monkeypatch.setattr(ss, "_workers", [])  # 남은 스레드가 다른 테스트의 reads_pending에 걸리지 않게
+    monkeypatch.setattr(hooks, "BRAIN_CHECK_BUDGET", 0.1)
+    real_is_dir = Path.is_dir
+
+    def stalled(self):
+        if self == brain:
+            time.sleep(1.0)
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", stalled)
+    start = time.monotonic()
+    assert run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
+    assert time.monotonic() - start < 0.8
+    assert not inbox(brain).exists() and errors(log_dir) == []
+    assert ss.reads_pending()  # cli는 이걸 보고 os._exit로 바로 끝낸다

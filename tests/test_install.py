@@ -337,3 +337,49 @@ def test_init_brain_tolerates_folder_created_concurrently(tmp_path, monkeypatch)
         return os.path.isdir(str(self))
     monkeypatch.setattr(Path, "is_dir", racy_is_dir)
     init_brain(root)  # FileExistsError가 나면 실패
+
+
+# --- PR #1 리뷰: 사전 점검 뒤 OSError가 나도 traceback 없이 알리고, 설정은 마지막에 쓴다 ---
+
+def _deny(*a, **k):
+    raise PermissionError(13, "Permission denied", "/denied")
+
+
+def test_install_oserror_leaves_no_config(env, monkeypatch):
+    import sb.install as inst
+    app, home, cfg = env
+    monkeypatch.setattr(inst, "link", _deny)
+    with pytest.raises(PermissionError):
+        install(app, cfg, home, NOW)
+    assert not (home / ".second-brain" / "config.json").exists()
+
+
+def test_install_settings_write_failure_leaves_no_config(env, monkeypatch):
+    import sb.install as inst
+    app, home, cfg = env
+    real_write = inst.atomic_write_text
+
+    def write(path, text):
+        if Path(path).name == "settings.json":
+            _deny()
+        real_write(path, text)
+    monkeypatch.setattr(inst, "atomic_write_text", write)
+    with pytest.raises(PermissionError):
+        install(app, cfg, home, NOW)
+    assert not (home / ".second-brain" / "config.json").exists()
+
+
+def test_cli_install_reports_oserror(tmp_path, monkeypatch, capsys):
+    import sb.cli as cli
+    import sb.install as inst
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (tmp_path / "cloud").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(inst, "link", _deny)
+    code = cli._install(["--purpose", "personal", "--device", "macbook-air",
+                         "--brain-root", str(tmp_path / "cloud" / "second-brain")])
+    assert code == 1
+    err = capsys.readouterr().err
+    assert err.startswith("sb install: ") and "Permission denied" in err
+    assert not (home / ".second-brain" / "config.json").exists()
