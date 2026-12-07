@@ -5,13 +5,18 @@ LLM은 판단만 하고 JSON op를 돌려준다. 노트 만들기·고치기·�
 """
 from __future__ import annotations
 
+import json
 import os
+import random
+import re
+import string
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set, Tuple, Union
 
-from sb.frontmatter import FrontmatterError, parse
+from sb.fsio import atomic_write_text, move
+from sb.frontmatter import FrontmatterError, dump, parse
 
 NOTE_DIRS = ("base", "important", "projects", "archive")
 _SKIP_UNDER = (("archive", "inbox"), ("archive", "versions"))
@@ -36,6 +41,7 @@ class NoteStore:
         self.now = now
         self.ids: Dict[str, Path] = {}
         self.problems: List[str] = []
+        self._scanned = False
 
     # ---- 읽기 ----
 
@@ -76,6 +82,7 @@ class NoteStore:
                 self.problems.append(f"{self.rel(path)}: id {note_id} 중복 (쓰는 쪽: {self.rel(self.ids[note_id])})")
                 continue
             self.ids[note_id] = path
+        self._scanned = True
         return self.ids
 
     def get(self, note_id: str) -> Note:
@@ -91,3 +98,361 @@ class NoteStore:
             dirnames[:] = [d for d in dirnames if not _hidden(d) and (parts + (d,))[:2] != ("archive", "versions")]
             names.update(f[:-3].lower() for f in files if f.endswith(".md") and not _hidden(f))
         return names
+
+    # ---- 변경 (모두 self.ids를 갱신하고, 실패하면 노트 파일을 바꾸지 않는다) ----
+
+    def _ensure_scanned(self) -> None:
+        if not self._scanned:
+            self.scan()
+
+    def _today(self) -> str:
+        return self.now.date().isoformat()
+
+    def _new_id(self) -> str:
+        alphabet = string.ascii_lowercase + string.digits
+        while True:
+            note_id = f"{self.now:%Y%m%d}-" + "".join(random.choice(alphabet) for _ in range(4))
+            if note_id not in self.ids:
+                return note_id
+
+    def _free_name(self, folder: Path, stem: str, taken: Set[str]) -> Path:
+        """taken(소문자 이름)과 folder 안 파일과 겹치지 않는 이름. 겹치면 " (2)", " (3)"…을 붙인다."""
+        n = 1
+        while True:
+            name = stem if n == 1 else f"{stem} ({n})"
+            path = folder / f"{name}.md"
+            if name.lower() not in taken and not path.exists():
+                return path
+            n += 1
+
+    def _save_version(self, note_id: str, action: str, path: Path, content: str) -> str:
+        folder = self.root / "archive" / "versions" / note_id
+        seq = 1
+        if folder.is_dir():
+            prefix = f"{self.run_id}-"
+            for f in folder.iterdir():
+                m = re.fullmatch(re.escape(prefix) + r"(\d+)\.json", f.name)
+                if m:
+                    seq = max(seq, int(m.group(1)) + 1)
+        vpath = folder / f"{self.run_id}-{seq}.json"
+        atomic_write_text(vpath, json.dumps({
+            "v": 1, "note_id": note_id, "run_id": self.run_id, "seq": seq, "action": action,
+            "path": self.rel(path), "content": content, "saved_at": self.now.isoformat()},
+            ensure_ascii=False, indent=2) + "\n")
+        return self.rel(vpath)
+
+    def _load(self, note_id: str) -> Tuple[Note, str]:
+        if note_id not in self.ids:
+            raise OpError(f"없는 노트 id: {note_id}")
+        path = self.ids[note_id]
+        try:
+            text = path.read_text(encoding="utf-8")
+            meta, body = parse(text)
+        except (FrontmatterError, OSError, UnicodeDecodeError) as e:
+            raise OpError(f"노트를 읽지 못함 ({self.rel(path)}): {e}") from e
+        return Note(note_id, path, meta, body), text
+
+    def _applied(self, action: str, note: Note, path: Path, prev: Optional[Path], version: Optional[str]) -> Applied:
+        return Applied(action, note.id, self.rel(path), self.rel(prev) if prev is not None else None, version,
+                       path.stem, str(note.meta.get("type", "")))
+
+    def create(self, op: CreateOp) -> Applied:
+        self._ensure_scanned()
+        _check_create(op)
+        names = self.names()
+        if op.type == "project":
+            stem = sanitize_title(op.project or op.meta.get("project") or "")
+            if not stem:
+                raise OpError("project 노트에 쓸 이름(project)이 없음")
+            path = self.root / "projects" / f"{stem}.md"
+            if stem.lower() in names or path.exists():
+                raise OpError(f"이미 있는 작업 일지 (update를 써야 함): projects/{stem}.md")
+        else:
+            stem = sanitize_title(op.title)
+            if not stem:
+                raise OpError(f"파일 이름으로 쓸 수 없는 title: {op.title!r}")
+            path = self._free_name(self.root / "base", stem, names)
+        note_id = self._new_id()
+        today = self._today()
+        meta = {"id": note_id, "type": op.type, "tier": "base", "summary": op.summary,
+                "created": today, "modified": today}
+        meta.update({k: v for k, v in op.meta.items() if v is not None})
+        if op.type == "project" or op.project:
+            meta["project"] = op.project or op.meta.get("project")
+        atomic_write_text(path, dump(meta, op.body))
+        self.ids[note_id] = path
+        return self._applied("create", Note(note_id, path, meta, op.body), path, None, None)
+
+    def update(self, op: UpdateOp) -> Applied:
+        self._ensure_scanned()
+        note, text = self._load(op.id)
+        note_type = note.meta.get("type")
+        allowed = ALLOWED_FIELDS.get(str(note_type))
+        if allowed is None:
+            raise OpError(f"모르는 type의 노트는 고치지 않음: {note_type!r}")
+        for k, v in op.meta.items():
+            if k not in allowed or k == "type":
+                raise OpError(f"{note_type} 노트에서 고칠 수 없는 필드: {k}")
+            if v is None and k == "summary":
+                raise OpError("summary는 지울 수 없음")
+        if op.meta.get("summary") is not None and not str(op.meta["summary"]).strip():
+            raise OpError("summary가 비어 있음")
+        meta = dict(note.meta)
+        for k, v in op.meta.items():
+            if v is None:
+                meta.pop(k, None)
+            else:
+                meta[k] = v
+        meta["modified"] = self._today()
+        body = note.body if op.body is None else op.body
+        new_text = dump(meta, body)
+        version = self._save_version(note.id, "update", note.path, text)
+        atomic_write_text(note.path, new_text)
+        return self._applied("update", Note(note.id, note.path, meta, body), note.path, None, version)
+
+    def _in_archive(self, path: Path) -> bool:
+        return self.rel(path).split("/", 1)[0] == "archive"
+
+    def move_tier(self, note_id: str, to_tier: str) -> Applied:
+        self._ensure_scanned()
+        if to_tier not in TIERS:
+            raise OpError(f"모르는 계층: {to_tier!r}")
+        note, text = self._load(note_id)
+        if note.meta.get("type") == "project":
+            raise OpError("작업 일지(project)는 계층을 옮기지 않음")
+        if self._in_archive(note.path):
+            raise OpError(f"보관된 노트는 계층을 옮기지 않음: {self.rel(note.path)}")
+        dst = self.root / to_tier / note.path.name
+        if dst == note.path:
+            raise OpError(f"이미 {to_tier}에 있음: {self.rel(note.path)}")
+        if dst.exists():
+            raise OpError(f"옮길 곳에 이미 파일이 있음: {self.rel(dst)}")
+        meta = {**note.meta, "tier": to_tier, "modified": self._today()}
+        version = self._save_version(note.id, "move_tier", note.path, text)
+        atomic_write_text(note.path, dump(meta, note.body))
+        move(note.path, dst)
+        self.ids[note.id] = dst
+        return self._applied("move_tier", Note(note.id, dst, meta, note.body), dst, note.path, version)
+
+    def archive(self, note_id: str, reason: str) -> Applied:
+        self._ensure_scanned()
+        if reason not in ARCHIVE_REASONS:
+            raise OpError(f"보관 사유는 {ARCHIVE_REASONS} 중 하나: {reason!r}")
+        note, text = self._load(note_id)
+        if self._in_archive(note.path):
+            raise OpError(f"이미 보관됨: {self.rel(note.path)}")
+        dst = self._free_name(self.root / "archive", note.path.stem, set())
+        meta = {**note.meta, "archived_at": self._today(), "archived_reason": reason}
+        version = self._save_version(note.id, "archive", note.path, text)
+        atomic_write_text(note.path, dump(meta, note.body))
+        move(note.path, dst)
+        self.ids[note.id] = dst
+        return self._applied("archive", Note(note.id, dst, meta, note.body), dst, note.path, version)
+
+    def restore(self, version: str) -> Applied:
+        """고치기 전 내용(archive/versions/…json)을 그 경로에 되돌린다. 옮겼던 노트면 지금 파일을 지운다."""
+        self._ensure_scanned()
+        vpath = self.root / version
+        try:
+            saved = json.loads(vpath.read_text(encoding="utf-8"))
+            note_id, rel_path, content = saved["note_id"], saved["path"], saved["content"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise OpError(f"보관본을 읽지 못함 ({version}): {e}") from e
+        target = (self.root / rel_path)
+        if not _inside(self.root, target):
+            raise OpError(f"보관본 경로가 저장소 밖: {rel_path}")
+        current = self.ids.get(note_id)
+        if target.exists() and target != current:
+            try:
+                other = parse(target.read_text(encoding="utf-8"))[0].get("id")
+            except (FrontmatterError, OSError, UnicodeDecodeError):
+                other = None
+            if other is None or str(other) != note_id:
+                raise OpError(f"되돌릴 경로에 다른 파일이 있음: {rel_path}")
+        try:
+            meta, body = parse(content)
+        except FrontmatterError as e:
+            raise OpError(f"보관본 내용을 해석하지 못함: {e}") from e
+        new_version = None
+        if current is not None and current.exists():
+            new_version = self._save_version(note_id, "restore", current, current.read_text(encoding="utf-8"))
+        atomic_write_text(target, content)
+        if current is not None and current != target and current.exists():
+            current.unlink()
+        self.ids[note_id] = target
+        return self._applied("restore", Note(note_id, target, meta, body), target, current, new_version)
+
+    def apply(self, ops: list) -> Tuple[List[Applied], List[str]]:
+        """LLM op(dict) 목록을 하나씩 적용한다. 한 op의 OpError는 "<번호>: <이유>"로 남기고 계속한다."""
+        applied: List[Applied] = []
+        errors: List[str] = []
+        for i, obj in enumerate(ops, 1):
+            try:
+                op = parse_op(obj)
+                applied.append(self.create(op) if isinstance(op, CreateOp) else self.update(op))
+            except OpError as e:
+                errors.append(f"{i}: {e}")
+        return applied, errors
+
+
+def _inside(root: Path, path: Path) -> bool:
+    try:
+        Path(os.path.normpath(str(path))).relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+# ---- LLM op ----
+
+SCRIPT_FIELDS = ("id", "tier", "created", "modified", "archived_at", "archived_reason")
+TYPES = ("fact", "howto", "lesson", "principle", "reference", "correction", "rejected", "observation", "pattern",
+         "project")
+TIERS = ("base", "important")
+ARCHIVE_REASONS = ("대체", "미사용", "모순", "제외")  # D44, D76
+
+# 설계 "노트 스키마" 표에서 SCRIPT_FIELDS를 뺀 것
+_GENERAL = ("type", "summary", "tags", "supersedes", "keywords", "source", "pinned")
+ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
+    **{t: _GENERAL for t in ("fact", "howto", "lesson", "principle", "reference", "correction", "rejected")},
+    "observation": ("type", "summary", "kind", "project", "sessions", "signals", "explicit", "supports", "weight"),
+    "pattern": ("type", "summary", "tags", "supersedes", "keywords", "pinned", "kind", "evidence",
+                "counter_evidence", "confidence"),
+    "project": ("type", "summary", "project"),
+}
+_ALL_FIELDS = sorted({k for v in ALLOWED_FIELDS.values() for k in v})
+
+
+class OpError(Exception):
+    pass
+
+
+@dataclass
+class CreateOp:
+    type: str
+    title: str
+    summary: str
+    body: str
+    meta: dict
+    reason: str
+    project: Optional[str] = None
+
+
+@dataclass
+class UpdateOp:
+    id: str
+    meta: dict  # 바꿀 키만. 값이 None이면 그 키를 지운다
+    body: Optional[str]
+    reason: str
+
+
+@dataclass
+class Applied:
+    action: str
+    note_id: str
+    path: str  # 저장소 기준 상대 경로
+    prev_path: Optional[str]
+    version: Optional[str]
+    title: str
+    type: str
+
+
+_SCALAR = {"type": ["string", "number", "integer", "boolean", "null"]}
+_META_SCHEMA = {"type": "object", "additionalProperties": {"anyOf": [_SCALAR, {"type": "array", "items": _SCALAR}]}}
+OP_SCHEMA: dict = {"anyOf": [
+    {"type": "object", "additionalProperties": False,
+     "required": ["op", "type", "title", "summary", "body", "meta", "reason"],
+     "properties": {"op": {"type": "string", "enum": ["create"]}, "type": {"type": "string", "enum": list(TYPES)},
+                    "title": {"type": "string"}, "summary": {"type": "string"}, "body": {"type": "string"},
+                    "meta": _META_SCHEMA, "reason": {"type": "string"},
+                    "project": {"type": ["string", "null"]}}},
+    {"type": "object", "additionalProperties": False,
+     "required": ["op", "id", "meta", "body", "reason"],
+     "properties": {"op": {"type": "string", "enum": ["update"]}, "id": {"type": "string"},
+                    "meta": _META_SCHEMA, "body": {"type": ["string", "null"]}, "reason": {"type": "string"}}},
+]}
+
+_FORBIDDEN_CHARS = re.compile(r'[/\\:*?"<>|#^\[\]\x00-\x1f\x7f]')
+
+
+def sanitize_title(title: str) -> str:
+    """금지 문자·제어 문자를 공백으로, 공백을 하나로, 앞뒤 공백과 점을 다듬고 80자에서 자른다."""
+    s = _FORBIDDEN_CHARS.sub(" ", str(title))
+    s = re.sub(r"\s+", " ", s).strip().strip(".").strip()
+    s = s[:80].strip().rstrip(".").strip()
+    return s
+
+
+def _check_value(key: str, v: object) -> None:
+    ok = (str, int, float, bool, type(None))
+    if isinstance(v, list):
+        if not all(isinstance(x, ok) and not isinstance(x, list) for x in v):
+            raise OpError(f"meta.{key}: 리스트 안에는 글·숫자·참거짓만")
+    elif not isinstance(v, ok):
+        raise OpError(f"meta.{key}: 쓸 수 없는 값 ({type(v).__name__})")
+
+
+def _check_meta(meta: object, allowed: Tuple[str, ...]) -> dict:
+    if not isinstance(meta, dict):
+        raise OpError("meta가 객체가 아님")
+    for k, v in meta.items():
+        if k in SCRIPT_FIELDS:
+            raise OpError(f"스크립트 전용 필드: {k}")
+        if k not in allowed:
+            raise OpError(f"허용하지 않는 필드: {k}")
+        _check_value(k, v)
+    return meta
+
+
+def _str_field(obj: dict, key: str, blank_ok: bool = True) -> str:
+    v = obj.get(key)
+    if not isinstance(v, str):
+        raise OpError(f"{key}가 글이 아님")
+    if not blank_ok and not v.strip():
+        raise OpError(f"{key}가 비어 있음")
+    return v
+
+
+def _check_create(op: CreateOp) -> None:
+    if op.type not in TYPES:
+        raise OpError(f"모르는 type: {op.type!r}")
+    _check_meta(op.meta, tuple(k for k in ALLOWED_FIELDS[op.type] if k not in ("type", "summary")))
+
+
+def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
+    """모양·type·허용 키·SCRIPT_FIELDS·빈 title/summary를 검사한다. 노트 id가 있는지는 적용할 때 본다."""
+    if not isinstance(obj, dict):
+        raise OpError("op가 객체가 아님")
+    kind = obj.get("op")
+    if kind == "create":
+        extra = set(obj) - {"op", "type", "title", "summary", "body", "meta", "reason", "project"}
+        if extra:
+            raise OpError(f"모르는 키: {sorted(extra)}")
+        note_type = obj.get("type")
+        if note_type not in TYPES:
+            raise OpError(f"모르는 type: {note_type!r}")
+        project = obj.get("project")
+        if project is not None and not isinstance(project, str):
+            raise OpError("project가 글이 아님")
+        op = CreateOp(note_type, _str_field(obj, "title", False), _str_field(obj, "summary", False),
+                      _str_field(obj, "body"), obj.get("meta") if obj.get("meta") is not None else {},
+                      _str_field(obj, "reason"), project)
+        _check_create(op)
+        if not sanitize_title(op.title):
+            raise OpError(f"파일 이름으로 쓸 수 없는 title: {op.title!r}")
+        if note_type == "project" and not sanitize_title(project or op.meta.get("project") or ""):
+            raise OpError("project 노트에 project 이름이 없음")
+        return op
+    if kind == "update":
+        extra = set(obj) - {"op", "id", "meta", "body", "reason"}
+        if extra:
+            raise OpError(f"모르는 키: {sorted(extra)}")
+        note_id = _str_field(obj, "id", False)
+        meta = _check_meta(obj.get("meta") if obj.get("meta") is not None else {}, tuple(_ALL_FIELDS))
+        if "type" in meta:
+            raise OpError("type은 바꿀 수 없음")
+        body = obj.get("body")
+        if body is not None and not isinstance(body, str):
+            raise OpError("body가 글이 아님")
+        return UpdateOp(note_id, meta, body, _str_field(obj, "reason"))
+    raise OpError(f"모르는 op: {kind!r}")

@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from sb.frontmatter import parse
-from sb.notes import NoteStore
+from sb.notes import OP_SCHEMA, CreateOp, NoteStore, OpError, UpdateOp, parse_op
 
 KST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 12, 7, 9, 30, tzinfo=KST)
@@ -57,3 +57,221 @@ def test_names_excludes_versions(tmp_path):
     _w(tmp_path / ".obsidian" / "Gamma.md", "x")
     _w(tmp_path / "archive" / "Delta.md", "x")
     assert NoteStore(tmp_path, RUN, NOW).names() == {"alpha", "2026-12-07", "delta"}
+
+
+@pytest.fixture
+def brain(tmp_path):
+    b = tmp_path / "brain"
+    for d in ("base", "important", "projects", "archive"):
+        (b / d).mkdir(parents=True)
+    _w(b / "base" / "index.md", "# 단기기억\n")
+    return b
+
+
+@pytest.fixture
+def store(brain):
+    s = NoteStore(brain, RUN, NOW)
+    s.scan()
+    return s
+
+
+def _lesson(title="결정은 되돌리기 쉬운 쪽", meta=None):
+    return CreateOp("lesson", title, "되돌리기 쉬운 안을 먼저", "본문\n",
+                    {"tags": ["결정"], "keywords": ["reversible"]} if meta is None else meta, "세션 x에서")
+
+
+def _snapshot(brain):
+    return {p.relative_to(brain).as_posix(): p.read_bytes() for p in brain.rglob("*") if p.is_file()}
+
+
+def test_create_lesson(store, brain):
+    a = store.create(_lesson())
+    meta, body = parse((brain / a.path).read_text())
+    assert a.path == "base/결정은 되돌리기 쉬운 쪽.md" and meta["tier"] == "base" and meta["created"] == "2026-12-07"
+    assert re.fullmatch(r"20261207-[a-z0-9]{4}", a.note_id) and a.version is None
+    assert meta["id"] == a.note_id and meta["type"] == "lesson" and meta["tags"] == ["결정"] and body == "본문\n"
+    assert a.title == "결정은 되돌리기 쉬운 쪽" and a.type == "lesson" and a.action == "create"
+    assert store.ids[a.note_id] == brain / a.path
+    assert NoteStore(brain, RUN, NOW).scan().keys() == {a.note_id}
+
+
+def test_create_name_collision(store, brain):
+    store.create(_lesson())
+    b = store.create(_lesson())
+    assert b.path == "base/결정은 되돌리기 쉬운 쪽 (2).md"
+    _w(brain / "important" / "Other.md", "x")
+    c = store.create(_lesson(title="other"))
+    assert c.path == "base/other (2).md"
+
+
+def test_create_title_sanitized(store, brain):
+    a = store.create(_lesson(title="../a/b: c"))
+    assert a.path == "base/a b c.md" and (brain / "base" / "a b c.md").exists()
+    long = store.create(_lesson(title="가" * 100 + "#^[]|"))
+    assert long.path == "base/" + "가" * 80 + ".md"
+
+
+def test_create_project(store, brain):
+    op = CreateOp("project", "second-brain 작업 일지", "개인 지식 시스템", "## 현재 상태\n", {}, "r", "second-brain")
+    a = store.create(op)
+    assert a.path == "projects/second-brain.md"
+    assert parse((brain / a.path).read_text())[0]["project"] == "second-brain"
+    with pytest.raises(OpError):
+        store.create(op)
+
+
+def test_update_saves_version(store, brain):
+    id_ = store.create(_lesson()).note_id
+    path = brain / "base" / "결정은 되돌리기 쉬운 쪽.md"
+    before_text = path.read_text()
+    a = store.update(UpdateOp(id_, {"summary": "새 요약", "tags": None}, None, "보강"))
+    v = json.loads((brain / a.version).read_text())
+    assert v["content"] == before_text and v["path"] == a.path and v["note_id"] == id_ and v["action"] == "update"
+    assert a.version == f"archive/versions/{id_}/{RUN}-1.json" and v["seq"] == 1 and v["run_id"] == RUN
+    meta, body = parse(path.read_text())
+    assert "tags" not in meta and meta["summary"] == "새 요약" and body == "본문\n"
+    assert meta["modified"] == "2026-12-07"
+
+
+def test_update_body(store, brain):
+    id_ = store.create(_lesson()).note_id
+    store.update(UpdateOp(id_, {}, "새 본문\n", "r"))
+    assert parse((brain / "base" / "결정은 되돌리기 쉬운 쪽.md").read_text())[1] == "새 본문\n"
+
+
+def test_update_unknown_id(store, brain):
+    store.create(_lesson())
+    before = _snapshot(brain)
+    with pytest.raises(OpError):
+        store.update(UpdateOp("20990101-zzzz", {"summary": "x"}, None, "r"))
+    assert _snapshot(brain) == before
+
+
+def test_update_field_not_allowed_for_type(store, brain):
+    id_ = store.create(_lesson()).note_id
+    before = _snapshot(brain)
+    with pytest.raises(OpError):
+        store.update(UpdateOp(id_, {"weight": 2}, None, "r"))  # observation 전용
+    with pytest.raises(OpError):
+        store.update(UpdateOp(id_, {"summary": None}, None, "r"))
+    assert _snapshot(brain) == before
+
+
+def test_move_tier_and_restore(store, brain):
+    a = store.create(_lesson())
+    original = (brain / a.path).read_text()
+    m = store.move_tier(a.note_id, "important")
+    assert m.path == "important/결정은 되돌리기 쉬운 쪽.md" and m.prev_path == a.path
+    assert parse((brain / m.path).read_text())[0]["tier"] == "important" and not (brain / a.path).exists()
+    r = store.restore(m.version)
+    assert (brain / a.path).read_text() == original and not (brain / m.path).exists()
+    assert r.path == a.path and r.prev_path == m.path and store.ids[a.note_id] == brain / a.path
+
+
+def test_move_tier_rejects(store, brain):
+    p = store.create(CreateOp("project", "t", "s", "", {}, "r", "proj")).note_id
+    with pytest.raises(OpError):
+        store.move_tier(p, "important")
+    a = store.create(_lesson()).note_id
+    with pytest.raises(OpError):
+        store.move_tier(a, "base")
+    with pytest.raises(OpError):
+        store.move_tier(a, "archive")
+
+
+def test_archive_sets_reason(store, brain):
+    a = store.create(_lesson())
+    r = store.archive(a.note_id, "제외")
+    assert r.path == "archive/결정은 되돌리기 쉬운 쪽.md" and not (brain / a.path).exists()
+    meta, _ = parse((brain / r.path).read_text())
+    assert meta["archived_reason"] == "제외" and meta["archived_at"] == "2026-12-07" and meta["tier"] == "base"
+    b = store.create(_lesson())
+    r2 = store.archive(b.note_id, "대체")
+    assert r2.path == "archive/결정은 되돌리기 쉬운 쪽 (2).md"
+
+
+def test_archive_bad_reason(store, brain):
+    a = store.create(_lesson())
+    before = _snapshot(brain)
+    with pytest.raises(OpError):
+        store.archive(a.note_id, "그냥")
+    assert _snapshot(brain) == before
+
+
+def test_restore_update(store, brain):
+    a = store.create(_lesson())
+    path = brain / a.path
+    original = path.read_text()
+    u = store.update(UpdateOp(a.note_id, {"summary": "바뀜"}, "바뀐 본문\n", "r"))
+    changed = path.read_text()
+    r = store.restore(u.version)
+    assert path.read_text() == original
+    assert json.loads((brain / r.version).read_text())["content"] == changed
+
+
+def test_restore_refuses_other_note_at_path(store, brain):
+    a = store.create(_lesson())
+    m = store.move_tier(a.note_id, "important")
+    _w(brain / a.path, "---\nid: someone-else\n---\n")
+    with pytest.raises(OpError):
+        store.restore(m.version)
+    assert (brain / m.path).exists()
+
+
+def test_two_updates_same_run_seq(store, brain):
+    id_ = store.create(_lesson()).note_id
+    v1 = store.update(UpdateOp(id_, {"summary": "1"}, None, "r")).version
+    v2 = store.update(UpdateOp(id_, {"summary": "2"}, None, "r")).version
+    assert v1.endswith(f"{RUN}-1.json") and v2.endswith(f"{RUN}-2.json")
+    other = NoteStore(brain, RUN, NOW)
+    v3 = other.update(UpdateOp(id_, {"summary": "3"}, None, "r")).version
+    assert v3.endswith(f"{RUN}-3.json")
+
+
+def test_versions_not_scanned_as_notes(store, brain):
+    id_ = store.create(_lesson()).note_id
+    store.update(UpdateOp(id_, {"summary": "1"}, None, "r"))
+    s = NoteStore(brain, RUN, NOW)
+    assert set(s.scan()) == {id_} and s.problems == []
+
+
+@pytest.mark.parametrize("bad", [
+    {"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "meta": {"id": "x"}, "reason": "r"},
+    {"op": "create", "type": "diary", "title": "t", "summary": "s", "body": "", "meta": {}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": " ", "summary": "s", "body": "", "meta": {}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": "../", "summary": "s", "body": "", "meta": {}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": "t", "summary": " ", "body": "", "meta": {}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "meta": {"weight": 1}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "meta": {"tags": {"a": 1}}, "reason": "r"},
+    {"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "meta": {}, "reason": "r", "x": 1},
+    {"op": "create", "type": "project", "title": "t", "summary": "s", "body": "", "meta": {}, "reason": "r"},
+    {"op": "update", "id": "x", "meta": {"tier": "important"}, "body": None, "reason": "r"},
+    {"op": "update", "id": "x", "meta": {"type": "fact"}, "body": None, "reason": "r"},
+    {"op": "update", "id": "", "meta": {}, "body": None, "reason": "r"},
+    {"op": "update", "id": "x", "meta": {}, "body": 3, "reason": "r"},
+    {"op": "delete", "id": "x"}, "not a dict"])
+def test_parse_op_rejects(bad):
+    with pytest.raises(OpError):
+        parse_op(bad)
+
+
+def test_parse_op_ok():
+    c = parse_op({"op": "create", "type": "observation", "title": "t", "summary": "s", "body": "b",
+                  "meta": {"weight": 2, "kind": "성향"}, "reason": "r"})
+    assert isinstance(c, CreateOp) and c.meta == {"weight": 2, "kind": "성향"}
+    u = parse_op({"op": "update", "id": "x", "meta": {"tags": None}, "body": None, "reason": "r"})
+    assert isinstance(u, UpdateOp) and u.meta == {"tags": None}
+
+
+def test_apply_continues_after_error(store, brain):
+    good = {"op": "create", "type": "lesson", "title": "A", "summary": "s", "body": "", "meta": {}, "reason": "r"}
+    applied, errors = store.apply([good, {"op": "update", "id": "nope", "meta": {}, "body": None, "reason": "r"},
+                                   {**good, "title": "B"}, {"op": "create"}])
+    assert [a.path for a in applied] == ["base/A.md", "base/B.md"]
+    assert len(errors) == 2 and errors[0].startswith("2: ") and errors[1].startswith("4: ")
+
+
+def test_op_schema_is_json():
+    text = json.dumps(OP_SCHEMA)
+    branches = OP_SCHEMA.get("oneOf") or OP_SCHEMA.get("anyOf")
+    assert {b["properties"]["op"]["enum"][0] for b in branches} == {"create", "update"} and text
