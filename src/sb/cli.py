@@ -1,0 +1,145 @@
+"""sb 명령의 하위 명령 분기."""
+from __future__ import annotations
+
+import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+from sb.config import DEFAULT_CONFIG_PATH, LOG_DIR
+
+USAGE = "사용법: sb <hook|note|roots|install> ...\n"
+
+
+def _config_path() -> Path:
+    return Path(os.environ["SB_CONFIG"]) if os.environ.get("SB_CONFIG") else DEFAULT_CONFIG_PATH
+
+
+def _hook(args: List[str]) -> int:
+    from sb.hooks import run_hook
+    try:
+        stdin_text = sys.stdin.read()
+    except Exception:
+        stdin_text = ""
+    out = run_hook(args[0] if args else "", stdin_text, os.environ,
+                   datetime.now().astimezone(), _config_path(), LOG_DIR)
+    if out:
+        sys.stdout.write(out)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    from sb.session_start import reads_pending
+    if reads_pending():  # 멈춘 마운트·내려받는 중인 파일에 막힌 읽기 스레드를 기다리지 않는다 (D83)
+        os._exit(0)
+    return 0
+
+
+def _note(args: List[str]) -> int:
+    from sb.note import run_note
+    code, out, err = run_note(args, os.environ, os.getcwd(), datetime.now().astimezone(), _config_path())
+    sys.stdout.write(out)
+    sys.stderr.write(err)
+    return code
+
+
+def _roots(args: List[str]) -> int:
+    from sb.config import ConfigError, brain_available, load_config, search_roots
+    try:
+        cfg = load_config(_config_path())
+    except ConfigError as e:
+        sys.stderr.write(f"sb roots: {e}\n")
+        return 1
+    import time
+
+    from sb import fetch
+    from sb.session_start import call_within
+    start = time.monotonic()
+    # 멈춘 마운트에서는 is_dir도 막힌다. 저장소 확인까지 스레드에서 하고, 내려받기는 남은 시간만 쓴다.
+    try:
+        checked, roots = call_within(lambda: search_roots(cfg) if brain_available(cfg) else None, fetch.FETCH_BUDGET)
+    except OSError as e:  # 3.9의 is_dir는 EACCES·ETIMEDOUT 등을 다시 낸다. traceback 대신 알린다
+        sys.stderr.write(f"sb roots: 저장소를 확인하지 못함 ({type(e).__name__}: {e}): {cfg.brain_root}\n")
+        return 1
+    if not checked:
+        sys.stderr.write(f"sb roots: 저장소를 {fetch.FETCH_BUDGET:g}초 안에 확인하지 못함 (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}\n")
+        return 1
+    if roots is None:
+        sys.stderr.write(f"sb roots: 저장소가 없음: {cfg.brain_root}\n")
+        return 1
+    remaining = max(0.0, fetch.FETCH_BUDGET - (time.monotonic() - start))
+    _, failed, finished = fetch.fetch_tree(roots, remaining)  # rg가 dataless 파일을 못 열어서 (D85)
+    if failed:
+        sys.stderr.write(f"sb roots: {failed}개 파일을 내려받지 못함 (검색에서 빠질 수 있음)\n")
+    if not finished:
+        sys.stderr.write(f"sb roots: {fetch.FETCH_BUDGET:g}초 안에 다 내려받지 못함 (검색에서 빠질 수 있음)\n")
+    lines = [f"# brain: {cfg.brain_root} ({cfg.purpose})"] + [str(p) for p in roots]
+    sys.stdout.write("\n".join(lines) + "\n")
+    return 0
+
+
+def _install(args: List[str]) -> int:
+    import argparse
+
+    from sb.config import ConfigError, config_from_dict
+    from sb.install import InstallError, install
+
+    parser = argparse.ArgumentParser(prog="sb install")
+    parser.add_argument("--purpose", required=True, choices=["personal", "work"])
+    parser.add_argument("--device", required=True)
+    parser.add_argument("--brain-root", required=True)
+    parser.add_argument("--force-config", action="store_true")
+    ns = parser.parse_args(args)
+    try:
+        brain_root = os.path.abspath(os.path.expanduser(ns.brain_root))  # 상대 경로는 지금 폴더 기준으로 고정
+        cfg = config_from_dict({"purpose": ns.purpose, "device": ns.device,
+                                "brain_root": brain_root, "messenger": None})
+        app = Path(__file__).resolve().parents[2]
+        done = install(app, cfg, Path.home(), datetime.now().astimezone(), ns.force_config)
+    except (ConfigError, InstallError, OSError) as e:  # 사전 점검 뒤 폴더·링크·파일 쓰기의 권한 오류 등도 traceback 없이 알린다
+        sys.stderr.write(f"sb install: {e}\n")
+        return 1
+    sys.stdout.write("\n".join(done) + "\n")
+    return 0
+
+
+def _utf8_stdio() -> None:
+    """hook 입력·출력은 UTF-8 JSON이다. 로캘이 UTF-8이 아니어도 깨지거나 인코딩 오류로 죽지 않게 맞춘다."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def _exit_if_reads_pending(code: int) -> None:
+    from sb.session_start import reads_pending
+    if reads_pending():  # 막힌 읽기·내려받기 스레드를 기다리지 않는다 (D83, D85)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
+def main(argv: List[str]) -> int:
+    _utf8_stdio()
+    from sb import fsio
+    fsio.allow_dataless_download()  # D85: 이 프로세스가 dataless brain 파일을 내려받게 한다
+    if not argv:
+        sys.stderr.write(USAGE)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    if cmd == "hook":
+        return _hook(args)
+    if cmd == "note":
+        code = _note(args)
+        _exit_if_reads_pending(code)  # 멈춘 마운트에 막힌 쓰기 스레드를 기다리지 않는다
+        return code
+    if cmd == "roots":
+        code = _roots(args)
+        _exit_if_reads_pending(code)
+        return code
+    if cmd == "install":
+        code = _install(args)
+        _exit_if_reads_pending(code)  # 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다
+        return code
+    sys.stderr.write(USAGE)
+    return 2

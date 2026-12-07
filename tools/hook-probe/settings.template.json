@@ -1,0 +1,8 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 @PROBE@ user_prompt_submit", "timeout": 10}]}],
+    "PostToolUse": [{"matcher": "AskUserQuestion|Read|Bash", "hooks": [{"type": "command", "command": "python3 @PROBE@ post_tool_use", "timeout": 10}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 @PROBE@ stop", "timeout": 10}]}],
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 @PROBE@ session_start", "timeout": 10}]}]
+  }
+}
