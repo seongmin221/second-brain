@@ -10,7 +10,6 @@ import importlib
 import os
 import re
 import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -447,7 +446,7 @@ def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
     except FileNotFoundError:
         pass
     argv = ["launchctl", "submit", "-l", label, "--", "/usr/bin/env", f"PATH={env_path}", "SB_DISABLE_HOOKS=1",
-            sys.executable if sys.executable else "/usr/bin/python3", str(sb_bin), "routine", "doctor",
+            "/usr/bin/python3", str(sb_bin), "routine", "doctor",
             "--ping-only", "--out", str(out)]
     proc = run(argv, capture_output=True, text=True)
     if proc.returncode != 0:

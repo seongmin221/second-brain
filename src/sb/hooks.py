@@ -224,6 +224,9 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
         if not finished:  # 저장소 없음과 달리 기록을 잃었을 수 있으므로 오류 기록에 남긴다
             raise TimeoutError(f"저장소 확인·기록을 {COLLECT_BUDGET:g}초 안에 끝내지 못함"
                                f" (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}")
+        if event == "stop":  # 중앙 루틴 깨우기 (D86). 5분에 한 번, 오늘 끝났으면 아무것도 하지 않는다
+            from sb import launchd
+            launchd.kick_if_due(cfg, now)
         return ""
     except Exception as e:  # hook은 세션을 막지 않는다
         _log_error(Path(log_dir), now, event, e)

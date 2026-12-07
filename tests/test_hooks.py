@@ -480,3 +480,50 @@ def test_unrecorded_tool_skips_brain_check(cfg_path, brain, log_dir, monkeypatch
     assert run_hook("post-tool-use", json.dumps(read_payload(str(brain / "base" / "n.md"))), {}, NOW,
                     cfg_path, log_dir) == ""
     assert len(_timeouts(log_dir)) == 1 and "post-tool-use" in _timeouts(log_dir)[0]
+
+
+# --- Stop에서 중앙 루틴 깨우기 (2-0 Task 11) ---
+
+@pytest.fixture
+def kicks(monkeypatch):
+    import sb.launchd
+    calls = []
+    monkeypatch.setattr(sb.launchd, "kick_if_due", lambda cfg, now: calls.append((cfg.device, now)) or True)
+    return calls
+
+
+def test_stop_hook_kicks(cfg_path, brain, log_dir, kicks):
+    run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
+    assert len(read_lines(inbox(brain))) == 1 and kicks == [("macbook-air", NOW)]
+
+
+def test_stop_hook_disabled_no_kick(cfg_path, brain, log_dir, kicks):
+    run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {"SB_DISABLE_HOOKS": "1"}, NOW,
+             cfg_path, log_dir)
+    assert kicks == [] and not inbox(brain).exists()
+
+
+def test_user_prompt_does_not_kick(cfg_path, brain, log_dir, kicks):
+    run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir)
+    assert kicks == []
+
+
+def test_stop_hook_kick_error_logged(cfg_path, brain, log_dir, monkeypatch):
+    import sb.launchd
+
+    def broken(cfg, now):
+        raise OSError("launchctl 없음")
+    monkeypatch.setattr(sb.launchd, "kick_if_due", broken)
+    out = run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
+    assert out == "" and len(read_lines(inbox(brain))) == 1
+    errs = errors(log_dir)
+    assert len(errs) == 1 and "stop OSError: launchctl 없음" in errs[0]
+
+
+def test_stop_hook_real_kick_uses_fakes(cfg_path, brain, log_dir, _no_real_launchctl, tmp_path):
+    """conftest 대역으로 실제 kick_if_due까지: probe가 쓰이고 kickstart가 한 번 불린다."""
+    _, popen = _no_real_launchctl
+    run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
+    assert len(popen.calls) == 1 and popen.calls[0][1] == "kickstart"
+    assert (brain / "state" / "probe" / "macbook-air-a.json").exists()
+    assert (tmp_path / "sbhome" / "state" / "personal" / "last-kick").exists()

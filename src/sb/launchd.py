@@ -1,0 +1,145 @@
+"""루틴·봇 LaunchAgent와 Stop hook 깨우기 (D86, 결정 A).
+
+루틴 LaunchAgent에는 자동 실행(RunAtLoad·StartInterval·KeepAlive)이 없다. Stop hook이 수집함에 쓴 뒤
+5분에 한 번 probe를 쓰고 `launchctl kickstart`로 깨운다. 이미 도는 job에 kickstart하면 launchd가 아무것도
+하지 않는다(`-k` 없음). docs/notes/routine-probe.md 3절에서 Claude Code가 띄운 프로세스의 kickstart를 확인했다.
+"""
+from __future__ import annotations
+
+import os
+import plistlib
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+from sb import drive
+from sb.config import SB_HOME, Config
+from sb.fsio import atomic_write_text
+from sb.session_start import call_within
+from sb.state import local_get, local_set
+
+LABEL_PREFIX = "dev.second-brain"
+KICK_INTERVAL = 300
+PROBE_BUDGET = 2.0  # hook timeout 10초 중 수집 5초를 뺀 안
+BOOTSTRAP_TRIES = 3
+
+# 테스트가 바꿔 끼우는 기본값 (진짜 launchctl을 부르지 않게)
+RUN: Callable = subprocess.run
+POPEN: Callable = subprocess.Popen
+
+
+def routine_label(purpose: str) -> str:
+    return f"{LABEL_PREFIX}.{purpose}.routine"
+
+
+def bot_label(purpose: str) -> str:
+    return f"{LABEL_PREFIX}.{purpose}.bot"
+
+
+def _domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def _base_plist(home: Path, label: str, args: list, log_name: str) -> dict:
+    home = Path(home)
+    sb_home = home / ".second-brain"
+    return {
+        "Label": label,
+        "ProgramArguments": ["/usr/bin/python3", str(sb_home / "app" / "bin" / "sb"), *args],
+        "WorkingDirectory": str(sb_home / "run"),
+        "EnvironmentVariables": {
+            "PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "SB_DISABLE_HOOKS": "1",
+            "LANG": "en_US.UTF-8",
+        },
+        "StandardOutPath": str(sb_home / "logs" / log_name),
+        "StandardErrorPath": str(sb_home / "logs" / log_name),
+        "ProcessType": "Background",
+    }
+
+
+def routine_plist(home: Path, purpose: str) -> dict:
+    """자동 실행 없음. 깨우는 것은 Stop hook뿐이다 (D86)."""
+    return _base_plist(home, routine_label(purpose), ["routine", "run"], "routine-launchd.log")
+
+
+def bot_plist(home: Path, purpose: str) -> dict:
+    plist = _base_plist(home, bot_label(purpose), ["bot", "run"], "bot-launchd.log")
+    plist["KeepAlive"] = True
+    plist["ThrottleInterval"] = 30
+    return plist
+
+
+def plist_path(home: Path, label: str) -> Path:
+    return Path(home) / "Library" / "LaunchAgents" / f"{label}.plist"
+
+
+def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
+                  sleep: Callable[[float], None] = time.sleep) -> str:
+    """plist를 쓰고 다시 올린다(bootout → bootstrap). bootstrap 실패는 예외가 아니라 "경고: …" 줄이다."""
+    run = run or RUN
+    label = plist["Label"]
+    path = plist_path(home, label)
+    atomic_write_text(path, plistlib.dumps(plist).decode("utf-8"))
+    (Path(home) / ".second-brain" / "logs").mkdir(parents=True, exist_ok=True)
+    (Path(home) / ".second-brain" / "run").mkdir(parents=True, exist_ok=True)
+    run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
+    last = None
+    for i in range(BOOTSTRAP_TRIES):  # 방금 bootout한 job은 잠시 "Input/output error"(5)로 실패할 수 있다
+        last = run(["launchctl", "bootstrap", _domain(), str(path)], capture_output=True, text=True)
+        if last.returncode == 0:
+            return f"LaunchAgent 등록: {label} ({path})"
+        if i + 1 < BOOTSTRAP_TRIES:
+            sleep(0.5)
+    err = ((last.stderr or "") if last is not None else "").strip()
+    return f"경고: LaunchAgent를 올리지 못함 ({label}, 종료 코드 {last.returncode if last else '?'}): {err}"
+
+
+def remove_agent(label: str, home: Path, run: Optional[Callable] = None) -> Optional[str]:
+    run = run or RUN
+    path = plist_path(home, label)
+    if not path.exists():
+        return None
+    run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
+    path.unlink()
+    return f"LaunchAgent 지움: {label}"
+
+
+def is_loaded(label: str, run: Optional[Callable] = None) -> bool:
+    run = run or RUN
+    try:
+        return run(["launchctl", "print", f"{_domain()}/{label}"], capture_output=True, text=True).returncode == 0
+    except OSError:
+        return False
+
+
+def kickstart(label: str, popen: Optional[Callable] = None) -> None:
+    """기다리지 않는다. 이미 도는 job이면 launchd가 아무것도 하지 않는다."""
+    popen = popen or POPEN
+    popen(["launchctl", "kickstart", f"{_domain()}/{label}"], stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+def kick_if_due(cfg: Config, now: datetime, sb_home: Optional[Path] = None, popen: Optional[Callable] = None) -> bool:
+    """Stop hook이 수집함에 쓴 뒤 부른다. 오늘 끝났거나 5분 안에 깨웠으면 False. 깨웠으면 True."""
+    sb_home = Path(sb_home) if sb_home is not None else SB_HOME
+    today = now.date().isoformat()
+    if local_get(cfg, "done", sb_home) == today:
+        return False
+    last = local_get(cfg, "last-kick", sb_home)
+    if last:
+        try:
+            elapsed = (now - datetime.fromisoformat(last)).total_seconds()
+        except (ValueError, TypeError):
+            elapsed = None
+        if elapsed is not None and 0 <= elapsed < KICK_INTERVAL:
+            return False
+    local_set(cfg, "last-kick", now.isoformat(), sb_home)
+    try:  # 멈춘 마운트에서 턴을 붙잡지 않는다. 못 쓰면 루틴이 앞 probe 없음으로 조용히 끝난다
+        call_within(lambda: drive.write_probe(cfg, now, sb_home), PROBE_BUDGET, name="sb-probe")
+    except OSError:
+        pass
+    kickstart(routine_label(cfg.purpose), popen)
+    return True

@@ -9,7 +9,7 @@ import shlex
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from sb.config import Config, ConfigError, config_from_dict, config_to_dict
 from sb.fsio import atomic_write_text
@@ -139,7 +139,8 @@ def _read_settings(path: Path) -> dict:
     return data
 
 
-def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: bool = False) -> List[str]:
+def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: bool = False,
+            launchctl_run: Optional[Callable] = None) -> List[str]:
     sb_home = home / ".second-brain"
     config_path = sb_home / "config.json"
     settings_path = home / ".claude" / "settings.json"
@@ -186,6 +187,16 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
         done.append(f"hook 등록: {settings_path}")
     else:
         done.append(f"hook 그대로: {settings_path}")
+    # 중앙 루틴 LaunchAgent (D86). 봇은 메신저가 slack일 때만 두고, 아니면 있던 것을 내린다.
+    from sb import launchd
+    done.append(launchd.install_agent(launchd.routine_plist(home, cfg.purpose), home, run=launchctl_run))
+    messenger = new_conf.get("messenger")
+    if isinstance(messenger, dict) and messenger.get("type") == "slack":
+        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose), home, run=launchctl_run))
+    else:
+        removed = launchd.remove_agent(launchd.bot_label(cfg.purpose), home, run=launchctl_run)
+        if removed:
+            done.append(removed)
     # 설정은 마지막에 쓴다: 중간에 OSError(권한 등)로 멈추면 config.json이 남지 않아 "설치됨"으로 보이지 않는다.
     if write_config:
         atomic_write_text(config_path, json.dumps(new_conf, ensure_ascii=False, indent=2) + "\n")
