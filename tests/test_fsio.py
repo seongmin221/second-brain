@@ -33,3 +33,18 @@ def test_atomic_write_keeps_symlink_and_mode(tmp_path):
     atomic_write_text(link, "new")
     assert link.is_symlink() and target.read_text(encoding="utf-8") == "new"
     assert (os.stat(target).st_mode & 0o777) == 0o644
+
+
+def test_fsio_move(tmp_path):
+    import pytest
+
+    from sb.fsio import move
+    src = tmp_path / "a.md"
+    src.write_text("x")
+    dst = tmp_path / "sub" / "b.md"
+    move(src, dst)
+    assert dst.read_text() == "x" and not src.exists()
+    src.write_text("y")
+    with pytest.raises(FileExistsError):
+        move(src, dst)
+    assert src.read_text() == "y" and dst.read_text() == "x"
