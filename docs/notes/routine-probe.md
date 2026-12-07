@@ -77,3 +77,9 @@ function run(argv) {
 
 `/usr/bin/python3`에 pytest가 없고 이 기기에 `uv`도 없어, worktree 안 `.venv`(gitignore)를
 `/usr/bin/python3 -m venv .venv`로 만들고 pytest를 설치해 `.venv/bin/python -m pytest`로 돌렸다(같은 3.9.6).
+
+## `llm.ping`의 turn 수 (Task 9)
+
+`ping`(index.md 첫 줄 읽기)을 실제로 돌리면 `num_turns`가 3이다(Read 1, 구조화 결과 1, 끝맺음).
+계획서는 `max_turns=3`이었지만 한도에 딱 맞아, 한 turn만 더 써도 `error_max_turns`로 그날 루틴 전체가 실패한다.
+그래서 `PING_MAX_TURNS = 5`로 두었다. 비용은 캐시가 있으면 한 번 약 $0.006이다.
