@@ -56,14 +56,17 @@ def fetch_file(path: Path, budget: float = FETCH_BUDGET, root: Optional[Path] = 
     result = {}
 
     def work() -> None:
-        if root is not None and not is_under(path, root):
-            result["status"] = OUTSIDE
-            return
-        result["status"] = _fetch_one(Path(path))
+        try:
+            if root is not None and not is_under(path, root):
+                result["status"] = OUTSIDE
+                return
+            result["status"] = _fetch_one(Path(path))
+        except Exception:  # 예: 경로의 NUL → realpath·stat의 ValueError. 스레드가 결과 없이 죽지 않게 한다
+            result["status"] = ERROR
 
     if not _run(work, budget):
         return TIMEOUT
-    return result["status"]
+    return result.get("status", ERROR)
 
 
 def fetch_tree(roots: Iterable[Path], budget: float = FETCH_BUDGET, suffix: str = ".md") -> Tuple[int, int, bool]:

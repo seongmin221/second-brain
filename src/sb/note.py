@@ -10,7 +10,10 @@ from typing import List, Mapping, Optional, Tuple
 from sb.config import ConfigError, brain_available, load_config, valid_session_id
 from sb.hooks import collection_disabled
 from sb.inbox import append_entry, make_entry
+from sb.session_start import call_within
 from sb.textclean import clean_text
+
+NOTE_BUDGET = 5.0  # 멈춘 마운트에서 저장소 확인·쓰기를 기다리는 시간. Bash 도구(2분)를 붙잡지 않게
 
 NOTE_KINDS = ("decision", "rejection", "reversal", "scope", "mark", "end")
 
@@ -74,15 +77,33 @@ def run_note(argv: List[str], env: Mapping[str, str], cwd: str, now: datetime,
         if not Path(config_path).exists():
             return 1, "", "sb-note: 설정 파일이 없어 기록하지 않음\n"
         return 1, "", f"sb-note: 설정 파일이 잘못되어 기록하지 않음 ({e})\n"
-    if not brain_available(cfg):
-        return 0, f"sb-note: 건너뜀 (저장소 없음: {cfg.brain_root})\n", ""
     fields = {"note_kind": cmd.kind, "text": clean_text(cmd.text)}
     if cmd.note_id is not None:
         fields["note_id"] = cmd.note_id
-    try:
-        written = append_entry(cfg, make_entry(cfg, "note", session_id, cwd, now, **fields))
-    except OSError as e:
-        return 1, "", f"sb-note: 기록 실패 ({type(e).__name__}: {e})\n"
-    if written is None:  # 쓰는 사이 저장소가 사라짐
+    entry = make_entry(cfg, "note", session_id, cwd, now, **fields)
+
+    def write() -> Tuple[str, object]:
+        try:
+            if not brain_available(cfg):
+                return "skip", None
+        except OSError as e:  # 3.9의 is_dir는 EACCES·ETIMEDOUT 등을 다시 낸다
+            return "check_error", e
+        try:
+            return "written", append_entry(cfg, entry)
+        except OSError as e:
+            return "write_error", e
+
+    # 멈춘 마운트에서는 is_dir도 쓰기도 막힌다. 스레드에서 하고 NOTE_BUDGET만 기다린다.
+    # 남은 스레드는 cli가 os._exit로 끊는다(_exit_if_reads_pending).
+    finished, result = call_within(write, NOTE_BUDGET, name="sb-note")
+    if not finished:
+        return 1, "", (f"sb-note: 저장소에 {NOTE_BUDGET:g}초 안에 쓰지 못해 기록하지 않음"
+                       f" (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}\n")
+    status, value = result  # type: ignore[misc]
+    if status == "check_error":
+        return 1, "", f"sb-note: 저장소를 확인하지 못함 ({type(value).__name__}: {value}): {cfg.brain_root}\n"
+    if status == "write_error":
+        return 1, "", f"sb-note: 기록 실패 ({type(value).__name__}: {value})\n"
+    if value is None:  # 저장소가 없거나 쓰는 사이 사라짐
         return 0, f"sb-note: 건너뜀 (저장소 없음: {cfg.brain_root})\n", ""
     return 0, "sb-note: 기록됨\n", ""

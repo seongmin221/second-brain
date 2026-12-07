@@ -113,6 +113,13 @@ def test_fetch_file_deadlock_is_blocked(tmp_path, monkeypatch):
     assert fetch.fetch_file(cloud, 1.0) == fetch.BLOCKED
 
 
+
+def test_fetch_file_non_oserror_is_error(tmp_path):
+    """PR #1 2차 리뷰: 경로의 NUL은 realpath·stat에서 ValueError를 낸다. KeyError로 원인을 덮지 않고 ERROR로 끝난다."""
+    bad = Path(str(tmp_path / "a") + "\x00b.md")
+    assert fetch.fetch_file(bad, 1.0) == fetch.ERROR
+    assert fetch.fetch_file(bad, 1.0, root=tmp_path) == fetch.ERROR
+
 def test_fetch_tree_fetches_dataless_md_under_roots(tmp_path, monkeypatch):
     base = tmp_path / "base"
     (base / "sub").mkdir(parents=True)

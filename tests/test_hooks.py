@@ -376,15 +376,24 @@ def test_hc_mentioned_later_is_user(cfg_path, brain, log_dir):
     assert e["kind"] == "user" and "from" not in e
 
 
-# --- PR #1 리뷰: 멈춘 마운트에서 저장소 확인(is_dir)이 막혀도 hook이 기다리지 않는다 ---
+# --- PR #1 리뷰: 멈춘 마운트에서 저장소 확인(is_dir)·쓰기가 막혀도 hook이 기다리지 않는다 ---
 
-def test_brain_check_stalled_mount_skips_fast(cfg_path, brain, log_dir, monkeypatch):
-    import time
-
+@pytest.fixture
+def stall_budget(monkeypatch):
+    """hook 시간 제한을 짧게 하고, 남은 스레드가 다른 테스트의 reads_pending에 걸리지 않게 _workers를 따로 둔다."""
     import sb.hooks as hooks
     import sb.session_start as ss
-    monkeypatch.setattr(ss, "_workers", [])  # 남은 스레드가 다른 테스트의 reads_pending에 걸리지 않게
-    monkeypatch.setattr(hooks, "BRAIN_CHECK_BUDGET", 0.1)
+    monkeypatch.setattr(ss, "_workers", [])
+    monkeypatch.setattr(hooks, "COLLECT_BUDGET", 0.1)
+    return ss
+
+
+def _timeouts(log_dir):
+    return [l for l in errors(log_dir) if "TimeoutError" in l]
+
+
+def test_brain_check_stalled_mount_skips_fast(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    import time
     real_is_dir = Path.is_dir
 
     def stalled(self):
@@ -395,5 +404,59 @@ def test_brain_check_stalled_mount_skips_fast(cfg_path, brain, log_dir, monkeypa
     start = time.monotonic()
     assert run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
     assert time.monotonic() - start < 0.8
-    assert not inbox(brain).exists() and errors(log_dir) == []
-    assert ss.reads_pending()  # cli는 이걸 보고 os._exit로 바로 끝낸다
+    assert not inbox(brain).exists()
+    # 저장소가 없는 것(정상)과 달리 기록을 잃었을 수 있으므로 오류 기록에 남긴다
+    assert len(_timeouts(log_dir)) == 1 and "user-prompt" in _timeouts(log_dir)[0]
+    assert stall_budget.reads_pending()  # cli는 이걸 보고 os._exit로 바로 끝낸다
+
+
+def test_stalled_write_skips_fast(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    """저장소 확인은 통과했는데 쓰기(append_entry → mkdir·open·write)가 막혀도 hook은 기다리지 않는다."""
+    import time
+
+    import sb.hooks as hooks
+    monkeypatch.setattr(hooks, "append_entry", lambda cfg, entry: time.sleep(1.0))
+    start = time.monotonic()
+    assert run_hook("stop", json.dumps(stop_payload(last_assistant_message="끝")), {}, NOW, cfg_path, log_dir) == ""
+    assert time.monotonic() - start < 0.8
+    assert len(_timeouts(log_dir)) == 1 and "stop" in _timeouts(log_dir)[0]
+    assert stall_budget.reads_pending()
+
+
+def test_stalled_read_record_skips_fast(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    """record_read(resolve·read_note_id·append_jsonl)도 시간 제한 안에서 한다."""
+    import time
+
+    import sb.hooks as hooks
+    monkeypatch.setattr(hooks, "record_read", lambda cfg, path, now: time.sleep(1.0))
+    start = time.monotonic()
+    assert run_hook("post-tool-use", json.dumps(read_payload(str(brain / "base" / "n.md"))), {}, NOW,
+                    cfg_path, log_dir) == ""
+    assert time.monotonic() - start < 0.8
+    assert len(_timeouts(log_dir)) == 1
+
+
+def test_handler_exception_still_logged(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    """처리기가 스레드에서 돌아도 예외는 전처럼 hook 오류 기록에 남는다."""
+    import sb.hooks as hooks
+
+    def boom(cfg, entry):
+        raise RuntimeError("쓰기 실패")
+    monkeypatch.setattr(hooks, "append_entry", boom)
+    assert run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
+    assert len(errors(log_dir)) == 1 and "user-prompt RuntimeError: 쓰기 실패" in errors(log_dir)[0]
+    assert not stall_budget.reads_pending()
+
+
+def test_brain_check_permission_error_logged(cfg_path, brain, log_dir, monkeypatch, stall_budget):
+    """3.9의 is_dir는 EACCES 등을 다시 낸다. hook은 막히지 않고 오류 기록에 남긴다."""
+    real_is_dir = Path.is_dir
+
+    def denied(self):
+        if self == brain:
+            raise PermissionError(13, "Permission denied", str(brain))
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", denied)
+    assert run_hook("user-prompt", json.dumps(prompt_payload()), {}, NOW, cfg_path, log_dir) == ""
+    assert not inbox(brain).exists()
+    assert len(errors(log_dir)) == 1 and "user-prompt PermissionError" in errors(log_dir)[0]

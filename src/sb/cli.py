@@ -55,7 +55,11 @@ def _roots(args: List[str]) -> int:
     from sb.session_start import call_within
     start = time.monotonic()
     # 멈춘 마운트에서는 is_dir도 막힌다. 저장소 확인까지 스레드에서 하고, 내려받기는 남은 시간만 쓴다.
-    checked, roots = call_within(lambda: search_roots(cfg) if brain_available(cfg) else None, fetch.FETCH_BUDGET)
+    try:
+        checked, roots = call_within(lambda: search_roots(cfg) if brain_available(cfg) else None, fetch.FETCH_BUDGET)
+    except OSError as e:  # 3.9의 is_dir는 EACCES·ETIMEDOUT 등을 다시 낸다. traceback 대신 알린다
+        sys.stderr.write(f"sb roots: 저장소를 확인하지 못함 ({type(e).__name__}: {e}): {cfg.brain_root}\n")
+        return 1
     if not checked:
         sys.stderr.write(f"sb roots: 저장소를 {fetch.FETCH_BUDGET:g}초 안에 확인하지 못함 (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}\n")
         return 1
@@ -126,12 +130,16 @@ def main(argv: List[str]) -> int:
     if cmd == "hook":
         return _hook(args)
     if cmd == "note":
-        return _note(args)
+        code = _note(args)
+        _exit_if_reads_pending(code)  # 멈춘 마운트에 막힌 쓰기 스레드를 기다리지 않는다
+        return code
     if cmd == "roots":
         code = _roots(args)
         _exit_if_reads_pending(code)
         return code
     if cmd == "install":
-        return _install(args)
+        code = _install(args)
+        _exit_if_reads_pending(code)  # 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다
+        return code
     sys.stderr.write(USAGE)
     return 2

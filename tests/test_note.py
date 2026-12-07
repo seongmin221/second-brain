@@ -149,3 +149,65 @@ def test_broken_config_says_broken(tmp_path):
 def test_hook_spawned_session_note_skipped(cfg_path, brain):
     code, out, _ = run_note(["decision", "x"], {**ENV, "CLAUDE_HOOK_SPAWNED": "1"}, "/w", NOW, cfg_path)
     assert (code, out) == (0, "sb-note: 건너뜀 (수집 꺼짐)\n") and not inbox(brain).exists()
+
+
+# --- PR #1 2차 리뷰: 멈춘 마운트·권한 오류에도 sb-note가 Bash 도구를 막거나 traceback을 내지 않는다 ---
+
+@pytest.fixture
+def stall_budget(monkeypatch):
+    import sb.note as note
+    import sb.session_start as ss
+    monkeypatch.setattr(ss, "_workers", [])  # 남은 스레드가 다른 테스트의 reads_pending에 걸리지 않게
+    monkeypatch.setattr(note, "NOTE_BUDGET", 0.1)
+    return ss
+
+
+def test_stalled_brain_check_fails_fast(cfg_path, brain, monkeypatch, stall_budget):
+    import time
+    real_is_dir = Path.is_dir
+
+    def stalled(self):
+        if self == brain:
+            time.sleep(1.0)
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", stalled)
+    start = time.monotonic()
+    code, out, err = run_note(["decision", "x"], ENV, "/w", NOW, cfg_path)
+    assert time.monotonic() - start < 0.8
+    assert code == 1 and out == "" and "기록됨" not in err
+    assert err.startswith("sb-note: ") and str(brain) in err and "0.1초" in err
+    assert stall_budget.reads_pending()
+
+
+def test_stalled_write_fails_fast(cfg_path, brain, monkeypatch, stall_budget):
+    import time
+
+    import sb.note as note
+    monkeypatch.setattr(note, "append_entry", lambda cfg, entry: time.sleep(1.0))
+    start = time.monotonic()
+    code, out, err = run_note(["decision", "x"], ENV, "/w", NOW, cfg_path)
+    assert time.monotonic() - start < 0.8
+    assert code == 1 and out == "" and err.startswith("sb-note: ") and str(brain) in err
+
+
+def test_brain_check_permission_error_no_traceback(cfg_path, brain, monkeypatch, stall_budget):
+    real_is_dir = Path.is_dir
+
+    def denied(self):
+        if self == brain:
+            raise PermissionError(13, "Permission denied", str(brain))
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", denied)
+    code, out, err = run_note(["decision", "x"], ENV, "/w", NOW, cfg_path)
+    assert code == 1 and out == ""
+    assert "저장소를 확인하지 못함" in err and "PermissionError" in err and str(brain) in err
+    assert not inbox(brain).exists()
+
+
+def test_cli_note_exits_if_reads_pending(monkeypatch, capsys):
+    """sb-note(bin/sb-note → cli.main(["note", ...]))도 남은 스레드를 기다리지 않고 os._exit로 끝낸다."""
+    import sb.cli as cli
+    seen = []
+    monkeypatch.setattr(cli, "_exit_if_reads_pending", seen.append)
+    assert cli.main(["note"]) == 2  # 사용법 오류
+    assert seen == [2]

@@ -14,7 +14,9 @@ from sb.usage import record_read
 from sb.session_start import SB_GUIDE, build_context, call_within
 
 ERROR_LOG_NAME = "hook-errors.log"
-BRAIN_CHECK_BUDGET = 3.0  # 멈춘 마운트에서 저장소 확인을 기다리는 시간. hook timeout(10초)보다 짧게
+# 멈춘 마운트에서 저장소 확인과 기록(쓰기·사용 기록)을 함께 기다리는 시간. hook timeout(10초)보다 짧게.
+# 평소에는 수 ms면 끝나므로, 넘으면 매 턴을 붙잡지 않고 건너뛴다.
+COLLECT_BUDGET = 5.0
 
 
 def collection_disabled(env: Mapping[str, str], cwd: str, sb_home: Path = SB_HOME) -> bool:
@@ -210,11 +212,16 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
             cfg = load_config(config_path)
         except ConfigError:
             return ""
-        # 멈춘 마운트에서는 is_dir도 막힌다. 시간 안에 답이 없으면 저장소가 없는 것처럼 건너뛴다.
-        finished, available = call_within(lambda: brain_available(cfg), BRAIN_CHECK_BUDGET)
-        if not (finished and available):
-            return ""
-        handler(cfg, payload, now)
+        def collect() -> None:
+            if brain_available(cfg):  # 저장소가 없으면(이 기기에 없음) 조용히 건너뛴다 (D35, D61)
+                handler(cfg, payload, now)
+
+        # 멈춘 마운트에서는 is_dir도, 그 뒤의 mkdir·open·write·resolve도 막힌다. 확인과 기록을 한 스레드에서
+        # 하고 COLLECT_BUDGET만 기다린다. 처리기가 낸 예외는 call_within이 다시 내므로 아래에서 기록된다.
+        finished, _ = call_within(collect, COLLECT_BUDGET, name="sb-collect")
+        if not finished:  # 저장소 없음과 달리 기록을 잃었을 수 있으므로 오류 기록에 남긴다
+            raise TimeoutError(f"저장소 확인·기록을 {COLLECT_BUDGET:g}초 안에 끝내지 못함"
+                               f" (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}")
         return ""
     except Exception as e:  # hook은 세션을 막지 않는다
         _log_error(Path(log_dir), now, event, e)

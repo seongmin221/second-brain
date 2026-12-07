@@ -63,3 +63,34 @@ def test_roots_stalled_mount_fails_fast(tmp_path, capsys, monkeypatch):
     assert time.monotonic() - start < 0.8
     out = capsys.readouterr()
     assert out.out == "" and "확인하지 못함" in out.err and str(brain) in out.err
+
+
+def test_roots_permission_error_no_traceback(tmp_path, capsys, monkeypatch):
+    """PR #1 2차 리뷰: 3.9의 is_dir는 EACCES 등을 다시 낸다. traceback 대신 알리고 1로 끝낸다."""
+    import sb.cli as cli
+    import sb.session_start as ss
+    brain = tmp_path / "brain"
+    (brain / "base").mkdir(parents=True)
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path)))
+    monkeypatch.setattr(ss, "_workers", [])
+    real_is_dir = Path.is_dir
+
+    def denied(self):
+        if self == brain:
+            raise PermissionError(13, "Permission denied", str(brain))
+        return real_is_dir(self)
+    monkeypatch.setattr(Path, "is_dir", denied)
+    assert cli._roots([]) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and "sb roots: 저장소를 확인하지 못함" in out.err
+    assert "PermissionError" in out.err and str(brain) in out.err
+
+
+def test_install_exits_if_reads_pending(monkeypatch):
+    """PR #1 2차 리뷰: install 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다. roots처럼 기다리지 않는다."""
+    import sb.cli as cli
+    seen = []
+    monkeypatch.setattr(cli, "_install", lambda args: 0)
+    monkeypatch.setattr(cli, "_exit_if_reads_pending", seen.append)
+    assert cli.main(["install"]) == 0
+    assert seen == [0]
