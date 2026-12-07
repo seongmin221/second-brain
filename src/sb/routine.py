@@ -1,0 +1,472 @@
+"""중앙 루틴 뼈대 (설계 "중앙 루틴 단계" 1–12, D86).
+
+launchd LaunchAgent로 돌고 Stop hook이 깨운다. 사전 점검(1)을 지나면 lock을 잡고 STEPS를 차례로 부른 뒤,
+보고 노트(11)를 쓰고 메신저로 보낸다(12). 각 단계는 "모듈:함수"로 가리키는 step(ctx) -> StepResult다.
+2a·2b·2c는 자기 패키지의 stub만 채운다.
+"""
+from __future__ import annotations
+
+import importlib
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from sb import __version__, drive, fetch, llm
+from sb.config import SB_HOME, Config
+from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
+from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, open_questions,
+                          question_asked, save_question)
+from sb.notes import NoteStore
+from sb.report import Report
+from sb.session_start import call_within
+from sb.state import (LastRun, StateError, local_get, local_set, new_run_id, newer_than_me, once_per_day,
+                      ran_today, read_json, read_last_run, state_dir, write_json, write_last_run)
+
+FETCH_BUDGET = 300
+LINT_EVERY_DAYS = 7
+READ_BUDGET = 10.0  # last-run 읽기. 멈춘 마운트에서 루틴이 영원히 붙잡히지 않게
+FETCH_DIRS = ("base", "important", "projects", "inbox", "state", "reports")
+CONFLICT_DIRS = FETCH_DIRS
+_ICLOUD_COPY = re.compile(r"^.+ \d+(\.[^.]+)?$")
+_WORKS_COPY = re.compile(r"^Conflict_")
+
+STEPS: Tuple[Tuple[str, str], ...] = (
+    ("conflicts", "sb.routine:check_conflicts"),
+    ("catch_up", "sb.bot:catch_up"),
+    ("extract", "sb.extract:extract"),
+    ("sessions", "sb.extract:close_sessions"),
+    ("patterns", "sb.curate:update_patterns"),
+    ("usage_archive", "sb.curate:usage_and_archive"),
+    ("promote", "sb.curate:promote"),
+    ("indexes", "sb.curate:rebuild_indexes"),
+    ("lint", "sb.curate:lint"),
+)
+
+
+@dataclass
+class StepResult:
+    status: str  # "ok" | "skipped"
+    message: str = ""
+    counts: dict = field(default_factory=dict)
+
+
+@dataclass
+class RunContext:
+    cfg: Config
+    now: datetime
+    today: str
+    run_id: str
+    store: NoteStore
+    report: Report
+    lock: Lock
+    messenger: Messenger
+    llm: Callable[..., "llm.LlmResult"]
+    log: Callable[[str], None]
+    questions: List[Question] = field(default_factory=list)
+
+
+@dataclass
+class RunOutcome:
+    status: str  # "ran" | "done-today" | "old-version" | "failed-today" | "no-access" | "busy" | "failed"
+    reason: str
+
+
+def resolve(target: str) -> Callable[[RunContext], StepResult]:
+    module, _, name = target.partition(":")
+    return getattr(importlib.import_module(module), name)
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]:
+    path = Path(log_dir) / f"routine-{today}.log"
+
+    def log(msg: str) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                for line in str(msg).splitlines() or [""]:
+                    f.write(f"{_now().isoformat(timespec='seconds')} {run_id} {line}\n")
+        except OSError:
+            pass
+    return log
+
+
+# ---- 2: 충돌 사본 점검 (D14, D61) ----
+
+def find_conflicts(brain_root: Path) -> List[str]:
+    found = []
+    for top in CONFLICT_DIRS:
+        base = Path(brain_root) / top
+        if not base.is_dir():
+            continue
+        for dirpath, dirnames, files in os.walk(str(base)):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for name in sorted(files):
+                if _ICLOUD_COPY.match(name) or _WORKS_COPY.match(name):
+                    found.append((Path(dirpath) / name).relative_to(brain_root).as_posix())
+    return found
+
+
+def check_conflicts(ctx: RunContext) -> StepResult:
+    """iCloud(`a 2.md`)·WORKS(`Conflict_…`) 충돌 사본을 찾아 알리기만 한다. 고치거나 지우지 않는다."""
+    found = find_conflicts(ctx.cfg.brain_root)
+    for rel in found:
+        ctx.log(f"충돌 사본: {rel}")
+    if not found:
+        return StepResult("ok", "충돌 사본 없음", {"conflicts": 0})
+    message = f"충돌 사본 {len(found)}개: {', '.join(found[:5])}" + (" …" if len(found) > 5 else "")
+    ctx.report.note(message)
+    return StepResult("ok", message, {"conflicts": len(found)})
+
+
+# ---- 실행 ----
+
+def _inbox_bytes(brain_root: Path) -> int:
+    total = 0
+    for dirpath, _, files in os.walk(str(Path(brain_root) / "inbox")):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _lint_due(cfg: Config, today: str) -> Tuple[bool, str]:
+    try:
+        data = read_json(state_dir(cfg) / "last-lint.json")
+    except StateError:
+        return True, "last-lint 깨짐"
+    if not data or not data.get("date"):
+        return True, "last-lint 없음"
+    try:
+        days = (date.fromisoformat(today) - date.fromisoformat(str(data["date"]))).days
+    except ValueError:
+        return True, "last-lint 날짜 해석 실패"
+    return days >= LINT_EVERY_DAYS, f"{days}일 전"
+
+
+class _Failed(Exception):
+    def __init__(self, step: str, reason: str):
+        super().__init__(f"{step}: {reason}")
+        self.step = step
+        self.reason = reason
+
+
+def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=drive.check_access,
+        ping=llm.ping, messenger: Optional[Messenger] = None, sb_home: Path = SB_HOME,
+        fetch_tree=fetch.fetch_tree, sleep=time.sleep, clock: Callable[[], datetime] = _now) -> RunOutcome:
+    """force는 사전 점검 1·3(오늘 끝남·오늘 실패)을 건너뛴다(수동 재실행용)."""
+    today = now.date().isoformat()
+    run_id = new_run_id(cfg, now)
+    log_dir = Path(sb_home) / "logs"
+    log = make_logger(log_dir, today, run_id)
+    log(f"시작: sb {__version__}, {cfg.purpose}/{cfg.device}, force={force}")
+
+    if messenger is None:
+        try:
+            messenger = get_messenger(cfg, log_dir)
+        except MessengerError as e:
+            log(f"메신저를 만들지 못함, 로그로 대신함: {e}")
+            messenger = NullMessenger(log_dir)
+
+    def notify(text: str, thread: Optional[str] = None) -> Optional[str]:
+        try:
+            return messenger.send_text(text, thread=thread)
+        except (MessengerError, OSError) as e:
+            log(f"메신저 오류(무시): {type(e).__name__}: {e}")
+            return None
+
+    def outcome(status: str, reason: str) -> RunOutcome:
+        log(f"결과: {status} ({reason})")
+        return RunOutcome(status, reason)
+
+    def last_run() -> Optional[LastRun]:
+        finished, lr = call_within(lambda: read_last_run(cfg), READ_BUDGET, name="sb-last-run")
+        if not finished:
+            raise TimeoutError(f"last-run을 {READ_BUDGET:g}초 안에 읽지 못함")
+        return lr  # type: ignore[return-value]
+
+    # 1–3: last-run과 로컬 표시
+    try:
+        lr = last_run()
+    except StateError as e:
+        log(f"last-run이 깨짐, 없는 것으로 봄: {e}")
+        lr = None
+    except (TimeoutError, OSError) as e:
+        return outcome("no-access", f"last-run을 읽지 못함 ({e})")
+    if not force and ran_today(lr, today):
+        local_set(cfg, "done", today, sb_home)
+        return outcome("done-today", f"{lr.device}에서 오늘 끝남")  # type: ignore[union-attr]
+    if newer_than_me(lr):
+        if once_per_day(cfg, "old-version", today, sb_home):
+            notify(f"Second Brain: 이 기기의 sb({__version__})가 {lr.device}의 sb({lr.sb_version})보다 오래돼"  # type: ignore[union-attr]
+                   " 추출하지 않음. scripts/install-app.sh로 갱신하세요")
+        return outcome("old-version", f"{lr.device}의 sb {lr.sb_version}")  # type: ignore[union-attr]
+    if not force and local_get(cfg, "failed", sb_home) == today:
+        return outcome("failed-today", "이 기기는 오늘 이미 실패함 (sb routine run --force로 다시)")
+
+    # 4: 드라이브 접근 (대기 0초)
+    acc = access(cfg, now, sb_home)
+    log(f"접근 판정: {'ok' if acc.ok else '안 됨'} ({acc.reason})")
+    if not acc.ok:
+        if acc.stuck and once_per_day(cfg, "upload-stuck", today, sb_home):
+            notify(f"Second Brain: 이 기기({cfg.device})의 클라우드 업로드가 3시간 넘게 멈추거나 늦음"
+                   f" ({acc.reason}). 추출을 미룸")
+        return outcome("no-access", acc.reason)
+
+    # 5: lock
+    try:
+        lock = acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep)
+    except LockBusy as e:
+        return outcome("busy", str(e))
+    if lock.took_over:
+        log(f"만료된 lock을 넘겨받음: {lock.took_over}")
+
+    report: Optional[Report] = None
+    ctx: Optional[RunContext] = None
+    failed: Optional[_Failed] = None
+    try:
+        # 6: lock을 잡은 뒤 다시 본다 (다른 프로세스가 그사이 끝냈을 수 있다)
+        try:
+            lr = last_run()
+        except StateError:
+            lr = None
+        if not force and ran_today(lr, today):
+            local_set(cfg, "done", today, sb_home)
+            lock.release()
+            return outcome("done-today", "lock을 잡은 뒤 보니 오늘 끝남")
+
+        report = Report(cfg, today, cfg.device, run_id)
+
+        # 7: 내려받기 (D85)
+        roots = [cfg.brain_root / d for d in FETCH_DIRS if (cfg.brain_root / d).is_dir()]
+        fetched, fetch_failed, finished = fetch_tree(roots, FETCH_BUDGET, suffix=(".md", ".jsonl", ".json"))
+        log(f"내려받기: {fetched}개, 실패 {fetch_failed}개, {'끝남' if finished else '시간 초과'}")
+        if fetch_failed or not finished:
+            raise _Failed("fetch", f"내려받기 실패 {fetch_failed}개" if finished
+                          else f"{FETCH_BUDGET}초 안에 다 내려받지 못함")
+
+        # 8: claude 인증과 Read (D32 대신)
+        try:
+            pong = ping(cfg.brain_root, log=log)
+            log(f"ping: ok ({pong.num_turns} turns)")
+        except llm.LlmError as e:
+            raise _Failed("ping", str(e)) from e
+
+        store = NoteStore(cfg.brain_root, run_id, now)
+        store.scan()
+        log(f"노트 {len(store.ids)}개, 문제 {len(store.problems)}개")
+        for p in store.problems:
+            log(f"노트 문제: {p}")
+
+        def llm_call(prompt: str, schema: dict, **kw) -> "llm.LlmResult":
+            lock.refresh(clock())
+            return llm.run_json(prompt, schema, brain_root=cfg.brain_root, log=log, **kw)
+
+        ctx = RunContext(cfg, now, today, run_id, store, report, lock, messenger, llm_call, log)
+
+        for name, target in steps:
+            if name == "lint":
+                due, why = _lint_due(cfg, today)
+                if not due:
+                    log(f"단계 {name}: 건너뜀 (lint {why})")
+                    continue
+            try:
+                lock.refresh(clock())
+                result = resolve(target)(ctx)
+            except Exception as e:  # LockLost 포함
+                raise _Failed(name, f"{type(e).__name__}: {e}") from e
+            log(f"단계 {name}: {result.status} {result.message}".rstrip())
+            if name == "lint":
+                write_json(state_dir(cfg) / "last-lint.json", {"v": 1, "date": today})
+    except _Failed as e:
+        failed = e
+    except Exception as e:  # 준비 중 예외(보고 JSON 깨짐, 드라이브 오류 등)
+        failed = _Failed("prepare", f"{type(e).__name__}: {e}")
+    try:
+        if failed is not None:
+            log(f"실패: {failed.step} ({failed.reason})")
+        _finish(cfg, now, today, run_id, lock, report, ctx, messenger, failed, sb_home, log, notify)
+    finally:
+        lock.release()
+    if failed is not None:
+        return outcome("failed", f"{failed.step}: {failed.reason}")
+    return outcome("ran", "끝남")
+
+
+def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, report: Optional[Report],
+            ctx: Optional[RunContext], messenger: Messenger, failed: Optional[_Failed], sb_home: Path,
+            log: Callable[[str], None], notify: Callable[..., Optional[str]]) -> None:
+    """끝(성공·실패 공통): 보고 노트 → 보내기 → 실패 알림 → last-run → 로컬 표시. 하나가 실패해도 다음을 한다."""
+    if report is None and failed is not None:
+        try:
+            report = Report(cfg, today, cfg.device, run_id)
+        except Exception as e:
+            log(f"보고를 만들지 못함: {type(e).__name__}: {e}")
+    if report is not None and failed is not None:
+        report.fail(failed.step, failed.reason)
+
+    # 11: 보고 노트
+    path: Optional[Path] = None
+    if report is not None and not report.is_empty():
+        try:
+            path = report.write()
+            log(f"보고 노트: {path.relative_to(cfg.brain_root).as_posix()}")
+        except Exception as e:
+            log(f"보고 노트를 쓰지 못함: {type(e).__name__}: {e}")
+
+    # 12: 보내기
+    ref: Optional[str] = None
+    if report is not None and path is not None:
+        ref = notify(report.summary_text(_inbox_bytes(cfg.brain_root)))
+        if ref is not None:
+            try:
+                messenger.send_file(path, thread=ref)
+            except (MessengerError, OSError) as e:
+                log(f"메신저 오류(무시): {type(e).__name__}: {e}")
+            try:
+                report.set_message_ref(ref)
+            except Exception as e:
+                log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
+    _send_questions(cfg, today, ctx, messenger, ref, log)
+    if failed is not None:
+        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})")
+
+    try:
+        write_last_run(cfg, LastRun(today, cfg.device, __version__, run_id, now.isoformat(), _now().isoformat(),
+                                    "failed" if failed else "ok", failed.step if failed else None))
+    except Exception as e:
+        log(f"last-run을 쓰지 못함: {type(e).__name__}: {e}")
+    try:
+        local_set(cfg, "failed" if failed else "done", today, sb_home)
+    except OSError as e:
+        log(f"로컬 표시를 쓰지 못함: {e}")
+
+
+def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenger: Messenger,
+                    thread: Optional[str], log: Callable[[str], None]) -> None:
+    """새 질문과 답 없는 질문을 보낸다. 오늘 이미 보낸 질문은 다시 보내지 않는다 (설계 12)."""
+    try:
+        pending = list(ctx.questions) if ctx is not None else []
+        seen = {q.qid for q in pending}
+        pending += [q for q in open_questions(cfg) if q.qid not in seen]
+    except Exception as e:
+        log(f"질문을 읽지 못함: {type(e).__name__}: {e}")
+        return
+    for q in pending:
+        try:
+            if today in question_asked(cfg, q.qid):
+                continue
+            messenger.ask(q, thread=thread)
+            save_question(cfg, q, today)
+            log(f"질문 보냄: {q.qid}")
+        except (MessengerError, OSError, StateError) as e:
+            log(f"질문을 보내지 못함 ({q.qid}): {type(e).__name__}: {e}")
+
+
+# ---- doctor ----
+
+def _ok(ok: bool, text: str) -> str:
+    return f"{'OK' if ok else 'FAIL'} {text}"
+
+
+def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: Path = SB_HOME,
+           access=drive.check_access, ping=llm.ping, run=subprocess.run) -> List[str]:
+    """설정·접근 판정·lock·last-run·LaunchAgent·ping을 한 줄씩 본다. launchd_check면 launchd 아래 ping도."""
+    lines = [_ok(True, f"설정: {cfg.purpose}/{cfg.device}, brain {cfg.brain_root}")]
+    finished, exists = call_within(lambda: cfg.brain_root.is_dir(), READ_BUDGET, name="sb-doctor")
+    lines.append(_ok(bool(finished and exists), "저장소 있음" if finished and exists
+                     else ("저장소를 확인하지 못함 (멈춘 마운트?)" if not finished else "저장소가 없음")))
+    slot = local_get(cfg, "probe-slot", sb_home)
+    acc = access(cfg, now, sb_home)
+    lines.append(_ok(acc.ok, f"접근 판정: {acc.reason} (지금 칸 {slot or '-'}"
+                             f"{', 업로드 3시간 넘게 늦음' if acc.stuck else ''})"))
+    try:
+        lock_info = read_json(state_dir(cfg) / "lock")
+        if lock_info is None:
+            lines.append(_ok(True, "lock 없음"))
+        else:
+            lines.append(_ok(True, f"lock: {lock_info.get('holder')}@{lock_info.get('device')}"
+                                   f" 만료 {lock_info.get('expires_at')}"))
+    except (StateError, OSError) as e:
+        lines.append(_ok(True, f"lock 깨짐 (다음 실행이 넘겨받음): {e}"))
+    try:
+        lr = read_last_run(cfg)
+        if lr is None:
+            lines.append(_ok(True, "last-run 없음"))
+        else:
+            lines.append(_ok(not newer_than_me(lr), f"last-run: {lr.date} {lr.status}"
+                             f"{' (' + lr.failed_step + ')' if lr.failed_step else ''} {lr.device} sb {lr.sb_version}"))
+    except (StateError, OSError) as e:
+        lines.append(_ok(False, f"last-run을 읽지 못함: {e}"))
+    marks = ", ".join(f"{k}={local_get(cfg, k, sb_home) or '-'}" for k in ("done", "failed", "last-kick"))
+    lines.append(_ok(True, f"로컬 표시: {marks}"))
+    try:
+        from sb import launchd
+        label = launchd.routine_label(cfg.purpose)
+        lines.append(_ok(launchd.is_loaded(label, run=run), f"LaunchAgent {label}"))
+    except ImportError:
+        lines.append(_ok(False, "LaunchAgent: sb.launchd 없음"))
+    lines.append(_ping_line(cfg, ping))
+    if launchd_check:
+        lines.append(_launchd_ping(cfg, run))
+    return lines
+
+
+def _ping_line(cfg: Config, ping=llm.ping) -> str:
+    try:
+        r = ping(cfg.brain_root)
+        return _ok(True, f"claude -p: {r.data.get('first_line')!r} ({r.num_turns} turns, ${r.cost_usd})")
+    except llm.LlmError as e:
+        return _ok(False, f"claude -p: {e}")
+
+
+LAUNCHD_WAIT = 180
+
+
+def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
+                  sleep=time.sleep, monotonic=time.monotonic) -> str:
+    """launchctl submit으로 `sb routine doctor --ping-only --out <파일>`을 launchd 아래에서 돌린다."""
+    label = f"dev.second-brain.{cfg.purpose}.doctor"
+    out = SB_HOME / "logs" / f"doctor-launchd-{os.getpid()}.txt"
+    sb_bin = Path(__file__).resolve().parents[2] / "bin" / "sb"
+    home = str(Path.home())
+    env_path = f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    try:
+        out.unlink()
+    except FileNotFoundError:
+        pass
+    argv = ["launchctl", "submit", "-l", label, "--", "/usr/bin/env", f"PATH={env_path}", "SB_DISABLE_HOOKS=1",
+            sys.executable if sys.executable else "/usr/bin/python3", str(sb_bin), "routine", "doctor",
+            "--ping-only", "--out", str(out)]
+    proc = run(argv, capture_output=True, text=True)
+    if proc.returncode != 0:
+        return _ok(False, f"launchd: launchctl submit 실패 ({proc.returncode}): {(proc.stderr or '').strip()}")
+    try:
+        deadline = monotonic() + wait
+        while monotonic() < deadline:
+            if out.exists() and out.read_text(encoding="utf-8").endswith("\n"):
+                break
+            sleep(2)
+    finally:
+        # submit 작업은 끝나도 다시 띄워지므로 결과를 본 즉시 지운다 (routine-probe.md 2절)
+        run(["launchctl", "remove", label], capture_output=True, text=True)
+    if not out.exists():
+        return _ok(False, f"launchd: {wait:g}초 안에 결과가 없음")
+    text = out.read_text(encoding="utf-8").strip()
+    try:
+        out.unlink()
+    except OSError:
+        pass
+    ok = text.startswith("OK")
+    return _ok(ok, "launchd " + text.split(" ", 1)[-1] if text else "launchd: 빈 결과")

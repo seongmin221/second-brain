@@ -161,6 +161,12 @@ def load_question(cfg: Config, qid: str) -> Optional[Question]:
     return question_from_dict(data) if data else None
 
 
+def question_asked(cfg: Config, qid: str) -> List[str]:
+    """질문을 보낸 날짜 목록. 없으면 []."""
+    data = read_json(_question_path(cfg, qid))
+    return list(data.get("asked", [])) if data else []
+
+
 def mark_answered(cfg: Config, qid: str, value: str, by: str, now: datetime) -> bool:
     """open이면 answered로 바꾸고 True. 없거나 이미 답했으면 False (두 봇 겹침 방지)."""
     path = _question_path(cfg, qid)
