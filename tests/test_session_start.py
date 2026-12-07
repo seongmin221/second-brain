@@ -57,7 +57,7 @@ def test_unreadable_index_warns(cfg, repo_cwd, monkeypatch):
     write(cfg.brain_root / "important" / "index.md", "x\n")
 
     def boom(path):
-        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+        raise OSError(errno.EIO, "Input/output error")
     monkeypatch.setattr(ss, "_read_text", boom)
     ctx, warns = build_context(cfg, repo_cwd, False)
     assert ctx == SB_GUIDE
@@ -125,7 +125,7 @@ def test_unreadable_project_file_warning_particle(cfg, repo_cwd, monkeypatch):
 
     def boom(path):
         if path.name == "second-brain.md":
-            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+            raise OSError(errno.EIO, "Input/output error")
         return real(path)
     monkeypatch.setattr(ss, "_read_text", boom)  # D83 뒤 원본은 _read_text로만 읽는다
     _, warns = build_context(cfg, repo_cwd, False)

@@ -469,12 +469,12 @@ def test_read_hook_brain_missing(...)         # 저장소 없음 → usage 파�
 
 **D83 장기기억 항상 넣기 (2026-12-05 사용자 결정, 이 Task에 더함):** 모든 세션에 장기기억이 들어간다. 최신본이 없으면 이 기기가 마지막으로 본 사본을 넣고 사본이라고 표시한다.
 - 원본(`important/index.md`, 지금 프로젝트의 `projects/<이름>.md`)은 데몬 스레드에서 **둘 합쳐 3초**(`READ_BUDGET`) 안에 읽는다. 멈춘 마운트에서는 stat도 막히므로 저장소 확인·stat·읽기를 모두 스레드에서 하고 `join(timeout)`으로 기다린다.
-- 읽기 전에 `os.stat(...).st_flags & 0x40000000`(`SF_DATALESS`)로 아직 내려받지 않은 iCloud 파일인지 본다. 그렇다면 읽지 않는다.
+- ~~읽기 전에 `os.stat(...).st_flags & 0x40000000`(`SF_DATALESS`)로 아직 내려받지 않은 iCloud 파일인지 본다. 그렇다면 읽지 않는다.~~ **D85(2026-12-07)로 바꿈**: `sb`가 시작할 때 자기 프로세스의 내려받기 정책을 켜므로 dataless 원본도 그냥 읽는다(내려받기를 기다리며 3초 예산 안에서). EDEADLK가 나면(정책을 못 켬) 사본을 넣고 한 번 경고한다.
 - 읽으면 로컬 사본을 원자적으로 쓴다: `~/.second-brain/cache/<purpose>/important-index.md`, `~/.second-brain/cache/<purpose>/projects/<이름>.md`. 쓰기 실패는 오류 로그만.
 - 내려받지 않음·시간 초과·읽기 오류·저장소 없음이면 사본을 넣고, 블록 첫 줄에 `(로컬 사본: <사본 수정 시각 YYYY-MM-DD HH:MM> 기준. 원본을 읽지 못함)`, `systemMessage`에 `Second Brain: 장기기억 원본을 읽지 못해(<이유>) 로컬 사본(<시각> 기준)을 넣음`. 사본도 없으면 지금처럼 경고만. 9,500자 상한은 사본에도 같다.
 - 원본 파일이 정상적으로 없으면(새 brain) 사본을 쓰지도, 지우지도, 넣지도 않는다.
 - 막힌 읽기 스레드가 남으면 hook은 stdout을 쓰고 flush한 뒤 `os._exit(0)`으로 바로 끝난다 (테스트: 읽기가 영원히 막혀도 4초 안에 사본이 든 JSON).
-- ~~내려받지 않음·시간 초과이고 iCloud 경로면 떼어 낸 python 프로세스(`src/sb/prefetch.py`)가 그 파일을 한 번 읽어 내려받게 한다.~~ **D84(2026-12-06)로 없앰**: Claude Code가 띄운 프로세스는 iCloud 파일을 내려받지 못한다. 대신 원본이 내려받아지지 않았으면 `systemMessage`에 Keep Downloaded 설정 경고를 한 줄 넣는다 (`docs/notes/icloud-download.md`).
+- ~~내려받지 않음·시간 초과이고 iCloud 경로면 떼어 낸 python 프로세스(`src/sb/prefetch.py`)가 그 파일을 한 번 읽어 내려받게 한다.~~ **D84(2026-12-06)로 없앰**: Claude Code가 띄운 프로세스는 iCloud 파일을 내려받지 못한다. 대신 원본이 내려받아지지 않았으면 `systemMessage`에 Keep Downloaded 설정 경고를 한 줄 넣는다 (`docs/notes/icloud-download.md`). **D85(2026-12-07)로 다시 바꿈**: 원인은 프로세스마다 정할 수 있는 내려받기 정책이었다. `sb`가 정책을 켜고 직접 내려받는다. Keep Downloaded 경고는 없앴다 (WORKS는 폴더 단위 유지가 없다).
 
 `SB_GUIDE` 원문:
 
@@ -575,6 +575,7 @@ def test_skill_frontmatter():                     # skill/second-brain/SKILL.md 
   - `BRAIN_DIRS = ("inbox", "base", "important", "projects", "topics", "reports", "usage", "state", "archive/inbox", "archive/versions")`
   - `merge_settings(settings: dict, sb_bin: Path) -> dict`: 입력을 고치지 않고 새 dict. 먼저 command에 `SB_MARKER`가 든 hook을 모두 지우고(빈 항목도 지움) 다시 더한다.
     - `UserPromptSubmit`: `[{"hooks": [{"type": "command", "command": f"{sb_bin} hook user-prompt", "timeout": 10}]}]`
+    - `PreToolUse`: `{"matcher": "Read", "hooks": [... "hook pre-tool-use" ..., "timeout": 10]}` (D85: brain 안 dataless 파일을 Read 전에 내려받음)
     - `PostToolUse`: `{"matcher": "AskUserQuestion|Read", "hooks": [... "hook post-tool-use" ..., "timeout": 10]}`
     - `Stop`: `{"hooks": [... "hook stop" ..., "timeout": 10]}`
     - `SessionStart`: `{"hooks": [... "hook session-start" ..., "timeout": 10]}` (matcher 없음: startup·resume·clear·compact·fork 모두)
@@ -585,7 +586,7 @@ def test_skill_frontmatter():                     # skill/second-brain/SKILL.md 
     1. `home/.second-brain/config.json`: 없으면 쓴다. 있고 내용이 다르면 `force_config` 없이는 `InstallError`. 비교는 install이 정하는 값(`purpose`, `device`, `brain_root`)만 한다. 다시 쓸 때(`force_config` 포함)도 기존 파일의 `messenger`와 1단계가 모르는 키는 그대로 이어 쓴다. 기존 파일이 깨져 있으면 `force_config`일 때만 새로 쓴다 (2026-12-05 리뷰 뒤 사용자 결정). `home/.second-brain/{logs,run}`을 만든다.
     2. `init_brain(cfg.brain_root)` — 폴더는 `mkdir(parents=True, exist_ok=True)`로 만든다. Task 11 첫 설치에서 iCloud 경로의 같은 폴더가 동시에 만들어져 실패했기 때문이다 (2026-12-05).
     3. 링크: `home/.local/bin/sb` → `app/bin/sb`, `home/.local/bin/sb-note` → `app/bin/sb-note`, `home/.claude/skills/second-brain` → `app/skill/second-brain`
-    3-1. (D83) 장기기억 원본을 한 번 읽어 로컬 사본을 만든다(있을 때). `important/index.md`가 아직 내려받지 않은(dataless) 파일이면 한 일 목록에 "경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요"를 넣는다. 설치는 실패시키지 않는다.
+    3-1. (D83) 장기기억 원본을 한 번 읽어 로컬 사본을 만든다(있을 때). ~~`important/index.md`가 아직 내려받지 않은(dataless) 파일이면 한 일 목록에 "경고: Finder에서 brain 폴더를 '다운로드 상태 유지(Keep Downloaded)'로 설정하세요"를 넣는다.~~ (D85) 읽다가 EDEADLK가 나면 한 일 목록에 내려받기 막힘 경고를 넣는다. 설치는 실패시키지 않는다.
     4. `home/.claude/settings.json`을 `settings.json.bak-<YYYYmmddHHMMSS>`로 복사한 뒤 `merge_settings(…, home/".local/bin/sb")` 결과를 `indent=2, ensure_ascii=False`로 원자적으로 쓴다. 파일이 없으면 `{}`에서 시작한다.
     - 1–3 중 하나라도 실패하면 settings.json은 바꾸지 않는다.
   - CLI: `sb install --purpose <personal|work> --device <이름> --brain-root <경로> [--force-config]`. `app`은 `bin/sb`의 링크를 푼 위치의 상위 폴더.
@@ -625,8 +626,8 @@ def test_init_brain_parent_missing(tmp_path)       # brain_root 상위 폴더 �
 코드 변경은 없다. 사용자의 `~/.claude/settings.json`과 brain 저장소에 쓰는 단계라, **Step 1 전에 사용자에게 무엇을 어디에 쓰는지 보여 주고 승인을 받는다.** 첫 기기는 개발 기기인 MacBook Air · user(개인용)다. 다른 기기는 같은 절차를 그 기기의 값으로 반복한다(별도 세션).
 
 - [ ] **Step 1: 값 확인.** 사용자에게 묻는다: 기기 이름(예: `macbook-air`), 개인용 brain 경로. 설계는 "iCloud의 `second-brain`"이라고만 적는다. 후보는 `~/Library/Mobile Documents/com~apple~CloudDocs/second-brain`(iCloud Drive)와 `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/second-brain`(Obsidian iCloud 폴더)이다. 회사용 기기라면 WORKS 폴더 아래 `second-brain`이다.
-- [ ] **Step 2: 설치** — Run: `scripts/install-app.sh --source ~/Desktop/personal/ai/second-brain -- --purpose personal --device <이름> --brain-root "<경로>"` (푸시 뒤에는 `--source` 생략) / Expected: 한 일 목록, exit 0. `jq '.hooks | keys' ~/.claude/settings.json`에 `PostToolUse`, `SessionStart`, `Stop`, `UserPromptSubmit`가 있고, 기존 hook이 그대로 있다.
-- [ ] **Step 3: 수동 설정.** 사용자에게 Finder에서 brain 폴더를 "내려받아 둔 상태 유지(Keep Downloaded)"로 고정해 달라고 부탁한다 (D22).
+- [ ] **Step 2: 설치** — Run: `scripts/install-app.sh --source ~/Desktop/personal/ai/second-brain -- --purpose personal --device <이름> --brain-root "<경로>"` (푸시 뒤에는 `--source` 생략) / Expected: 한 일 목록, exit 0. `jq '.hooks | keys' ~/.claude/settings.json`에 `PostToolUse`, `PreToolUse`, `SessionStart`, `Stop`, `UserPromptSubmit`가 있고, 기존 hook이 그대로 있다.
+- [ ] **Step 3: 내려받기 확인 (D85, 수동 설정 없음).** ~~사용자에게 Finder에서 brain 폴더를 "내려받아 둔 상태 유지(Keep Downloaded)"로 고정해 달라고 부탁한다 (D22).~~ 새 세션의 SessionStart `systemMessage`에 "내려받지 못함(EDEADLK)"이 없고, `sb roots`의 stderr가 비어 있는지 본다. 다른 기기가 쓴 노트가 있으면 Read 도구로 열어 내용이 나오는지 본다.
 - [ ] **Step 4: 비대화형 확인**
 
 ```bash

@@ -1,6 +1,7 @@
-"""D83: 장기기억 항상 넣기 — 로컬 사본, 읽기 시간 예산, dataless 처리."""
+"""D83: 장기기억 항상 넣기 — 로컬 사본, 읽기 시간 예산, 내려받기 막힘 처리 (D85)."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -89,31 +90,22 @@ def test_read_error_uses_cache_with_mark(cfg, repo_cwd, _isolated_sb_home, monke
     set_mtime(cache_index(_isolated_sb_home))
 
     def boom(path):
-        raise OSError(11, "Resource deadlock avoided")
+        raise OSError(errno.EIO, "Input/output error")
     monkeypatch.setattr(ss, "_read_text", boom)
     ctx, warns = build_context(cfg, repo_cwd, False)
     assert f"## 장기기억\n{MARK}\n- 사본 패턴" in ctx
     assert warns == ["Second Brain: 장기기억 원본을 읽지 못해(OSError) 로컬 사본(2026-12-01 09:30 기준)을 넣음"]
 
 
-def test_dataless_is_not_read_and_uses_cache(cfg, repo_cwd, _isolated_sb_home, monkeypatch):
-    index = write(cfg.brain_root / "important" / "index.md", "- 새것\n") or cfg.brain_root / "important" / "index.md"
+def test_download_blocked_uses_cache(cfg, repo_cwd, _isolated_sb_home, monkeypatch):
+    """D85: 내려받기가 막히면(EDEADLK) 로컬 사본을 넣는다."""
+    write(cfg.brain_root / "important" / "index.md", "- 새것\n")
     write(cache_index(_isolated_sb_home), "- 사본 패턴\n")
     set_mtime(cache_index(_isolated_sb_home))
-    real_stat = os.stat
-
-    class St:
-        def __init__(self, st):
-            self.st_flags = ss.SF_DATALESS
-            self.st_mtime = st.st_mtime
-
-    monkeypatch.setattr(ss, "_stat", lambda p: St(real_stat(p)) if Path(p) == index else real_stat(p))
-    read_called = []
-    monkeypatch.setattr(ss, "_read_text", lambda p: read_called.append(p) or "x")
+    monkeypatch.setattr(ss, "_read_text", _deadlock)
     ctx, warns = build_context(cfg, repo_cwd, False)
-    assert index not in read_called
     assert MARK in ctx and "- 사본 패턴" in ctx and "- 새것" not in ctx
-    assert "아직 내려받지 않음" in warns[0]
+    assert "내려받지 못함" in warns[0]
 
 
 def test_timeout_uses_cache(cfg, repo_cwd, _isolated_sb_home, monkeypatch):
@@ -197,49 +189,37 @@ def test_hook_exits_fast_when_read_blocks_forever(tmp_path):
     assert "시간 초과" in out["systemMessage"]
 
 
-# --- D84: 원본이 내려받아지지 않았으면 Keep Downloaded 설정을 경고한다 ---
+# --- D85: 내려받기가 막혔을 때만 경고한다 (D84의 Keep Downloaded 경고를 바꿈) ---
 
-def _dataless(monkeypatch, target):
-    real_stat = os.stat
-
-    class St:
-        st_flags = ss.SF_DATALESS
-
-    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == target else real_stat(p))
+def _deadlock(p):
+    raise OSError(errno.EDEADLK, "Resource deadlock avoided")
 
 
-def test_dataless_warns_keep_downloaded(cfg, repo_cwd, monkeypatch):
-    index = cfg.brain_root / "important" / "index.md"
-    write(index, "x\n")
-    _dataless(monkeypatch, index)
+def test_download_blocked_warns(cfg, repo_cwd, monkeypatch):
+    write(cfg.brain_root / "important" / "index.md", "x\n")
+    monkeypatch.setattr(ss, "_read_text", _deadlock)
     _, warns = build_context(cfg, repo_cwd, False)
-    keep = [w for w in warns if "Keep Downloaded" in w]
-    assert len(keep) == 1 and str(cfg.brain_root) in keep[0]
+    blocked = [w for w in warns if "EDEADLK" in w]
+    assert len(blocked) == 1 and str(cfg.brain_root) in blocked[0]
+    assert not any("Keep Downloaded" in w for w in warns)
 
 
-def test_keep_downloaded_warned_once_for_two_dataless(cfg, repo_cwd, monkeypatch):
-    index = cfg.brain_root / "important" / "index.md"
-    write(index, "x\n")
-    proj = cfg.brain_root / "projects" / f"{repo_cwd.name}.md"
-    write(proj, "## 현재 상태\n- y\n")
-    real_stat = os.stat
-
-    class St:
-        st_flags = ss.SF_DATALESS
-
-    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) in (index, proj) else real_stat(p))
+def test_download_blocked_warned_once_for_two(cfg, repo_cwd, monkeypatch):
+    write(cfg.brain_root / "important" / "index.md", "x\n")
+    write(cfg.brain_root / "projects" / f"{repo_cwd.name}.md", "## 현재 상태\n- y\n")
+    monkeypatch.setattr(ss, "_read_text", _deadlock)
     _, warns = build_context(cfg, repo_cwd, False)
-    assert sum("Keep Downloaded" in w for w in warns) == 1
+    assert sum("EDEADLK" in w for w in warns) == 1
 
 
-def test_timeout_and_error_do_not_warn_keep_downloaded(cfg, repo_cwd, monkeypatch):
+def test_timeout_and_error_do_not_warn_blocked(cfg, repo_cwd, monkeypatch):
     write(cfg.brain_root / "important" / "index.md", "x\n")
     monkeypatch.setattr(ss, "_read_text", lambda p: time.sleep(5))
     _, warns = build_context(cfg, repo_cwd, False, budget=0.2)
-    assert not any("Keep Downloaded" in w for w in warns)
+    assert not any("EDEADLK" in w for w in warns)
     monkeypatch.setattr(ss, "_read_text", lambda p: (_ for _ in ()).throw(OSError("x")))
     _, warns = build_context(cfg, repo_cwd, False)
-    assert not any("Keep Downloaded" in w for w in warns)
+    assert not any("EDEADLK" in w for w in warns)
 
 
 def test_no_prefetch_module():

@@ -167,10 +167,36 @@ def _session_start(stdin_text: str, env: Mapping[str, str], now: datetime,
         return _session_start_output(SB_GUIDE, [])
 
 
+def _pre_tool_use(stdin_text: str, config_path: Path) -> None:
+    """D85: Read 도구가 brain 파일을 열기 전에 내려받아 둔다. 기록이 아니므로 수집이 꺼져 있어도 한다."""
+    payload = json.loads(stdin_text)
+    if not isinstance(payload, dict):
+        raise ValueError("hook 입력이 JSON 객체가 아님")
+    if payload.get("tool_name") != "Read":
+        return
+    tool_input = payload.get("tool_input")
+    file_path = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+    if not (isinstance(file_path, str) and file_path):
+        return
+    try:
+        cfg = load_config(config_path)
+    except ConfigError:
+        return
+    from sb.fetch import fetch_file, is_under
+    if is_under(Path(file_path), cfg.brain_root):
+        fetch_file(Path(file_path))
+
+
 def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
              config_path: Path, log_dir: Path) -> str:
     if event == "session-start":
         return _session_start(stdin_text, env, now, config_path, log_dir)
+    if event == "pre-tool-use":
+        try:
+            _pre_tool_use(stdin_text, config_path)
+        except Exception as e:  # hook은 세션을 막지 않는다
+            _log_error(Path(log_dir), now, event, e)
+        return ""
     try:
         payload = json.loads(stdin_text)
         if not isinstance(payload, dict):

@@ -52,7 +52,14 @@ def _roots(args: List[str]) -> int:
     if not brain_available(cfg):
         sys.stderr.write(f"sb roots: 저장소가 없음: {cfg.brain_root}\n")
         return 1
-    lines = [f"# brain: {cfg.brain_root} ({cfg.purpose})"] + [str(p) for p in search_roots(cfg)]
+    roots = search_roots(cfg)
+    from sb import fetch
+    _, failed, finished = fetch.fetch_tree(roots, fetch.FETCH_BUDGET)  # rg가 dataless 파일을 못 열어서 (D85)
+    if failed:
+        sys.stderr.write(f"sb roots: {failed}개 파일을 내려받지 못함 (검색에서 빠질 수 있음)\n")
+    if not finished:
+        sys.stderr.write(f"sb roots: {fetch.FETCH_BUDGET:g}초 안에 다 내려받지 못함 (검색에서 빠질 수 있음)\n")
+    lines = [f"# brain: {cfg.brain_root} ({cfg.purpose})"] + [str(p) for p in roots]
     sys.stdout.write("\n".join(lines) + "\n")
     return 0
 
@@ -91,8 +98,18 @@ def _utf8_stdio() -> None:
             pass
 
 
+def _exit_if_reads_pending(code: int) -> None:
+    from sb.session_start import reads_pending
+    if reads_pending():  # 막힌 읽기·내려받기 스레드를 기다리지 않는다 (D83, D85)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+
+
 def main(argv: List[str]) -> int:
     _utf8_stdio()
+    from sb import fsio
+    fsio.allow_dataless_download()  # D85: 이 프로세스가 dataless brain 파일을 내려받게 한다
     if not argv:
         sys.stderr.write(USAGE)
         return 2
@@ -102,7 +119,9 @@ def main(argv: List[str]) -> int:
     if cmd == "note":
         return _note(args)
     if cmd == "roots":
-        return _roots(args)
+        code = _roots(args)
+        _exit_if_reads_pending(code)
+        return code
     if cmd == "install":
         return _install(args)
     sys.stderr.write(USAGE)

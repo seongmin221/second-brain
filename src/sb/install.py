@@ -77,6 +77,7 @@ def merge_settings(settings: dict, sb_bin: Path) -> dict:
         return {"type": "command", "command": f"{shlex.quote(str(sb_bin))} hook {event}", "timeout": HOOK_TIMEOUT}
 
     hooks.setdefault("UserPromptSubmit", []).append({"hooks": [cmd("user-prompt")]})
+    hooks.setdefault("PreToolUse", []).append({"matcher": "Read", "hooks": [cmd("pre-tool-use")]})  # D85
     hooks.setdefault("PostToolUse", []).append({"matcher": "AskUserQuestion|Read", "hooks": [cmd("post-tool-use")]})
     hooks.setdefault("Stop", []).append({"hooks": [cmd("stop")]})
     hooks.setdefault("SessionStart", []).append({"hooks": [cmd("session-start")]})

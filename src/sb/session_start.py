@@ -5,10 +5,13 @@ D83: 원본은 데몬 스레드에서 전체 READ_BUDGET초 안에 읽는다. �
 고쳐 쓰고, 못 읽으면(내려받지 않음·시간 초과·오류·저장소 없음) 사본을 "로컬 사본" 표시와 함께 넣는다.
 원본 파일이 정상적으로 없으면 사본을 쓰지도 쓰지 않는다(새 brain과 읽기 실패를 구분).
 
-D84: Claude Code가 띄운 프로세스는 내려받지 않은 iCloud 파일을 내려받지 못한다(EDEADLK). 그래서 hook에서
-내려받기를 요청하지 않고, 원본이 내려받아지지 않았으면 Keep Downloaded 설정을 경고한다."""
+D85 (D84를 바꿈): Claude Code가 띄운 프로세스는 dataless 파일 내려받기 정책이 꺼진 채 시작한다(EDEADLK).
+sb는 시작할 때 자기 프로세스의 정책을 켜므로(fsio.allow_dataless_download), dataless 원본도 그냥 읽는다.
+읽기가 내려받기를 기다리므로 READ_BUDGET 안에 못 끝나면 TIMEOUT으로 사본을 쓴다.
+정책을 켜지 못해 EDEADLK가 나면 사본을 쓰고 한 번 경고한다."""
 from __future__ import annotations
 
+import errno
 import os
 import threading
 from datetime import datetime
@@ -26,7 +29,7 @@ SF_DATALESS = 0x40000000  # <sys/stat.h>; 3.9 stat 모듈에는 없다
 _stat = os.stat
 
 OK, MISSING, DATALESS, ERROR, TIMEOUT, NO_BRAIN = "ok", "missing", "dataless", "error", "timeout", "no_brain"
-_REASONS = {DATALESS: "아직 내려받지 않음", TIMEOUT: "시간 초과"}
+_REASONS = {DATALESS: "내려받지 못함", TIMEOUT: "시간 초과"}
 
 _workers: List[threading.Thread] = []
 
@@ -90,13 +93,16 @@ def read_sources(brain_root: Path, paths: List[Path], budget: float) -> Dict[Pat
             return
         for p in paths:
             try:
-                if is_dataless(p):
-                    results[p] = (DATALESS, None)
-                    continue
+                _stat(p)  # 없는 파일을 먼저 가린다. stat은 내려받기를 일으키지 않는다
                 results[p] = (OK, _read_text(p))
             except FileNotFoundError:
                 results[p] = (MISSING, None)
-            except (OSError, ValueError) as e:
+            except OSError as e:
+                if e.errno == errno.EDEADLK:  # 내려받기 정책이 꺼져 있음 (D85)
+                    results[p] = (DATALESS, None)
+                else:
+                    results[p] = (ERROR, type(e).__name__)
+            except ValueError as e:
                 results[p] = (ERROR, type(e).__name__)
 
     worker = threading.Thread(target=work, name="sb-read", daemon=True)
@@ -191,7 +197,7 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
         texts[key] = cached
         warns.append(f"Second Brain: {labels[key]} 원본을 읽지 못해({reason}) 로컬 사본({cached[1]} 기준)을 넣음")
     if any(status == DATALESS for status, _ in results.values()):
-        warns.append(keep_downloaded_warning(cfg.brain_root))
+        warns.append(download_blocked_warning(cfg.brain_root))
 
     def mark(stamp: Optional[str]) -> str:
         return f"(로컬 사본: {stamp} 기준. 원본을 읽지 못함)\n" if stamp else ""
@@ -240,9 +246,9 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
 
 
 
-def keep_downloaded_warning(brain_root: Path) -> str:
-    return (f"Second Brain: 원본이 이 기기에 내려받아지지 않음. Finder에서 brain 폴더를 "
-            f"'다운로드 상태 유지(Keep Downloaded)'로 설정하세요: {brain_root}")
+def download_blocked_warning(brain_root: Path) -> str:
+    return (f"Second Brain: 원본을 이 기기에 내려받지 못함(EDEADLK). sb가 내려받기 정책을 켜지 못했을 수 있음: "
+            f"{brain_root}")
 
 
 def refresh_longterm_cache(cfg: Config, sb_home: Path, budget: float = READ_BUDGET) -> List[str]:
@@ -258,7 +264,7 @@ def refresh_longterm_cache(cfg: Config, sb_home: Path, budget: float = READ_BUDG
             return [f"장기기억 사본을 쓰지 못함 ({type(e).__name__}): {cache}"]
         return [f"장기기억 사본 만듦: {cache}"]
     if status == DATALESS:
-        return ["경고: " + keep_downloaded_warning(cfg.brain_root)]
+        return ["경고: " + download_blocked_warning(cfg.brain_root)]
     if status == TIMEOUT:
         return [f"장기기억 원본을 {budget:g}초 안에 읽지 못해 사본을 만들지 않음"]
     if status == MISSING:

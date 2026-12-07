@@ -33,7 +33,9 @@ def test_merge_keeps_existing_and_adds_sb():
     assert cmds(out, "UserPromptSubmit") == ["/h/.local/bin/sb hook user-prompt"]
     assert out["hooks"]["PostToolUse"][0]["matcher"] == "AskUserQuestion|Read"
     assert cmds(out, "PostToolUse") == ["/h/.local/bin/sb hook post-tool-use"]
-    assert all(h["timeout"] == 10 for ev in ("UserPromptSubmit", "PostToolUse", "Stop", "SessionStart")
+    assert out["hooks"]["PreToolUse"][0]["matcher"] == "Read"
+    assert cmds(out, "PreToolUse") == ["/h/.local/bin/sb hook pre-tool-use"]
+    assert all(h["timeout"] == 10 for ev in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart")
                for e in out["hooks"][ev] for h in e["hooks"] if "/.local/bin/sb hook" in h["command"])
     assert not any("matcher" in e for e in out["hooks"]["SessionStart"] if "sb hook" in e["hooks"][0]["command"])
     assert {"Bash(sb-note:*)", "Bash(sb roots)", "Bash(git status:*)"} <= set(out["permissions"]["allow"])
@@ -54,7 +56,7 @@ def test_merge_replaces_old_sb_path():
 
 def test_merge_empty_settings():
     out = merge_settings({}, SB)
-    assert set(out["hooks"]) == {"UserPromptSubmit", "PostToolUse", "Stop", "SessionStart"}
+    assert set(out["hooks"]) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop", "SessionStart"}
 
 
 def fake_app(tmp_path):
@@ -279,7 +281,7 @@ def test_force_config_over_broken_file_writes_fresh(env):
     assert after["purpose"] == "personal" and after["messenger"] is None
 
 
-# --- D83 §4: 설치 끝에 장기기억 사본, dataless 경고 ---
+# --- D83 §4: 설치 끝에 장기기억 사본, 내려받기 막힘 경고 (D85) ---
 
 def test_install_creates_longterm_cache(env):
     app, home, cfg = env
@@ -297,21 +299,19 @@ def test_install_seed_index_is_cached(env):
     assert (home / ".second-brain" / "cache" / "personal" / "important-index.md").exists()
 
 
-def test_install_warns_when_brain_dataless(env, monkeypatch):
+def test_install_warns_when_download_blocked(env, monkeypatch):
+    import errno
     import sb.session_start as ss
     app, home, cfg = env
-    real_stat = os.stat
 
-    class St:
-        st_flags = ss.SF_DATALESS
-        st_mtime = 0
+    def deadlock(p):
+        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
 
-    monkeypatch.setattr(ss, "_stat", lambda p: St() if Path(p) == cfg.brain_root / "important" / "index.md"
-                        else real_stat(p))
+    monkeypatch.setattr(ss, "_read_text", deadlock)
     (cfg.brain_root / "important").mkdir(parents=True)
     (cfg.brain_root / "important" / "index.md").write_text("x", encoding="utf-8")
     done = install(app, cfg, home, NOW)
-    assert any("Keep Downloaded" in d and str(cfg.brain_root) in d for d in done)
+    assert any("EDEADLK" in d and str(cfg.brain_root) in d for d in done)
     assert (home / ".claude" / "settings.json").exists()  # 설치는 실패하지 않는다
 
 

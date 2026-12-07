@@ -1,11 +1,31 @@
 """모든 파일 쓰기의 통로. 2단계 이후 LLM 판단(JSON)을 반영하는 스크립트도 이 함수를 쓴다 (D79, D80)."""
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
+
+# <sys/resource.h>: 이 프로세스가 dataless 파일(아직 내려받지 않은 iCloud·WORKS 파일)을 열 때 내려받게 한다.
+IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3
+IOPOL_SCOPE_PROCESS = 0
+IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2
+
+
+def allow_dataless_download(libc=None) -> bool:
+    """D85: Claude Code가 띄운 프로세스는 이 정책이 꺼진 채 시작해, dataless 파일을 열면 EDEADLK가 난다.
+    이 프로세스(와 자식)만 켠다. 켰으면 True. macOS가 아니거나 실패하면 False이고 아무 일도 하지 않는다."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        lib = libc if libc is not None else ctypes.CDLL(None)
+        return lib.setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS,
+                                  IOPOL_MATERIALIZE_DATALESS_FILES_ON) == 0
+    except (OSError, AttributeError):
+        return False
 
 
 def append_jsonl(path: Path, obj: dict) -> None:
