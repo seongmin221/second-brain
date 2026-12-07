@@ -1,0 +1,79 @@
+# 루틴용 `claude -p`·launchd·업로드 판정 확인 (2-0 Task 1)
+
+2026-12-07, Mac mini · seongmin(개인용), Claude Code 2.1.337, `/usr/bin/python3` 3.9.6.
+brain: `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/second-brain`.
+
+## 1. `--output-format json` 출력 키 (Task 9)
+
+계획서 Task 1 Step 1의 플래그를 그대로 썼다. 거부된 플래그는 없다. `exit=0`, 약 6초.
+
+- 구조화 결과: **`structured_output`** (객체). `result`에는 같은 내용이 JSON 문자열로 들어 있다.
+- `type: "result"`, `subtype: "success"`, `is_error: false`, `num_turns: 3`, `duration_ms`, `total_cost_usd`
+- `usage`: `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` 등
+- `api_error_status`(null), `permission_denials`(빈 배열), `terminal_reason: "completed"`
+- `stop_reason`은 `"tool_use"`로 나왔다. 성공 판정에는 쓰지 않는다(`is_error`와 `structured_output`으로 본다).
+
+예(줄임):
+
+```json
+{"type": "result", "subtype": "success", "is_error": false, "num_turns": 3, "duration_ms": 3115,
+ "total_cost_usd": 0.106, "usage": {"input_tokens": 4, "output_tokens": 173, "cache_read_input_tokens": 15123,
+ "cache_creation_input_tokens": 25729}, "structured_output": {"first_line": "# 장기기억"}}
+```
+
+비용 참고: 이 한 번(3 turn)이 약 $0.11이었다(대부분 첫 캐시 생성). `ping`은 루틴마다 한 번이다.
+
+## 2. launchd에서 띄운 `claude -p` (Task 10 doctor)
+
+`launchctl submit -l dev.second-brain.probe -- /bin/sh probe.sh`로 같은 명령을 돌렸다.
+- 인증됨(로그인 요구·401 없음). `structured_output.first_line == "# 장기기억"`, `exit=0`.
+- launchd 환경에는 `~/.local/bin`이 `PATH`에 없으므로 스크립트(와 plist)가 `PATH`를 직접 정해야 한다.
+- `launchctl submit` 작업은 끝나도 다시 띄워지므로 결과를 본 즉시 `launchctl remove`했다. doctor의 `--launchd`도 결과를 본 뒤 바로 지운다.
+
+임시 `probe.sh`와 작업은 지웠다.
+
+## 3. Claude Code가 띄운 프로세스의 `launchctl kickstart` (Task 11)
+
+- `RunAtLoad` 없는 임시 plist(`/usr/bin/touch …/probe-kick`)를 `launchctl bootstrap gui/$(id -u)`로 올렸다. 파일이 생기지 않았다(자동 실행 없음).
+- 이 세션의 Bash 도구에서 `launchctl kickstart gui/$(id -u)/dev.second-brain.probe-kick` → 종료 코드 0, 파일이 생겼다.
+- `launchctl bootout`으로 내리고 plist·파일을 지웠다.
+
+## 4. `isUploaded`: JXA와 `fileproviderctl evaluate` (Task 4)
+
+brain `inbox/` 최근 파일 5개. 두 값이 모두 같다. JXA는 한 번에 약 0.07–0.09초다.
+
+| 파일 | JXA | `fileproviderctl evaluate` |
+| --- | --- | --- |
+| e9c488b2-….jsonl | true | isUploaded = 1 |
+| d4069b42-….jsonl | false | isUploaded = 0 |
+| 4e8c2887-….jsonl | false | isUploaded = 0 |
+| 63548448-….jsonl | true | isUploaded = 1 |
+| d8b833a1-….jsonl | true | isUploaded = 1 |
+
+그 밖에: `important/index.md` → `true`, `/etc/hosts`(클라우드 밖) → `none`, 없는 파일 → `none`(종료 코드 0).
+
+그래서 Task 4는 JXA를 쓴다. 쓴 스크립트(경로를 argv로 받음, `true`·`false`·`none` 한 단어 출력):
+
+```javascript
+ObjC.import('Foundation');
+function run(argv) {
+  var url = $.NSURL.fileURLWithPath(argv[0]);
+  var ubi = Ref(), up = Ref(), err = Ref();
+  if (!url.getResourceValueForKeyError(ubi, $.NSURLIsUbiquitousItemKey, err) || !ubi[0] || !ubi[0].boolValue) return "none";
+  if (!url.getResourceValueForKeyError(up, $.NSURLUbiquitousItemIsUploadedKey, err) || !up[0]) return "none";
+  return up[0].boolValue ? "true" : "false";
+}
+```
+
+회사용 기기 확인은 Task 12의 "다른 기기 체크리스트"로 미룬다.
+
+## 5. `Write` 거부
+
+같은 플래그로 "`~/.second-brain/run/x.txt`에 hi를 Write로 써라"를 보냈다.
+- `x.txt`가 생기지 않았다. 응답은 `structured_output: {"done": false}`.
+- `permission_denials`가 비어 있다. `--disallowedTools`로 Write 도구 자체가 빠져, 시도조차 하지 못한 것이다.
+
+## 테스트 환경 메모
+
+`/usr/bin/python3`에 pytest가 없고 이 기기에 `uv`도 없어, worktree 안 `.venv`(gitignore)를
+`/usr/bin/python3 -m venv .venv`로 만들고 pytest를 설치해 `.venv/bin/python -m pytest`로 돌렸다(같은 3.9.6).
