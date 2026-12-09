@@ -79,3 +79,18 @@ def test_dump_order_and_quotes():
 def test_dump_rejects_nested():
     with pytest.raises(ValueError):
         dump({"a": {"b": 1}}, "")
+
+
+@pytest.mark.parametrize("value", [1e-05, 0.1, 1e16, -2.5e-7, 123.456, 1.0])
+def test_float_roundtrip(value):
+    """리뷰 2-10: 지수 표기를 쓰지 않아 float가 float로 돌아온다."""
+    text = dump({"weight": value}, "")
+    assert "e" not in text.split("weight: ")[1].split("\n")[0].lower()
+    got = parse(text)[0]["weight"]
+    assert isinstance(got, float) and got == value
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_dump_rejects_inf_nan(value):
+    with pytest.raises(ValueError):
+        dump({"weight": value}, "")

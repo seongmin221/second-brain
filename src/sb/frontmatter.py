@@ -7,7 +7,9 @@ true/false, 정수·소수, 빈 값(None), 흐름 리스트 `[a, "b"]`, 블록 �
 from __future__ import annotations
 
 import json
+import math
 import re
+from decimal import Decimal
 from typing import Any, List, Optional, Tuple
 
 KEY_ORDER = ("id", "type", "tier", "summary", "created", "modified", "tags", "keywords", "source", "pinned",
@@ -182,13 +184,23 @@ def _needs_quote(s: str) -> bool:
     return bool(_NUMBERISH_RE.match(s))
 
 
+def _dump_float(v: float, key: str) -> str:
+    """지수 표기를 쓰지 않는다(parse가 1e-05를 문자열로 읽으므로). inf·nan은 거부한다 (리뷰 2-10)."""
+    if math.isinf(v) or math.isnan(v):
+        raise ValueError(f"frontmatter에 쓸 수 없는 값 ({key}): {v!r}")
+    text = format(Decimal(repr(v)), "f")  # repr의 가장 짧은 자릿수를 그대로 자리 표기로
+    return text if "." in text else text + ".0"
+
+
 def _dump_scalar(v: Any, key: str) -> str:
     if v is None:
         return ""
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, (int, float)):
+    if isinstance(v, int):
         return repr(v)
+    if isinstance(v, float):
+        return _dump_float(v, key)
     if isinstance(v, str):
         return json.dumps(v, ensure_ascii=False) if _needs_quote(v) else v
     raise ValueError(f"frontmatter에 쓸 수 없는 값 ({key}): {type(v).__name__}")
