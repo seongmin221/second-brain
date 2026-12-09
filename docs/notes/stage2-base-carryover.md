@@ -80,3 +80,25 @@
 - usage를 합칠 때 같은 줄(`ts`·`id`·`event`가 같음)은 한 번으로 센다. 2a는 끊긴 뒤 다시 적용하면 같은 이벤트 줄을 다시 덧붙인다(근거 줄의 `ts`를 써서 줄이 같다). 다른 기기에서 다시 돌면 다른 기기 파일에 들어가므로 파일을 합친 뒤 센다(사용자 결정 2026-12-09).
 - 2a가 만드는 관찰 노트의 `sessions`는 LLM이 밝힌 근거 세션 id다. 스크립트는 추측해 채우지 않는다(리뷰 1-1). 제외 기록에서 나온 관찰처럼 근거가 세션 줄이 아니면 `sessions`가 없다. 2c 패턴 생성은 `sessions`가 없는 관찰을 "서로 다른 세션"으로 세지 않는다.
 - `state/extract/marks.json`은 2a만 쓴다.
+
+## 2c 처리 결과 (`feature/stage2c-curate`, 계획서 `docs/plans/2026-12-09-stage2c-curate.md`)
+
+| 지적·계약 | 처리 |
+| --- | --- |
+| nit 3 `routine.py:155` | 고침(2c 결정 2). `find_conflicts`가 frontmatter `id`가 없는 노트 폴더 `.md`(목록 파일·메모)를 노트가 아닌 파일처럼 이름 모양만으로 "사본"이라 한다. 읽지 못한 파일은 노트일 수 있어 "의심"으로 둔다. 표 테스트 `tests/test_routine.py::test_find_conflicts_idless_md_table` |
+| ApplyAborted 계약 (리뷰 3-8) | 지킴. 정리 계획 적용 중 쓰기 `OSError`는 `CurateAborted(ApplyAborted)`로 멈추고, 적용분을 보고에 넣고 `report.save()` 뒤 다시 낸다. 계획(pending)은 남아 다음 실행이 이어서 한다 |
+| 끊겨도 같은 결과 (D1) | 단계 6·7·8·10은 계획을 `state/curate/journal.json`의 `pending`에 먼저 저장하고 action마다 "이미 됐는가"를 파일로 판정해 적용한다. 9단계(인덱스)는 노트에서 다시 계산하는 순수 함수이고 바뀐 파일만 쓴다. 버튼 답 처리기는 "목표 상태면 건너뜀"이고, 끊겨 `answered`로 남은 답은 다음 루틴 7단계가 마저 한다. `tests/test_curate_crash.py`가 모든 쓰기 지점(기준 53곳)과 처리기 8가지에서 끊고 다시 돌려 견준다 |
+| 2a 계약: usage 같은 줄 한 번 | 지킴. `facts.read_usage`가 모든 `usage/*.jsonl`(충돌 사본 포함)을 합친 뒤 `(ts, id, event)`로 한 번씩 센다 |
+| 2a 계약: 관찰 `sessions` | 지킴. 실제로 있는 세션(`inbox/`·`archive/inbox/` 파일)만 센다. 지어낸 id·`sessions` 없는 관찰은 서로 다른 세션으로 세지 않는다(점수에는 넣음) |
+| 교정 `sessions` (2c 결정 4) | 교정에 `sessions` 필드를 두고(`notes.ALLOWED_FIELDS`), 추출 프롬프트가 교정에도 근거 세션을 넣게 했다. 추출 `update`의 `sessions`는 노트의 지금 값에 더한다(관찰도 같음). `sessions`가 없는 옛 교정은 세션 0개로 센다(그동안은 `marked`로만 승급 후보) |
+| 2b 계약: 제외 읽기 | `sb.exclude.active_exclusions(cfg)`로만 읽는다. 미사용 보관·대체 보관·승급·lint 합치기를 제외하면 다음 날 다시 하지 않는다(D76) |
+| 2b 계약: 버튼 답 처리기 | `on_demote_answer`·`on_counter_evidence_answer`·`on_promote_full_answer`. LLM을 부르지 않고, 결과는 보고 항목으로 올리지 않는다(2c 결정 1) |
+| 2a 리뷰 1-2: 보관 세션이 inbox에 되살아남 | 고치지 않음. GitHub issue #9로 넘김(2c 결정 3) |
+
+### 2c에서 계획과 달라진 것
+
+- 하위 모듈 이름: `promote.py`·`lint.py` 대신 `promotion.py`·`linting.py`. 진입점 함수와 이름이 같으면 하위 모듈을 import할 때 `sb.curate.promote`·`sb.curate.lint` 함수가 모듈로 덮인다(`tests/test_curate_promotion.py::test_entry_points_stay_functions`).
+- `journal.json`에 `last`(단계 → 마지막으로 끝낸 날)를 더했다. 패턴 갱신은 지난 정리 뒤 새로 생기거나 고친 관찰이 있을 때만 LLM을 부른다(같은 입력으로 매일 다시 부르지 않음).
+- 반증 "고쳐 쓰기"를 마치면 그때의 반증을 확인한 것(`counter_ack`)으로 둔다. 그러지 않으면 고쳐 쓴 다음 날 같은 반증으로 또 묻는다.
+- 버튼 답 다시 확인은 최근 30일(`RECHECK_DAYS`) 답만 본다. `applied` 기록(90일)이 지워진 옛 답을 다시 적용해 그 사이 다시 올린 노트를 내리지 않게 한다.
+- 빈 정리(바뀐 것 없음)는 보고를 만들지 않는다. lint의 "합침 누적" 줄은 누적이 0건이면 쓰지 않는다.
