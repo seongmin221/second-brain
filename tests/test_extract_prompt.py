@@ -139,15 +139,10 @@ def test_archived_paths_offered(tmp_path):
     assert str(cfg.brain_root / "archive" / "inbox" / "s1.jsonl") in text
 
 
-def test_exclusions_from_2b_or_empty(tmp_path, monkeypatch):
-    import sys
-    import types
+def test_exclusions_from_2b(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
-    monkeypatch.setitem(sys.modules, "sb.exclude", None)  # 2b 병합 전: import 실패 → 빈 목록
-    assert P.exclusions(cfg) == []
-    fake = types.ModuleType("sb.exclude")
-    fake.active_exclusions = lambda c: [{"title": "x", "cfg": c}]
-    monkeypatch.setitem(sys.modules, "sb.exclude", fake)
+    assert P.exclusions(cfg) == []  # 제외 기록 없음
+    monkeypatch.setattr(P, "active_exclusions", lambda c: [{"title": "x", "cfg": c}])
     assert P.exclusions(cfg) == [{"title": "x", "cfg": cfg}]
 
 

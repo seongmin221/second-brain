@@ -187,15 +187,15 @@ def _routine_status(cfg) -> int:
 
 
 def _bot(args: List[str]) -> int:
-    if not args or args[0] != "run":
-        sys.stderr.write("사용법: sb bot run\n")
+    if not args or args[0] not in ("run", "doctor"):
+        sys.stderr.write("사용법: sb bot run|doctor\n")
         return 2
     from sb.config import SB_HOME
     pydeps = str(SB_HOME / "pydeps")
     if pydeps not in sys.path:
         sys.path.insert(0, pydeps)  # 봇만 외부 패키지(slack_sdk)를 쓴다 (결정 B1)
     from sb import bot
-    return bot.main(args[1:])
+    return bot.main(args)  # 하위 명령째 넘긴다 (run·doctor)
 
 
 def _utf8_stdio() -> None:
