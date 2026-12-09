@@ -73,6 +73,7 @@ class _View:
             attached |= set(id_list(p.meta.get("evidence"))) | set(id_list(p.meta.get("counter_evidence")))
         self.unattached = sorted((n for i, n in self.obs.items() if i not in attached),
                                  key=lambda n: (str(n.meta.get("created", "")), n.id), reverse=True)
+        self.pool = {n.id for n in self.unattached}  # 새 근거·반증으로 붙일 수 있는 관찰
 
     def score(self, ids: List[str]):
         return observation_score([self.notes[o].meta for o in ids if o in self.notes], self.real)
@@ -132,20 +133,27 @@ def _excluded_patterns(v: _View, exclusions: List[dict]) -> List[tuple]:
     return out
 
 
-def _known(v: _View, ids: object, errors: List[str], where: str) -> List[str]:
-    out = []
+def _take(v: _View, plan: Plan, ids: object, errors: List[str], where: str, own: Set[str]) -> List[str]:
+    """판단이 붙이려는 관찰 중 붙일 수 있는 것. 관찰 하나는 많아야 패턴 하나의 근거·반증이다 (리뷰 1 #6, 관찰의
+    supports가 패턴 하나를 가리키는 설계와 같음). 그래서 풀은 근거로 아직 쓰이지 않은 관찰이고, 이 계획이 이미
+    다른 판단에 쓴 관찰(plan.claimed)은 뺀다. own(이 패턴에 이미 있는 것)은 바뀌는 것이 없으므로 조용히 건너뛴다."""
+    out: List[str] = []
     for o in id_list(ids):
+        if o in own or o in out:
+            continue
         if o not in v.obs:
             errors.append(f"{where}: 없는 관찰 id ({o})")
-        elif o not in out:
+        elif o not in v.pool or not plan.free(o):
+            errors.append(f"{where}: 이미 다른 패턴의 근거인 관찰 ({o})")
+        else:
             out.append(o)
     return out
 
 
-def check_new(v: _View, item: dict, excluded: List[tuple], errors: List[str]) -> Optional[dict]:
+def check_new(v: _View, plan: Plan, item: dict, excluded: List[tuple], errors: List[str]) -> Optional[dict]:
     title = _one(item.get("title"))
     where = f"새 패턴 '{title}'"
-    evidence = _known(v, item.get("evidence"), errors, where)
+    evidence = _take(v, plan, item.get("evidence"), errors, where, set())
     s = v.score(evidence)
     if s.score < PATTERN_SCORE or len(s.sessions) < PATTERN_SESSIONS:
         errors.append(f"{where}: 문턱 미달 {s.score}점·{len(s.sessions)}세션")
@@ -163,7 +171,7 @@ def check_new(v: _View, item: dict, excluded: List[tuple], errors: List[str]) ->
             "body": str(item.get("body") or ""), "meta": meta, "reason": _one(item.get("reason")), "project": None}
 
 
-def check_update(v: _View, item: dict, errors: List[str]) -> Optional[dict]:
+def check_update(v: _View, plan: Plan, item: dict, errors: List[str]) -> Optional[dict]:
     pid = str(item.get("id"))
     p = v.patterns.get(pid)
     if p is None:
@@ -171,8 +179,10 @@ def check_update(v: _View, item: dict, errors: List[str]) -> Optional[dict]:
         return None
     where = f"패턴 '{p.path.stem}'"
     old_ev, old_counter = id_list(p.meta.get("evidence")), id_list(p.meta.get("counter_evidence"))
-    evidence = _union(old_ev, _known(v, item.get("add_evidence"), errors, where))
-    counter = _union(old_counter, _known(v, item.get("add_counter"), errors, where))
+    own = set(old_ev) | set(old_counter)
+    add_ev = _take(v, plan, item.get("add_evidence"), errors, where, own)
+    add_counter = _take(v, plan, item.get("add_counter"), errors, where, own | set(add_ev))
+    evidence, counter = _union(old_ev, add_ev), _union(old_counter, add_counter)
     meta: dict = {}
     if evidence != old_ev:
         meta["evidence"] = evidence
@@ -190,6 +200,11 @@ def check_update(v: _View, item: dict, errors: List[str]) -> Optional[dict]:
     return {"op": "update", "id": pid, "meta": meta, "body": body, "reason": _one(item.get("reason"))}
 
 
+def _claim_obs(plan: Plan, ids: List[str]) -> None:
+    for o in ids:
+        plan.claim(o, "evidence")
+
+
 def _counter_questions(v: _View, plan: Plan, after: Dict[str, List[str]]) -> int:
     asked = {str(q.payload.get("pattern")) for q in open_questions(v.ctx.cfg, v.ctx.log)
              if q.kind == "counter_evidence"}
@@ -205,7 +220,7 @@ def _counter_questions(v: _View, plan: Plan, after: Dict[str, List[str]]) -> int
         text = (f"패턴 {josa(p.path.stem, '이가')} 맞지 않은 결정이 {len(counter)}건({s.score}점) 쌓였습니다. "
                 f"유지할까요, 고쳐 쓸까요, 보관할까요?")
         plan.add_question(Question(new_qid("counter_evidence", v.ctx.now), "counter_evidence", text, COUNTER_OPTIONS,
-                                   {"pattern": pid, "title": p.path.stem, "counter": counter}))
+                                   {"pattern": pid, "title": p.path.stem, "counter": counter}), about=(pid,))
         made += 1
     return made
 
@@ -240,7 +255,7 @@ def update_patterns(ctx: RunContext) -> StepResult:
         excluded = _excluded_patterns(v, exclusions)
         seen: Set[str] = set()
         for item in data["new"]:
-            op = check_new(v, item, excluded, plan.errors) if isinstance(item, dict) else None
+            op = check_new(v, plan, item, excluded, plan.errors) if isinstance(item, dict) else None
             if op is not None:
                 try:
                     parse_op(op)
@@ -248,6 +263,7 @@ def update_patterns(ctx: RunContext) -> StepResult:
                     plan.errors.append(f"새 패턴 '{op['title']}': {e}")
                     continue
                 plan.add_create(op, op["reason"])
+                _claim_obs(plan, op["meta"]["evidence"])
         for item in data["updates"]:
             if not isinstance(item, dict):
                 continue
@@ -256,7 +272,7 @@ def update_patterns(ctx: RunContext) -> StepResult:
                 plan.errors.append(f"패턴 고침: 같은 패턴을 두 번 고침 ({pid})")
                 continue
             seen.add(pid)
-            op = check_update(v, item, plan.errors)
+            op = check_update(v, plan, item, plan.errors)
             if op is None:
                 continue
             try:
@@ -265,6 +281,7 @@ def update_patterns(ctx: RunContext) -> StepResult:
                 plan.errors.append(f"패턴 고침 {pid}: {e}")
                 continue
             plan.add_update(op, op["reason"])
+            _claim_obs(plan, op["meta"].get("evidence", []) + op["meta"].get("counter_evidence", []))
             if "counter_evidence" in op["meta"]:
                 after[pid] = op["meta"]["counter_evidence"]
             if pid in v.decisions["revise"] and op["body"] is not None:

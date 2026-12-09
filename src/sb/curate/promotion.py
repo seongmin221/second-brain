@@ -19,8 +19,8 @@ from typing import Dict, List, Optional, Set, Tuple
 from sb.curate.answers import PROMOTE_FULL_OPTIONS, josa
 from sb.curate.decisions import read_decisions
 from sb.curate.facts import (Usage, activity, exclusion_index, exclusion_times, folder, id_list, last_tier_move,
-                             load_notes, note_sessions, note_type, observation_score, read_usage, real_sessions,
-                             sessions_at, to_date)
+                             load_notes, note_sessions, note_type, observation_score, protected, read_usage,
+                             real_sessions, sessions_at, to_date)
 from sb.curate.indexes import important_fits, important_notes
 from sb.curate.journal import Plan, begin, save_and_commit
 from sb.messenger import Question, new_qid, open_questions
@@ -127,10 +127,11 @@ def build_prompt(ctx: RunContext, cands: List[Candidate], exclusions: List[dict]
     return text
 
 
-def _pick_down(imp: List[Note], usage: Usage, excl, ctx: RunContext, taken: Set[str]) -> Optional[Note]:
-    """내릴 후보: pinned가 아니고 최근 사용 점수가 낮고 오래 안 쓴 장기 노트."""
+def _pick_down(imp: List[Note], usage: Usage, excl, ctx: RunContext, plan: Plan) -> Optional[Note]:
+    """내릴 후보: 보호되지 않았고 이 계획이 아직 정하지 않은(방금 올리지도, 다른 질문에서 고르지도 않은) 장기 노트 중
+    최근 사용 점수가 낮고 오래 안 쓴 것."""
     since = ctx.now - timedelta(days=SCORE_DAYS)
-    pool = [n for n in imp if n.meta.get("pinned") is not True and n.id not in taken]
+    pool = [n for n in imp if not protected(n) and plan.free(n.id)]
     pool.sort(key=lambda n: (usage.score(n.id, since), activity(n, usage, excl.get(n.id, []), ctx.now.tzinfo), n.id))
     return pool[0] if pool else None
 
@@ -174,7 +175,6 @@ def promote(ctx: RunContext) -> StepResult:
     imp = important_notes(ctx.store, notes)
     raised = len(decisions["lines_raised"])
     asked = {str(q.payload.get("x")) for q in open_questions(ctx.cfg, ctx.log) if q.kind == "promote_full"}
-    taken: Set[str] = set()
     promoted = questions = 0
     for c in order[:room]:
         n, reason = c.note, chosen[c.note.id]
@@ -185,16 +185,16 @@ def promote(ctx: RunContext) -> StepResult:
             continue
         if n.id in asked or questions >= MAX_FULL_QUESTIONS:
             continue
-        y = _pick_down(imp, usage, excl, ctx, taken)
+        y = _pick_down(imp, usage, excl, ctx, plan)
         if y is None:
             plan.notes.append(f"승급: {n.path.stem} — 장기기억 자리가 없고 내릴 노트도 없음")
             continue
-        taken.add(y.id)
         text = (f"장기기억 자리가 부족합니다. {josa(n.path.stem, '을를')} 올리려면 {josa(y.path.stem, '을를')} "
                 f"내릴까요? (올리는 이유: {reason})")
         plan.add_question(Question(new_qid("promote_full", ctx.now), "promote_full", text, PROMOTE_FULL_OPTIONS,
                                    {"x": n.id, "y": y.id, "x_title": n.path.stem, "y_title": y.path.stem,
-                                    "reason": reason}))
+                                    "reason": reason, "x_sessions": id_list(n.meta.get("sessions"))}),
+                          about=(n.id, y.id))
         questions += 1
     result = save_and_commit(ctx, "promote", "promote", plan)
     moved = result.count("move_tier")

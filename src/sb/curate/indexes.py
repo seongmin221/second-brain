@@ -148,10 +148,12 @@ def important_fits(notes: List[Note], raised: int) -> bool:
 # ---- 쓰기 ----
 
 def _is_note(path: Path) -> bool:
+    """덮어쓰면 안 되는 노트인가. 읽지 못한 파일은 노트일 수 있으므로 노트로 본다(덮어쓰지 않음).
+    routine.find_conflicts의 판정(읽지 못함 → 노트일 수 있음)과 같다 (리뷰 1 묶음 X)."""
     try:
         meta, _ = parse(path.read_text(encoding="utf-8"))
     except (FrontmatterError, OSError, UnicodeDecodeError):
-        return False
+        return True
     return meta.get("id") not in (None, "")
 
 

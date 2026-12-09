@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 
 from sb.config import Config
 from sb.curate.decisions import read_decisions, write_decisions
-from sb.curate.facts import id_list, load_notes, to_date
+from sb.curate.facts import id_list, load_notes, read_note, to_date
 from sb.curate.indexes import lines_cap, write_important
 from sb.messenger import Question, answered_questions
 from sb.notes import NoteStore, OpError
@@ -64,6 +64,31 @@ def _move(store: NoteStore, note_id: str, to: str) -> str:
     return "moved"
 
 
+def _why(result: str) -> str:
+    return "노트가 없음" if result == "gone" else result[len("failed:"):]
+
+
+def _can_go_up(store: NoteStore, note_id: str) -> str:
+    """X를 올릴 수 있으면 "", 아니면 _move와 같은 모양의 실패. 노트는 facts.read_note로 읽는다(같은 판정)."""
+    if _top(store, note_id) not in ("base", "important"):
+        return "gone"
+    try:
+        read_note(store, note_id)
+    except OpError as e:
+        return f"failed:{e}"
+    return ""
+
+
+def _sessions_when_asked(q: Question, store: NoteStore, note_id: str) -> List[str]:
+    """"올리지 않음"의 기준 세션: 질문 때(사용자가 본 때) 적어 둔 것. 그 전 질문이면 노트에서 읽고, 못 읽으면 없음."""
+    if isinstance(q.payload.get("x_sessions"), list):
+        return id_list(q.payload["x_sessions"])
+    try:
+        return id_list(read_note(store, note_id).meta.get("sessions"))
+    except OpError:
+        return []
+
+
 def _rewrite_index(cfg: Config, store: NoteStore, decisions: dict) -> None:
     write_important(store, load_notes(store), len(decisions["lines_raised"]))
 
@@ -93,20 +118,19 @@ def apply_effect(cfg: Config, store: NoteStore, q: Question, value: str, answere
         x, y = str(p.get("x", "")), str(p.get("y", ""))
         x_title, y_title = _title(q, "x_title", store, x), _title(q, "y_title", store, y)
         if value == "swap":
-            ry = _move(store, y, "base")
-            rx = _move(store, x, "important") if _top(store, x) in ("base", "important") else "gone"
-            _rewrite_index(cfg, store, d)
+            # 목표(X 올림)가 되어야 대가(Y 내림)를 치른다 (리뷰 1 #3). X를 먼저 읽어 전제를 확인하고 먼저 올린다.
+            # 그래서 X를 올릴 수 없으면 아무것도 바뀌지 않고, 중간에 끊기면 "X만 올라감"(다시 불리면 Y를 마저 내림)이다.
+            rx = _can_go_up(store, x) or _move(store, x, "important")
             if rx in ("moved", "already"):
-                line = f"{josa(y_title, '을를')} 내리고 {josa(x_title, '을를')} 올림" if ry != "gone" else f"{josa(x_title, '을를')} 올림 ({y_title}: 노트가 없음)"
+                ry = _move(store, y, "base")
+                line = f"{josa(y_title, '을를')} 내리고 {josa(x_title, '을를')} 올림" if ry in ("moved", "already") \
+                    else f"{josa(x_title, '을를')} 올림 ({y_title}: {_why(ry)})"
             else:
-                line = f"{josa(x_title, '을를')} 올리지 못함 ({'노트가 없음' if rx == 'gone' else rx[7:]})"
+                line = f"{josa(x_title, '을를')} 올리지 못함 ({_why(rx)})"
+            _rewrite_index(cfg, store, d)
         elif value == "skip":
             if d["skip"].get(x, {}).get("date") != answered_on:
-                try:
-                    sessions = id_list(store.get(x).meta.get("sessions"))
-                except (KeyError, OpError, OSError, ValueError):
-                    sessions = []
-                d["skip"][x] = {"date": answered_on, "sessions": sessions}
+                d["skip"][x] = {"date": answered_on, "sessions": _sessions_when_asked(q, store, x)}
             line = f"{josa(x_title, '은는')} 올리지 않음 (새 근거가 쌓이면 다시 후보)"
     elif q.kind == "counter_evidence":
         pattern = str(p.get("pattern", ""))
@@ -157,7 +181,11 @@ def recheck_answers(cfg: Config, now: datetime, log: Callable[[str], None]) -> L
             continue
         store = NoteStore(cfg.brain_root, f"answer-{q.qid}", now)
         store.scan()
-        apply_effect(cfg, store, q, str(answer.get("value")), day.isoformat())
+        try:  # 실패의 단위는 질문 하나다. 쓰기 OSError만 단계를 멈춘다(다음에 다시 하면 될 수 있음)
+            apply_effect(cfg, store, q, str(answer.get("value")), day.isoformat())
+        except OpError as e:
+            log(f"버튼 답 다시 적용 실패: {q.qid}: {e}")
+            continue
         log(f"버튼 답 마저 적용: {q.qid}")
         done.append(q.qid)
     return done

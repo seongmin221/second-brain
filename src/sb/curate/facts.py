@@ -58,16 +58,57 @@ def folder(store: NoteStore, note: Note) -> str:
     return store.rel(note.path).split("/", 1)[0]
 
 
+# ---- 노트 읽기: curate가 노트를 읽는 길은 여기 둘뿐이다 (리뷰 1 묶음 X) ----
+# 판정은 NoteStore._load와 같다: 없거나·정본을 정할 수 없거나(중복)·읽지 못한(파일 읽기·디코딩·frontmatter) 노트는
+# 그 노트 하나의 문제(OpError)다. 부르는 쪽은 OpError만 잡아 그 항목의 오류로 남기고 계속한다.
+# 단계 전체를 멈추는 것은 쓰기 OSError(ApplyAborted 계약)뿐이다.
+_READ_ERRORS = (FrontmatterError, OSError, UnicodeDecodeError)
+
+
+def _unreadable(store: NoteStore, note_id: str, e: Exception) -> OpError:
+    path = store.ids.get(note_id)
+    where = f"{note_id}, {store.rel(path)}" if path is not None else note_id
+    return OpError(f"노트를 읽지 못함 ({where}): {type(e).__name__}")
+
+
+def read_note(store: NoteStore, note_id: str) -> Note:
+    """노트 하나. 없거나 중복이거나 읽지 못하면 OpError."""
+    if note_id not in store.ids and note_id not in store.duplicates:
+        raise OpError(f"없는 노트 id: {note_id}")
+    try:
+        return store.get(note_id)  # 중복이면 OpError
+    except _READ_ERRORS as e:
+        raise _unreadable(store, note_id, e) from e
+
+
+def note_text(store: NoteStore, note_id: str) -> str:
+    """노트 파일의 글 그대로(고치기 전 해시용, NoteStore가 사본에 남기는 글과 같은 읽기). 판정은 read_note와 같다."""
+    if note_id in store.duplicates or note_id not in store.ids:
+        raise OpError(f"없거나 정본을 정할 수 없는 노트 id: {note_id}")
+    try:
+        return store.ids[note_id].read_text(encoding="utf-8")
+    except _READ_ERRORS as e:
+        raise _unreadable(store, note_id, e) from e
+
+
 def load_notes(store: NoteStore, log: Optional[Callable[[str], None]] = None) -> Dict[str, Note]:
     """정본 노트 전부(보관된 것 포함). 읽지 못한 노트는 건너뛰고 로그에 남긴다."""
     out: Dict[str, Note] = {}
     for note_id in sorted(store.ids):
         try:
-            out[note_id] = store.get(note_id)
-        except (KeyError, OpError, FrontmatterError, OSError, UnicodeDecodeError) as e:
+            out[note_id] = read_note(store, note_id)
+        except OpError as e:
             if log is not None:
-                log(f"정리: 노트를 읽지 못해 건너뜀 ({note_id}): {type(e).__name__}")
+                log(f"정리: 노트를 건너뜀: {e}")
     return out
+
+
+def protected(note: Note) -> Optional[str]:
+    """자동 정리(보관·강등·내릴 후보·합쳐 없애기)가 건드리면 안 되는 노트면 그 이유 (리뷰 1 #5).
+    사용자가 버튼으로 고른 효과는 사용자 결정이라 이 판정을 거치지 않지만, 보호된 노트를 질문 후보로 묻지는 않는다."""
+    if note.meta.get("pinned") is True:
+        return "고정(pinned)"
+    return None
 
 
 def note_type(note: Note) -> str:

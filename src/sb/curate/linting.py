@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Set
 
 from sb.conflicts import SUSPECT, original_name
-from sb.curate.facts import exclusion_index, exclusion_times, folder, id_list, load_notes, note_type, to_date
+from sb.curate.facts import (exclusion_index, exclusion_times, folder, id_list, load_notes, note_type, protected,
+                             to_date)
 from sb.curate.indexes import group_label
 from sb.curate.journal import Plan, begin, save_and_commit
 from sb.notes import Note, OpError, parse_op
@@ -193,26 +194,29 @@ class _Checker:
     def _err(self, text: str) -> None:
         self.plan.errors.append(text)
 
-    def _free(self, note_id: str, where: str) -> bool:
+    def _free(self, note_id: str, where: str, removing: bool = False) -> bool:
+        """이 판단이 그 노트를 쓸 수 있는가. removing이면 보관해 없애는 쪽이라 보호(facts.protected)도 본다 (#5)."""
         if note_id not in self.v.notes:
             self._err(f"{where}: 없는 노트 id ({note_id})")
         elif note_id not in self.v.live:
             self._err(f"{where}: 보관된 노트 ({note_id})")
         elif self.v.blocked(note_id):
             self._err(f"{where}: 사용자가 뺀 뒤 바뀌지 않은 노트 ({note_id})")
-        elif note_id in self.plan.touched:
-            self._err(f"{where}: 이미 다른 판단이 고치는 노트 ({note_id})")
+        elif not self.plan.free(note_id):
+            self._err(f"{where}: 이미 다른 판단이 쓰는 노트 ({note_id})")
+        elif removing and protected(self.v.live[note_id]):
+            self._err(f"{where}: {protected(self.v.live[note_id])} 노트는 자동으로 없애지 않음 ({note_id})")
         else:
             return True
         return False
 
-    def _update(self, op: dict, where: str) -> bool:
+    def _update(self, op: dict, where: str, group: Optional[str] = None) -> bool:
         try:
             parse_op(op)
         except OpError as e:
             self._err(f"{where}: {e}")
             return False
-        self.plan.add_update(op, op["reason"])
+        self.plan.add_update(op, op["reason"], group=group)
         return True
 
     def merge(self, item: dict) -> int:
@@ -224,7 +228,7 @@ class _Checker:
         if frozenset((keep, drop)) not in self.pairs:
             self._err(f"{where}: 후보 쌍이 아님")
             return 0
-        if not (self._free(keep, where) and self._free(drop, where)):
+        if not (self._free(keep, where) and self._free(drop, where, removing=True)):
             return 0
         note = self.v.live[keep]
         meta: dict = {"supersedes": [s for s in id_list(note.meta.get("supersedes")) if s != drop] + [drop]}
@@ -232,9 +236,10 @@ class _Checker:
             meta["summary"] = _one(item.get("summary"))
         body = item.get("body") if isinstance(item.get("body"), str) and item.get("body").strip() else None
         reason = _one(item.get("reason"))
-        if not self._update({"op": "update", "id": keep, "meta": meta, "body": body, "reason": reason}, where):
+        group = f"merge:{drop}"  # keep을 고치지 못하면 drop을 보관하지 않는다 (#3)
+        if not self._update({"op": "update", "id": keep, "meta": meta, "body": body, "reason": reason}, where, group):
             return 0
-        self.plan.add_archive(drop, "대체", f"{note.path.stem}에 합침: {reason}")
+        self.plan.add_archive(drop, "대체", f"{note.path.stem}에 합침: {reason}", group=group)
         return 1
 
     def contradiction(self, item: dict) -> int:
@@ -243,9 +248,13 @@ class _Checker:
         if bad == keep or frozenset((bad, keep)) not in self.pairs:
             self._err(f"{where}: 후보 쌍이 아님")
             return 0
-        if not self._free(bad, where):
+        if keep not in self.v.live or self.plan.claimed.get(keep) == "archive":
+            self._err(f"{where}: 남길 노트가 없거나 이 계획이 보관함 ({keep})")
+            return 0
+        if not self._free(bad, where, removing=True):
             return 0
         self.plan.add_archive(bad, "모순", _one(item.get("reason")))
+        self.plan.claim(keep, "keep")  # 뒤 판단이 남길 노트를 없애지 않게
         return 1
 
     def tag_merge(self, item: dict, tags: Dict[str, int], budget: List[int]) -> int:

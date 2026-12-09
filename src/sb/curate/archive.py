@@ -16,7 +16,7 @@ from typing import Dict, List, Set, Tuple
 from sb.curate.answers import DEMOTE_OPTIONS, RAISE_OPTION, josa, recheck_answers
 from sb.curate.decisions import read_decisions
 from sb.curate.facts import (Usage, activity, exclusion_index, exclusion_times, folder, id_list, journal_last_date,
-                             load_notes, note_type, read_usage, to_date)
+                             load_notes, note_type, protected, read_usage, to_date)
 from sb.curate.indexes import important_notes, lines_cap, measure, render_important
 from sb.curate.journal import Plan, begin, save_and_commit
 from sb.messenger import Question, new_qid, open_questions
@@ -62,9 +62,9 @@ def _archive_rules(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage: U
             continue
         for target in id_list(n.meta.get("supersedes")):
             t = notes.get(target)
-            if t is None or t.id == n.id or t.id in plan.touched or folder(store, t) == "archive":
+            if t is None or t.id == n.id or not plan.free(t.id) or folder(store, t) == "archive":
                 continue
-            if t.meta.get("pinned") is True or note_type(t) == "project":
+            if protected(t) or note_type(t) == "project":
                 continue
             if any(r.get("stage") == "archive" for r in excl.get(t.id, [])):
                 continue  # 사용자가 이 보관을 뺐다 (D76)
@@ -72,7 +72,7 @@ def _archive_rules(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage: U
             superseded += 1
     live, archived_refs = _pattern_refs(store, notes)
     for n in notes.values():
-        if folder(store, n) not in ("base", "projects") or n.id in plan.touched or n.meta.get("pinned") is True:
+        if folder(store, n) not in ("base", "projects") or not plan.free(n.id) or protected(n):
             continue
         t = note_type(n)
         last = activity(n, usage, excl.get(n.id, []), tz)
@@ -104,8 +104,8 @@ def _demote_questions(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage
     asked = {str(q.payload.get("note_id")) for q in open_questions(ctx.cfg, ctx.log) if q.kind == "demote"}
     keep_after = (today - timedelta(days=KEEP_DAYS)).isoformat()
     kept = {nid for nid, d in decisions["keep"].items() if str(d) >= keep_after}
-    imp = [n for n in important_notes(store, notes) if n.id not in plan.touched]
-    movable = [n for n in imp if n.meta.get("pinned") is not True and n.id not in kept]
+    imp = [n for n in important_notes(store, notes) if plan.free(n.id)]
+    movable = [n for n in imp if not protected(n) and n.id not in kept]
     last = {n.id: activity(n, usage, excl.get(n.id, []), tz) for n in movable}
     since = ctx.now - timedelta(days=SCORE_DAYS)
     wanted: List[Tuple[Note, str, bool]] = []
@@ -129,13 +129,13 @@ def _demote_questions(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage
     for n, why, can_raise in wanted:
         if made >= MAX_DEMOTE_QUESTIONS:
             break
-        if n.id in asked:
+        if n.id in asked or not plan.free(n.id):
             continue
         options = DEMOTE_OPTIONS + ((RAISE_OPTION,) if can_raise else ())
         text_ = f"장기기억 {josa(n.path.stem, '을를')} 단기기억으로 내릴까요? ({why})"
         plan.add_question(Question(new_qid("demote", ctx.now), "demote", text_, options,
                                    {"note_id": n.id, "title": n.path.stem,
-                                    "why": "full" if why.startswith("장기기억") else "unused"}))
+                                    "why": "full" if why.startswith("장기기억") else "unused"}), about=(n.id,))
         asked.add(n.id)
         made += 1
     return made

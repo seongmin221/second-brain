@@ -20,6 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 from sb.config import Config
 from sb.curate.decisions import apply_changes
+from sb.curate.facts import note_text, read_note
 from sb.extract.journal import find_version, text_sha
 from sb.messenger import Question, question_from_dict, question_to_dict, record_question
 from sb.notes import Applied, ApplyAborted, CreateOp, NoteStore, OpError, UpdateOp, parse_op
@@ -62,12 +63,17 @@ class CurateAborted(ApplyAborted):
         self.done = done
 
 
-def _sha(path: Path) -> str:
-    return text_sha(Path(path).read_text(encoding="utf-8"))  # NoteStore가 사본에 남기는 글과 같은 읽기
+def _sha(store: NoteStore, note_id: str) -> str:
+    return text_sha(note_text(store, note_id))  # 읽지 못하면 OpError (facts의 판정)
 
 
 class Plan:
-    """단계가 만드는 계획. 쓰지 않고 모으기만 한다. 바꿀 노트의 지금 해시를 before로 적는다."""
+    """단계가 만드는 계획. 쓰지 않고 모으기만 한다. 바꿀 노트의 지금 해시를 before로 적는다.
+
+    claimed는 이 계획이 이미 정한 노트(바꾸기로 했거나, 근거로 붙였거나, 질문으로 물은 것)다 (리뷰 1 #4·#6).
+    후보 풀은 계획 전 스냅샷에서 계산되므로, 뒤 선택은 반드시 free()로 앞 선택을 본다. 그래서 한 계획 안에서
+    노트 하나는 많아야 한 번 쓰인다(옮김·보관·고침·근거·질문 대상 중 하나).
+    group이 같은 action은 앞 것이 실패하면 뒤 것을 하지 않는다(합치기: keep을 못 고치면 drop을 보관하지 않음, #3)."""
 
     def __init__(self, store: NoteStore):
         self.store = store
@@ -76,38 +82,49 @@ class Plan:
         self.decisions: List[list] = []
         self.errors: List[str] = []
         self.notes: List[str] = []
-        self.touched: set = set()  # 이 계획이 바꾸는 노트 id (한 노트를 두 action이 바꾸지 않게)
+        self.claimed: Dict[str, str] = {}  # 노트 id → 무엇으로 정했나
+
+    def claim(self, note_id: str, role: str) -> None:
+        self.claimed.setdefault(note_id, role)
+
+    def free(self, note_id: str) -> bool:
+        return note_id not in self.claimed
 
     def _before(self, note_id: str) -> Optional[str]:
-        path = self.store.ids.get(note_id)
         try:
-            return _sha(path) if path is not None else None
-        except (OSError, UnicodeDecodeError):
+            return _sha(self.store, note_id)
+        except OpError:
             return None  # 적용할 때 NoteStore가 같은 이유로 OpError를 낸다
+
+    def _add(self, action: dict, note_id: str, role: str, group: Optional[str]) -> None:
+        if group is not None:
+            action["group"] = group
+        self.actions.append(action)
+        self.claim(note_id, role)
 
     def add_create(self, op: dict, reason: str) -> str:
         note_id = self.store.reserve_id()
-        self.actions.append({"do": "create", "op": op, "id": note_id, "reason": reason})
-        self.touched.add(note_id)
+        self._add({"do": "create", "op": op, "id": note_id, "reason": reason}, note_id, "create", None)
         return note_id
 
-    def add_update(self, op: dict, reason: str) -> None:
+    def add_update(self, op: dict, reason: str, group: Optional[str] = None) -> None:
         note_id = str(op.get("id"))
-        self.actions.append({"do": "update", "op": op, "before": self._before(note_id), "reason": reason})
-        self.touched.add(note_id)
+        self._add({"do": "update", "op": op, "before": self._before(note_id), "reason": reason}, note_id, "update",
+                  group)
 
-    def add_archive(self, note_id: str, why: str, reason: str) -> None:
-        self.actions.append({"do": "archive", "id": note_id, "why": why, "before": self._before(note_id),
-                             "reason": reason})
-        self.touched.add(note_id)
+    def add_archive(self, note_id: str, why: str, reason: str, group: Optional[str] = None) -> None:
+        self._add({"do": "archive", "id": note_id, "why": why, "before": self._before(note_id), "reason": reason},
+                  note_id, "archive", group)
 
     def add_move(self, note_id: str, to: str, reason: str) -> None:
-        self.actions.append({"do": "move_tier", "id": note_id, "to": to, "before": self._before(note_id),
-                             "reason": reason})
-        self.touched.add(note_id)
+        self._add({"do": "move_tier", "id": note_id, "to": to, "before": self._before(note_id), "reason": reason},
+                  note_id, "move", None)
 
-    def add_question(self, q: Question) -> None:
+    def add_question(self, q: Question, about: Tuple[str, ...] = ()) -> None:
+        """about: 질문이 다루는 노트. 같은 계획의 뒤 선택이 그 노트를 다시 고르지 않는다."""
         self.questions.append(question_to_dict(q))
+        for note_id in about:
+            self.claim(note_id, "ask")
 
     def decide(self, *change: str) -> None:
         self.decisions.append(list(change))
@@ -123,7 +140,7 @@ class Plan:
 
 def _note_applied(store: NoteStore, action: str, note_id: str, version: Optional[str],
                   prev: Optional[str] = None) -> Applied:
-    note = store.get(note_id)
+    note = read_note(store, note_id)  # 읽지 못하면 OpError: 그 action만 오류 (리뷰 1 #2)
     return Applied(action, note_id, store.rel(note.path), prev, version, note.path.stem,
                    str(note.meta.get("type", "")))
 
@@ -161,7 +178,7 @@ def apply_action(store: NoteStore, action: dict, log=None) -> Applied:
         if not isinstance(op, UpdateOp):
             raise OpError("update action의 op가 update가 아님")
         path, before = store.ids.get(op.id), action.get("before")
-        if path is not None and before is not None and _sha(path) != before:
+        if path is not None and before is not None and _sha(store, op.id) != before:
             return _note_applied(store, "update", op.id, _found(store, op.id, before, log))
         return store.update(op)
     note_id = str(action.get("id"))
@@ -210,11 +227,18 @@ def commit(ctx: RunContext, journal: Journal, pending: dict) -> Committed:
     done: List[Tuple[Applied, str]] = []
     errors: List[str] = list(pending.get("errors") or [])
     actions = pending.get("actions") or []
+    failed_groups = set()
     for i, action in enumerate(actions):
+        group = action.get("group")
+        if group is not None and group in failed_groups:
+            errors.append(f"적용 {i + 1}: 같은 묶음의 앞 action이 실패해 하지 않음")
+            continue
         try:
             done.append((apply_action(ctx.store, action, ctx.log), str(action.get("reason", ""))))
-        except OpError as e:
+        except OpError as e:  # 노트·action 하나의 문제: 남기고 계속 (facts.read_note의 판정)
             errors.append(f"적용 {i + 1}: {e}")
+            if group is not None:
+                failed_groups.add(group)
         except OSError as e:  # ApplyAborted 계약: 적용한 것은 보고에 넣고 다시 낸다 (리뷰 3-8)
             errors.append(f"적용 {i + 1}: {type(e).__name__}: {e}")
             if i + 1 < len(actions):
