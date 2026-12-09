@@ -577,3 +577,72 @@ def test_create_never_makes_copy_shaped_name(tmp_path, existing, title, project)
     again = NoteStore(tmp_path, RUN, NOW)
     again.scan()
     assert again.ids[a.note_id] == path
+
+
+# ---- 리뷰 5-2 불변식: LLM이 보낸 선택 필드의 빈 값은 "값 없음"이고, 그것만으로 op를 거부하지 않는다 ----
+
+from sb.notes import _ALL_FIELDS  # noqa: E402
+
+_BLANKS = ["", "   ", "\n"]
+_OPTIONAL = [f for f in _ALL_FIELDS if f not in ("type", "summary")] + ["unknown_field"]
+
+
+@pytest.mark.parametrize("note_type", TYPES)
+def test_blank_values_mean_absent_on_create(tmp_path, note_type):
+    """모든 type × 모든 선택 필드(최상위 project, meta 키, 모르는 키) × 빈 값: 받아들이고, 그 키를 두지 않는다."""
+    cases = [(f, b) for f in ["top:project"] + _OPTIONAL for b in _BLANKS]
+    for i, (field, blank) in enumerate(cases):
+        obj = {"op": "create", "type": note_type, "title": f"t{i}", "summary": "s", "body": "", "meta": {},
+               "reason": "r", "project": "proj" if note_type == "project" else None}
+        if field == "top:project":
+            if note_type == "project":
+                continue  # project 노트는 project 이름이 필수
+            obj["project"] = blank
+        else:
+            obj["meta"] = {field: blank}
+        store = NoteStore(tmp_path / f"{note_type}-{i}", RUN, NOW)
+        a = store.create(parse_op(obj))
+        meta = parse((store.root / a.path).read_text())[0]
+        key = field.split(":")[-1]
+        if note_type == "project" and key == "project":
+            assert meta["project"] == "proj"
+        else:
+            assert key not in meta, (note_type, field)
+
+
+def test_blank_list_items_dropped(store, brain):
+    op = parse_op({"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "reason": "r",
+                   "meta": {"tags": ["", "x", "  "]}})
+    assert op.meta["tags"] == ["x"]
+
+
+@pytest.mark.parametrize("note_type", [t for t in TYPES if t != "project"])
+def test_blank_values_mean_delete_on_update(tmp_path, note_type):
+    store = NoteStore(tmp_path / "b", "run", NOW)
+    a = store.create(CreateOp(note_type, "t", "s", "", {}, "r", None))
+    for field in _OPTIONAL:
+        for blank in _BLANKS:
+            op = parse_op({"op": "update", "id": a.note_id, "meta": {field: blank}, "body": None, "reason": "r"})
+            store.update(op)  # 빈 값 하나로 거부하지 않는다
+            assert field not in parse((store.root / a.path).read_text())[0]
+
+
+@pytest.mark.parametrize("note_type", [t for t in TYPES if "project" not in ALLOWED_FIELDS[t]])
+def test_real_project_still_rejected(note_type):
+    """값이 있는 project는 허용하지 않는 type에서 여전히 거부한다 (리뷰 4-6 유지)."""
+    with pytest.raises(OpError):
+        parse_op({"op": "create", "type": note_type, "title": "t", "summary": "s", "body": "", "meta": {},
+                  "reason": "r", "project": "p"})
+
+
+@pytest.mark.parametrize("field", ["title", "summary"])
+def test_required_blank_still_rejected(field):
+    obj = {"op": "create", "type": "lesson", "title": "t", "summary": "s", "body": "", "meta": {}, "reason": "r"}
+    obj[field] = "  "
+    with pytest.raises(OpError):
+        parse_op(obj)
+
+
+def test_schema_tells_where_project_goes():
+    create = OP_SCHEMA["anyOf"][0]["properties"]["project"]
+    assert "project·observation" in create["description"]

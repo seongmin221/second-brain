@@ -231,9 +231,9 @@ class NoteStore:
         note_type = note.meta.get("type")
         if str(note_type) not in ALLOWED_FIELDS:
             raise OpError(f"모르는 type의 노트는 고치지 않음: {note_type!r}")
-        _check_fields(str(note_type), op.meta, creating=False)
+        changes = _check_fields(str(note_type), op.meta, creating=False)
         meta = dict(note.meta)
-        for k, v in op.meta.items():
+        for k, v in changes.items():
             if v is None:
                 meta.pop(k, None)
             else:
@@ -444,7 +444,8 @@ OP_SCHEMA: dict = {"anyOf": [
      "properties": {"op": {"type": "string", "enum": ["create"]}, "type": {"type": "string", "enum": list(TYPES)},
                     "title": {"type": "string"}, "summary": {"type": "string"}, "body": {"type": "string"},
                     "meta": _META_SCHEMA, "reason": {"type": "string"},
-                    "project": {"type": ["string", "null"]}}},
+                    "project": {"type": ["string", "null"],
+                                "description": "project·observation type에만 쓴다. 다른 type이면 null"}}},
     {"type": "object", "additionalProperties": False,
      "required": ["op", "id", "meta", "body", "reason"],
      "properties": {"op": {"type": "string", "enum": ["update"]}, "id": {"type": "string"},
@@ -490,15 +491,22 @@ def _check_value(key: str, v: object) -> None:
 def _check_fields(note_type: Optional[str], fields: object, *, creating: bool) -> dict:
     """LLM이 정하는 노트 필드를 검사하는 유일한 곳 (리뷰 4-6). create는 최상위 필드(type·summary·project)까지
     합친 최종 필드를, update는 바꿀 필드를 넘긴다. note_type이 None이면(모양만 보는 parse_op update) 모든 type의
-    필드를 허용 범위로 본다. 값이 None이면 그 키를 지운다는 뜻이다(update)."""
+    필드를 허용 범위로 본다. 검사를 지난 필드를 새 dict로 돌려준다.
+    값이 None이면 "값 없음"이다(리뷰 5-2): create에서는 그 키를 두지 않고, update에서는 그 키를 지운다.
+    그 type에 없는 키의 None은 쓸 것도 지울 것도 없으므로 뺀다(스크립트 필드·type은 값이 없어도 거부)."""
     if not isinstance(fields, dict):
         raise OpError("meta가 객체가 아님")
     if note_type is not None and note_type not in ALLOWED_FIELDS:
         raise OpError(f"모르는 type: {note_type!r}")
     allowed = ALLOWED_FIELDS[note_type] if note_type is not None else tuple(_ALL_FIELDS)
+    out = {}
     for k, v in fields.items():
         if k in SCRIPT_FIELDS:
             raise OpError(f"스크립트 전용 필드: {k}")
+        if v is None and k not in allowed and k != "type":
+            continue
+        if v is None and creating and k not in ("type", "summary"):
+            continue
         if k not in allowed:
             raise OpError(f"{note_type or '이'} 노트에 쓸 수 없는 필드: {k}")
         if k == "type" and (not creating or v != note_type):
@@ -506,7 +514,8 @@ def _check_fields(note_type: Optional[str], fields: object, *, creating: bool) -
         if k == "summary" and (v is None or not str(v).strip()):
             raise OpError("summary가 비어 있음 (지울 수 없음)")
         _check_value(k, v)
-    return fields
+        out[k] = v
+    return out
 
 
 def _create_fields(op: "CreateOp") -> dict:
@@ -521,7 +530,7 @@ def _create_fields(op: "CreateOp") -> dict:
         if op.meta.get("project") not in (None, op.project):
             raise OpError("project가 최상위와 meta에 다르게 있음")
         fields["project"] = op.project
-    _check_fields(op.type, fields, creating=True)
+    fields = _check_fields(op.type, fields, creating=True)
     if op.type == "project" and not sanitize_title(str(fields.get("project") or "")):
         raise OpError("project 노트에 project 이름이 없음")
     return fields
@@ -536,10 +545,29 @@ def _str_field(obj: dict, key: str, blank_ok: bool = True) -> str:
     return v
 
 
+def _blank(v: object) -> bool:
+    return isinstance(v, str) and not v.strip()
+
+
+def _normalize_blanks(obj: dict) -> dict:
+    """LLM 출력의 빈 값 규칙 (리뷰 5-2). parse_op 입구 한 곳에서만 한다.
+    선택 필드의 빈 글(""·공백만)은 None(값 없음)이다: 최상위 project와 meta의 글 값. meta 리스트 안의 빈 글
+    항목은 뺀다. 필수 글(title·summary·id)은 그대로 두어 비어 있으면 거부하고, body·reason은 빈 글도 값이다."""
+    out = dict(obj)
+    if _blank(out.get("project")):
+        out["project"] = None
+    meta = out.get("meta")
+    if isinstance(meta, dict):
+        out["meta"] = {k: (None if _blank(v) else [x for x in v if not _blank(x)] if isinstance(v, list) else v)
+                       for k, v in meta.items()}
+    return out
+
+
 def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
     """모양·type·허용 키·SCRIPT_FIELDS·빈 title/summary를 검사한다. 노트 id가 있는지는 적용할 때 본다."""
     if not isinstance(obj, dict):
         raise OpError("op가 객체가 아님")
+    obj = _normalize_blanks(obj)
     kind = obj.get("op")
     if kind == "create":
         extra = set(obj) - {"op", "type", "title", "summary", "body", "meta", "reason", "project"}
@@ -551,9 +579,11 @@ def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
         project = obj.get("project")
         if project is not None and not isinstance(project, str):
             raise OpError("project가 글이 아님")
+        meta = obj.get("meta") if obj.get("meta") is not None else {}
+        if isinstance(meta, dict):  # create에서 값 없음은 키가 없는 것이다
+            meta = {k: v for k, v in meta.items() if v is not None}
         op = CreateOp(note_type, _str_field(obj, "title", False), _str_field(obj, "summary", False),
-                      _str_field(obj, "body"), obj.get("meta") if obj.get("meta") is not None else {},
-                      _str_field(obj, "reason"), project)
+                      _str_field(obj, "body"), meta, _str_field(obj, "reason"), project)
         _create_fields(op)
         if not sanitize_title(op.title):
             raise OpError(f"파일 이름으로 쓸 수 없는 title: {op.title!r}")
