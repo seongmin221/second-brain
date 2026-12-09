@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union
 
-from sb.conflicts import find_copies, looks_like_copy
+from sb.conflicts import COPY, UNKNOWN, judge, looks_like_copy
 from sb.fsio import atomic_write_text, move
 from sb.frontmatter import FrontmatterError, dump, parse
 
@@ -43,7 +43,8 @@ class NoteStore:
         self.now = now
         self.ids: Dict[str, Path] = {}  # id → 정본 파일 (후보가 꼭 하나일 때만)
         self.duplicates: Dict[str, List[Path]] = {}  # 정본 후보가 둘 이상인 id: 고치지 않는다
-        self.conflict_copies: List[Path] = []  # 충돌 사본(sb.conflicts.find_copies): 정본이 될 수 없다
+        self.conflict_copies: List[Path] = []  # 충돌 사본(sb.conflicts.judge가 COPY): 정본이 될 수 없다
+        self.copy_kinds: Dict[Path, str] = {}  # 사본 모양 이름의 노트 → COPY·UNKNOWN·SUSPECT (보고용)
         self.files: List[Path] = []  # 마지막 scan이 본 노트 파일 전부
         self.problems: List[str] = []
         self._scanned = False
@@ -71,35 +72,46 @@ class NoteStore:
         return parse(path.read_text(encoding="utf-8"))
 
     def scan(self) -> Dict[str, Path]:
-        """id → 정본 파일을 정한다 (리뷰 4-2, 5-1).
-        - 충돌 사본은 sb.conflicts.find_copies로 가린다(id가 겹치고 이름도 사본 모양일 때만). 고유한 id의 노트는
-          이름이 어떻든 정본 후보다.
-        - 후보가 꼭 하나인 id만 ids에 둔다. 둘 이상이면 추측하지 않고 duplicates에 두며, 그 id는 고치지 않는다.
+        """id → 정본 파일을 정한다 (리뷰 4-2, 5-1, 6-2·3). 사본 모양 이름의 노트는 sb.conflicts.judge로 판정한다.
+        정본에서 빠지는 것은 둘뿐이다.
+        - COPY(id가 다른 파일과 겹침): 그 파일만 뺀다. 같은 id의 파일이 모두 COPY면 아무것도 빼지 않는다
+          (정본 후보가 사라지지 않게. 둘 이상이므로 아래 중복이 된다).
+        - UNKNOWN(짝 원본을 읽지 못해 id를 견줄 수 없음): 그 id는 정본을 정할 수 없으므로 duplicates에 둔다.
+        후보가 꼭 하나인 id만 ids에 둔다. 둘 이상이면 추측하지 않고 duplicates에 두며, 그 id는 고치지 않는다.
         해석 실패·중복은 problems에 남기고 계속한다."""
         self.ids, self.duplicates, self.conflict_copies, self.problems = {}, {}, [], []
         self.files = self._note_files()
         file_ids: Dict[Path, Optional[str]] = {}
+        unreadable: Set[Path] = set()
         for path in self.files:
             try:
                 meta, _ = self._read(path)
             except (FrontmatterError, OSError, UnicodeDecodeError) as e:
                 file_ids[path] = None
+                unreadable.add(path)
                 self.problems.append(f"{self.rel(path)}: {e}")
                 continue
             note_id = meta.get("id")
             file_ids[path] = None if note_id is None or note_id == "" else str(note_id)
-        copies = find_copies(self.files, file_ids)
-        self.conflict_copies = [p for p in self.files if p in copies]
-        found: Dict[str, List[Path]] = {}
+        self.copy_kinds = judge(self.files, file_ids, unreadable)
+        by_id: Dict[str, List[Path]] = {}
         for path in self.files:
-            if path not in copies and file_ids[path] is not None:
-                found.setdefault(file_ids[path], []).append(path)  # type: ignore[arg-type]
-        for note_id, paths in found.items():
-            if len(paths) == 1:
-                self.ids[note_id] = paths[0]
+            if file_ids[path] is not None:
+                by_id.setdefault(file_ids[path], []).append(path)  # type: ignore[arg-type]
+        for note_id, paths in by_id.items():
+            kept = [p for p in paths if self.copy_kinds.get(p) != COPY] or paths
+            self.conflict_copies += [p for p in paths if p not in kept]
+            unknown = [p for p in paths if self.copy_kinds.get(p) == UNKNOWN]
+            if unknown:
+                self.duplicates[note_id] = kept
+                self.problems.append(f"id {note_id}: 원본을 읽지 못해 충돌 사본인지 알 수 없음, 고치지 않음: "
+                                     f"{', '.join(self.rel(p) for p in unknown)}")
+            elif len(kept) == 1:
+                self.ids[note_id] = kept[0]
             else:
-                self.duplicates[note_id] = paths
-                self.problems.append(f"id {note_id} 중복, 고치지 않음: {', '.join(self.rel(p) for p in paths)}")
+                self.duplicates[note_id] = kept
+                self.problems.append(f"id {note_id} 중복, 고치지 않음: {', '.join(self.rel(p) for p in kept)}")
+        self.conflict_copies.sort(key=lambda p: self.rel(p))
         self._scanned = True
         return self.ids
 

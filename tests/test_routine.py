@@ -270,13 +270,17 @@ def test_conflict_copies_found(tmp_path):
                 "base/Python 3.md", "important/Swift 6.md", "base/Untitled 1.md", "state/lock 2", "state/lock"):
         (brain / rel).parent.mkdir(parents=True, exist_ok=True)
         (brain / rel).write_text("x")
-    # 리뷰 1-2: " N"을 뗀 원본이 같은 폴더에 있을 때만 사본이다 ("Python 3.md"는 정상 노트)
-    assert find_conflicts(brain) == ["base/Conflict_b.md", "base/a 2.md", "inbox/x 2.jsonl", "state/lock 2"]
+    # 리뷰 1-2: " N"을 뗀 원본이 같은 폴더에 있을 때만 사본 모양이다 ("Python 3.md"는 정상 노트)
+    # 리뷰 6-2·3: id 없는 노트 폴더 .md는 id를 견줄 수 없으므로 "의심", 노트가 아닌 파일은 이름 모양이면 "사본"
+    assert find_conflicts(brain) == [("base/Conflict_b.md", "의심"), ("base/a 2.md", "의심"),
+                                     ("inbox/x 2.jsonl", "사본"), ("state/lock 2", "사본")]
 
 
 def test_conflicts_step_notes_report(env):
-    (env.brain / "base" / "a 2.md").write_text("x")
-    (env.brain / "base" / "a.md").write_text("x")
+    (env.brain / "base" / "a 2.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
+    (env.brain / "base" / "a.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
+    (env.brain / "base" / "b 2.md").write_text("x")
+    (env.brain / "base" / "b.md").write_text("x")
     lines = []
 
     class Ctx:
@@ -291,8 +295,9 @@ def test_conflicts_step_notes_report(env):
             def note(cls, text):
                 cls.notes.append(text)
     r = check_conflicts(Ctx)
-    assert r.counts == {"conflicts": 1} and "base/a 2.md" in r.message
-    assert Ctx.report.notes == ["충돌 사본 1개: base/a 2.md"] and lines == ["충돌 사본: base/a 2.md"]
+    assert r.counts == {"conflicts": 1, "suspects": 1} and "base/a 2.md" in r.message
+    assert Ctx.report.notes == ["충돌 사본 1개: base/a 2.md; 충돌 사본 의심 1개: base/b 2.md"]
+    assert lines == ["충돌 사본: base/a 2.md", "충돌 사본 의심: base/b 2.md"]
 
 
 def test_messenger_error_does_not_fail(env, steps_mod):
@@ -378,8 +383,8 @@ def test_launchd_ping_timeout(tmp_path, monkeypatch):
 
 def test_conflict_only_run_writes_report(env):
     """리뷰 1-1: 다른 단계가 모두 비어도 충돌 사본은 보고 노트와 메시지로 나간다."""
-    (env.brain / "base" / "a 2.md").write_text("x")
-    (env.brain / "base" / "a.md").write_text("x")
+    (env.brain / "base" / "a 2.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
+    (env.brain / "base" / "a.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
     assert env.run(steps=routine.STEPS).status == "ran"
     md = (env.brain / "reports" / f"{TODAY}.md").read_text()
     assert "충돌 사본 1개: base/a 2.md" in md

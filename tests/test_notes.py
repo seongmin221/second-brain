@@ -481,20 +481,6 @@ def test_canonical_note_table(tmp_path, layout, canonical):
         assert after[rel] == before[rel]
 
 
-def test_routine_and_store_agree_on_copies(tmp_path):
-    """루틴이 알리는 충돌 사본과 NoteStore가 정본에서 뺀 사본이 같다 (판정이 한 곳)."""
-    from sb.routine import find_conflicts
-    for rel in ("base/a.md", "base/a 2.md", "base/Python 3.md", "important/Conflict_x.md", "projects/p.md",
-                "projects/p 3.md", "archive/z.md", "archive/z 2.md"):
-        _w(tmp_path / rel, _note(rel.replace("/", "-")))
-    store = NoteStore(tmp_path, RUN, NOW)
-    store.scan()
-    reported = {r for r in find_conflicts(tmp_path) if r.split("/")[0] in ("base", "important", "projects", "archive")}
-    skipped = {store.rel(p) for p in store.conflict_copies}
-    assert skipped >= reported and "base/Python 3.md" not in skipped
-    assert not (skipped & {store.rel(p) for p in store.ids.values()})
-
-
 def test_archived_note_not_updated(store, brain):
     a = store.create(_lesson())
     store.archive(a.note_id, "제외")
@@ -509,53 +495,78 @@ import random  # noqa: E402
 from sb.conflicts import looks_like_copy  # noqa: E402
 
 
-@pytest.mark.parametrize("layout,copies", [
-    ({"base/Python.md": "n1", "base/Python 3.md": "n2"}, set()),          # 이름만 사본 모양인 정상 노트
-    ({"projects/iOS.md": "n1", "projects/iOS 17.md": "n2"}, set()),
-    ({"base/Conflict_plan.md": "n1"}, set()),
-    ({"base/a.md": "n1", "base/a 2.md": "n2"}, set()),
-    ({"base/a.md": "n1", "base/a 2.md": "n1"}, {"base/a 2.md"}),          # 진짜 iCloud 사본(원본과 id가 같음)
-    ({"base/a.md": "n1", "base/Conflict_a.md": "n1"}, {"base/Conflict_a.md"}),
-    ({"base/a.md": None, "base/a 2.md": None}, {"base/a 2.md"}),          # id 없는 .md는 이름으로
+_BROKEN = "---\na: [x\n---\n"  # 읽지 못하는 노트
+
+
+# 배치 → (정본에서 빠진 사본, 고치지 않는 id, 보고 {경로: 종류})
+@pytest.mark.parametrize("layout,excluded,refused,reported", [
+    ({"base/Python.md": "n1", "base/Python 3.md": "n2"}, set(), set(), {"base/Python 3.md": "의심"}),
+    ({"projects/iOS.md": "n1", "projects/iOS 17.md": "n2"}, set(), set(), {"projects/iOS 17.md": "의심"}),
+    ({"base/Conflict_plan.md": "n1"}, set(), set(), {"base/Conflict_plan.md": "의심"}),
+    ({"base/X.md": "n1", "base/X 2.md": "n2"}, set(), set(), {"base/X 2.md": "의심"}),   # 6-2: 두 기기가 같은 제목
+    ({"base/a.md": "n1", "base/a 2.md": "n1"}, {"base/a 2.md"}, set(), {"base/a 2.md": "사본"}),
+    ({"base/a.md": "n1", "base/Conflict_a.md": "n1"}, {"base/Conflict_a.md"}, set(), {"base/Conflict_a.md": "사본"}),
+    ({"base/a.md": None, "base/a 2.md": None}, set(), set(), {"base/a 2.md": "의심"}),
+    ({"base/a.md": "BROKEN", "base/a 2.md": "n1"}, set(), {"n1"}, {"base/a 2.md": "의심"}),  # 6-3: 원본을 못 읽음
+    ({"base/Python 3.md": "n1"}, set(), set(), {}),                                      # 원본 이름이 없음
 ])
-def test_copy_needs_same_id(tmp_path, layout, copies):
+def test_conflict_rules_table(tmp_path, layout, excluded, refused, reported):
     from sb.routine import find_conflicts
     for rel, note_id in layout.items():
-        _w(tmp_path / rel, _note(note_id) if note_id else "frontmatter 없음\n")
+        _w(tmp_path / rel, _BROKEN if note_id == "BROKEN" else _note(note_id) if note_id else "frontmatter 없음\n")
     store = NoteStore(tmp_path, RUN, NOW)
     store.scan()
-    assert {store.rel(p) for p in store.conflict_copies} == copies
-    assert set(find_conflicts(tmp_path, store)) == copies
-    assert set(find_conflicts(tmp_path)) == copies
-    ids = [i for i in layout.values() if i]
-    for note_id in {i for i in ids if ids.count(i) == 1}:
-        assert note_id in store.ids
+    assert {store.rel(p) for p in store.conflict_copies} == excluded
+    assert set(store.duplicates) == refused
+    for note_id in refused:
+        with pytest.raises(OpError):
+            store.update(UpdateOp(note_id, {"summary": "새"}, None, "r"))
+    assert dict(find_conflicts(tmp_path, store)) == reported
+    assert dict(find_conflicts(tmp_path)) == reported
 
 
 _POOL = ["a", "a 2", "a 3", "b", "Conflict_b", "Python", "Python 3", "iOS 17", "c (2)", "Untitled 1"]
 
 
-def test_unique_ids_never_dropped_random(tmp_path):
-    """무작위 배치 400개: 고유한 id는 늘 ids에 있고, 사본은 늘 id가 겹치며, 루틴과 NoteStore가 같은 사본을 본다."""
+def test_conflict_invariants_random(tmp_path):
+    """무작위 배치 400개에서 불변식을 본다 (리뷰 6-2·3).
+    - 사본 모양 이름은 짝 원본이 있으면 늘 보고된다(WORKS 이름은 늘).
+    - 정본에서 빠지는 것(conflict_copies, 또는 고치지 않는 id)은 id가 겹치거나 원본 id를 알 수 없을 때뿐이다.
+    - 고유한 id는 원본을 못 읽은 사본 모양 파일이 아니면 늘 ids에 있다."""
+    from sb.conflicts import looks_like_copy, original_name
     from sb.routine import find_conflicts
-    rng = random.Random(5)
+    rng = random.Random(6)
     for k in range(400):
         root = tmp_path / str(k)
         layout = {}
         for _ in range(rng.randint(1, 6)):
             rel = f"{rng.choice(['base', 'important', 'projects'])}/{rng.choice(_POOL)}.md"
-            layout[rel] = rng.choice(["n1", "n2", "n3", "n4", None])
+            layout[rel] = rng.choice(["n1", "n2", "n3", "n4", None, "BROKEN"])
         for rel, note_id in layout.items():
-            _w(root / rel, _note(note_id) if note_id else "글만\n")
+            _w(root / rel, _BROKEN if note_id == "BROKEN" else _note(note_id) if note_id else "글만\n")
         store = NoteStore(root, RUN, NOW)
         store.scan()
-        ids = [i for i in layout.values() if i]
-        for note_id in {i for i in ids if ids.count(i) == 1}:
-            assert note_id in store.ids, (layout, note_id)
-        for p in store.conflict_copies:
-            note_id = layout[store.rel(p)]
-            assert note_id is None or ids.count(note_id) > 1, layout
-        assert set(find_conflicts(root, store)) == {store.rel(p) for p in store.conflict_copies}, layout
+        reported = dict(find_conflicts(root, store))
+        ids = [i for i in layout.values() if i not in (None, "BROKEN")]
+        folders: dict = {}
+        for rel in layout:
+            folders.setdefault(rel.rsplit("/", 1)[0], set()).add(rel.rsplit("/", 1)[1])
+        for rel, note_id in layout.items():
+            folder, name = rel.rsplit("/", 1)
+            shaped = looks_like_copy(name, folders[folder])
+            assert (rel in reported) == shaped, (layout, rel)
+            orig = original_name(name, folders[folder])
+            orig_unknown = orig is not None and layout[f"{folder}/{orig}"] == "BROKEN"
+            if rel in {store.rel(p) for p in store.conflict_copies}:
+                assert note_id not in (None, "BROKEN") and ids.count(note_id) > 1, layout
+            if note_id not in (None, "BROKEN") and note_id in store.duplicates:
+                same = [r for r, i in layout.items() if i == note_id]
+                unknown = any(looks_like_copy(r.rsplit("/", 1)[1], folders[r.rsplit("/", 1)[0]])
+                              and (o := original_name(r.rsplit("/", 1)[1], folders[r.rsplit("/", 1)[0]])) is not None
+                              and layout[f"{r.rsplit('/', 1)[0]}/{o}"] == "BROKEN" for r in same)
+                assert len(same) > 1 or unknown, layout
+            if note_id not in (None, "BROKEN") and ids.count(note_id) == 1 and not (shaped and orig_unknown):
+                assert note_id in store.ids, (layout, rel)
 
 
 @pytest.mark.parametrize("existing,title,project", [

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from sb import __version__, drive, fetch, llm, waits
-from sb.conflicts import looks_like_copy
+from sb.conflicts import COPY, looks_like_copy
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
 from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
@@ -133,16 +133,16 @@ def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]
 
 # ---- 2: 충돌 사본 점검 (D14, D61) ----
 
-def find_conflicts(brain_root: Path, store: Optional[NoteStore] = None) -> List[str]:
-    """CONFLICT_DIRS 아래 충돌 사본. 노트 파일은 NoteStore.scan이 정한 것(sb.conflicts.find_copies, id 기준)을
-    그대로 쓰고, 노트가 아닌 파일만 이름 모양으로 본다 (리뷰 5-1). 그래서 루틴이 알리는 사본과 NoteStore가
-    정본에서 뺀 사본이 같다."""
+def find_conflicts(brain_root: Path, store: Optional[NoteStore] = None) -> List[Tuple[str, str]]:
+    """CONFLICT_DIRS 아래의 충돌 사본과 의심. (상대 경로, "사본" 또는 "의심") 목록 (리뷰 6-2·3).
+    - 노트 파일: NoteStore.scan의 판정(sb.conflicts.judge)을 그대로 쓴다. 사본 모양 이름이면 늘 남긴다.
+      id가 겹치면 "사본", id가 다르거나 알 수 없으면 "의심"이다.
+    - 노트가 아닌 파일(inbox·state·reports 등, frontmatter 없는 .md 포함): 이름 모양이면 "사본"이다."""
     if store is None:
         store = NoteStore(brain_root, "conflicts", datetime.now())
-        store.scan()
+    store._ensure_scanned()  # 읽지 않은 store로 노트를 노트가 아닌 파일처럼 보지 않는다
     note_files = set(store.files)
-    note_copies = set(store.conflict_copies)
-    found = []
+    found: List[Tuple[str, str]] = []
     for top in CONFLICT_DIRS:
         base = Path(brain_root) / top
         if not base.is_dir():
@@ -152,22 +152,32 @@ def find_conflicts(brain_root: Path, store: Optional[NoteStore] = None) -> List[
             names = set(files)
             for name in sorted(files):
                 path = Path(dirpath) / name
-                copy = path in note_copies if path in note_files else looks_like_copy(name, names)
-                if copy:
-                    found.append(path.relative_to(brain_root).as_posix())
+                rel = path.relative_to(brain_root).as_posix()
+                if path in note_files:
+                    kind = store.copy_kinds.get(path)
+                    if kind is not None:
+                        found.append((rel, "사본" if kind == COPY else "의심"))
+                elif looks_like_copy(name, names):
+                    found.append((rel, "사본"))
     return found
 
 
 def check_conflicts(ctx: RunContext) -> StepResult:
-    """iCloud(`a 2.md`)·WORKS(`Conflict_…`) 충돌 사본을 찾아 알리기만 한다. 고치거나 지우지 않는다."""
+    """iCloud(`a 2.md`)·WORKS(`Conflict_…`) 충돌 사본과 의심을 찾아 알리기만 한다. 고치거나 지우지 않는다."""
     found = _within(lambda: find_conflicts(ctx.cfg.brain_root, ctx.store), "충돌 사본 찾기", SCAN_BUDGET)
-    for rel in found:
+    copies = [rel for rel, kind in found if kind == "사본"]  # type: ignore[union-attr]
+    suspects = [rel for rel, kind in found if kind == "의심"]  # type: ignore[union-attr]
+    for rel in copies:
         ctx.log(f"충돌 사본: {rel}")
+    for rel in suspects:
+        ctx.log(f"충돌 사본 의심: {rel}")
     if not found:
         return StepResult("ok", "충돌 사본 없음", {"conflicts": 0})
-    message = f"충돌 사본 {len(found)}개: {', '.join(found[:5])}" + (" …" if len(found) > 5 else "")
+    parts = [f"{label} {len(rels)}개: {', '.join(rels[:5])}" + (" …" if len(rels) > 5 else "")
+             for label, rels in (("충돌 사본", copies), ("충돌 사본 의심", suspects)) if rels]
+    message = "; ".join(parts)
     ctx.report.note(message)
-    return StepResult("ok", message, {"conflicts": len(found)})
+    return StepResult("ok", message, {"conflicts": len(copies), "suspects": len(suspects)})
 
 
 # ---- 실행 ----
