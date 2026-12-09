@@ -3,6 +3,12 @@
 사람이 Obsidian Properties로 고친 노트도 읽는다. 받는 형식은 평문, 큰따옴표(JSON 규칙), 작은따옴표,
 true/false, 정수·소수, 빈 값(None), 흐름 리스트 `[a, "b"]`, 블록 리스트(`key:` 다음 줄들의 `  - 값`),
 주석 줄이다. 그 밖의 형식(중첩 맵, `|`·`>` 블록, 앵커 등)은 FrontmatterError다. 날짜는 문자열로 둔다.
+
+한 줄로 끝나는 흐름 모양 가운데 받는 것은 "키 값 자리의, 스칼라만 담은 흐름 리스트"뿐이다. 그 밖의 한 줄 흐름
+모양(블록 항목 `- [a, b]`·`- {a: 1}`, 중첩을 담은 `[[노트]]`·`[a, [b]]`, 흐름 맵 `{a: 1}`)은 노트를 거부하지 않고
+글자 그대로 글로 읽는다 (리뷰 5-6. Obsidian의 따옴표 없는 위키링크 `[[노트]]`가 흔하다). dump는 이런 글을
+따옴표로 감싸므로 parse→dump→parse 왕복은 같은 값이다(리뷰 4-4의 불변식). 여러 줄로 이어질 수 있는 블록 중첩
+(`- - x`, `- a: b`)은 일부만 읽으면 틀리므로 여전히 거부한다.
 """
 from __future__ import annotations
 
@@ -22,7 +28,7 @@ _ITEM_RE = re.compile(r"^[ \t]*-(?:[ \t]+(.*?))?[ \t]*$")
 _INT_RE = re.compile(r"^[-+]?\d+$")
 _FLOAT_RE = re.compile(r"^[-+]?(\d+\.\d*|\.\d+)$")
 _NUMBERISH_RE = re.compile(r"^[-+]?(\d[\d_]*(\.\d*)?|\.\d+)([eE][-+]?\d+)?$|^0[xob]", re.I)
-_RESERVED_START = "|>&*!{"
+_RESERVED_START = "|>&*!"
 _QUOTE_START = set("-?:,[]{}#&*!|>'\"%@`")
 _SPECIAL_WORDS = {"true", "false", "null", "~", "yes", "no", "on", "off"}
 
@@ -39,6 +45,10 @@ def _strip_comment(value: str) -> str:
     """평문 값 끝의 ` #…` 주석을 뗀다."""
     idx = value.find(" #")
     return value[:idx].rstrip() if idx >= 0 else value
+
+
+class _Nested(Exception):
+    """흐름 리스트 안에 괄호(중첩)가 있음: 값 전체를 글자 그대로 읽는다."""
 
 
 def _split_flow(inner: str, lineno: int) -> List[str]:
@@ -63,7 +73,7 @@ def _split_flow(inner: str, lineno: int) -> List[str]:
             items.append(buf.strip())
             buf = ""
         elif c in "[]{}":
-            raise _err(lineno, "흐름 리스트 안의 중첩은 지원하지 않음")
+            raise _Nested()
         else:
             buf += c
         i += 1
@@ -81,7 +91,11 @@ def _value(raw: str, lineno: int) -> Any:
     if v[:1] == "[":
         if not v.endswith("]"):
             raise _err(lineno, "닫히지 않은 흐름 리스트")
-        return [_scalar(item, lineno, in_flow=True) for item in _split_flow(v[1:-1], lineno)]
+        try:
+            items = _split_flow(v[1:-1], lineno)
+        except _Nested:
+            return v  # 지원 밖 한 줄 흐름 모양: 글자 그대로 (리뷰 5-6)
+        return [_scalar(item, lineno, in_flow=True) for item in items]
     return _scalar(raw, lineno)
 
 
@@ -107,8 +121,12 @@ def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
         if "'" in inner.replace("''", ""):
             raise _err(lineno, "작은따옴표 값 안의 ' 는 ''로 써야 함")
         return inner.replace("''", "'")
-    if v[0] == "[":
-        raise _err(lineno, "리스트 안의 리스트는 지원하지 않음")
+    if v[0] in "[{":  # 블록 항목의 `[…]`·`{…}`, 키 값의 `{…}`: 지원 밖 한 줄 흐름 모양이라 글자 그대로 (리뷰 5-6)
+        if not in_flow:
+            v = _strip_comment(v)
+        if not v.endswith("]" if v[0] == "[" else "}"):
+            raise _err(lineno, "닫히지 않은 흐름 모양")
+        return v
     if v[0] in _RESERVED_START:
         raise _err(lineno, f"지원하지 않는 형식: {v[:20]!r}")
     if not in_flow:
@@ -160,7 +178,7 @@ def parse(text: str) -> Tuple[dict, str]:
             item = m.group(1) or ""
             if item.startswith("- ") or item == "-":
                 raise _err(lineno, "중첩 리스트는 지원하지 않음")
-            if item[:1] not in ('"', "'") and re.match(r"^[^\s]+:( |$)", item):
+            if item[:1] not in ('"', "'", "[", "{") and re.match(r"^[^\s]+:( |$)", item):
                 raise _err(key_line, "리스트 안의 맵은 지원하지 않음")
             meta[key].append(_scalar(item, lineno, in_flow=False))
             continue
