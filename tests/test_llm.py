@@ -110,7 +110,8 @@ def test_ping(tmp_path, fake):
 
 # ---- D91 진단에서 찾음: launchd가 job을 지우면(SIGTERM) claude가 남았다 ----
 
-def test_sigterm_kills_claude_group(tmp_path):
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+def test_sigterm_kills_claude_group(tmp_path, sig):
     """sb routine·bot은 SIGTERM을 SystemExit으로 바꾸고, run_group은 기다림이 어떻게 끝나든 claude 그룹을 죽인다.
     전에는 python만 죽고 새 그룹의 claude(여기서는 sh)가 남았다."""
     import os
@@ -131,8 +132,9 @@ def test_sigterm_kills_claude_group(tmp_path):
     while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
         time.sleep(0.05)
     child = int(pidfile.read_text())
-    proc.send_signal(signal.SIGTERM)
-    assert proc.wait(timeout=10) == 128 + signal.SIGTERM
+    signum = getattr(signal, sig)  # sb-launcher는 TERM·HUP을 넘긴다
+    proc.send_signal(signum)
+    assert proc.wait(timeout=10) == 128 + signum
     for _ in range(100):
         try:
             os.kill(child, 0)

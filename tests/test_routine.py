@@ -1015,3 +1015,19 @@ def test_unwritable_notice_marks_do_not_crash_or_spam(env, monkeypatch):
     for i in range(3):
         assert env.run(now=NOW + timedelta(minutes=5 * i)).status == "no-access"
     assert env.messages() == [] and "알림 표시(wait-record)를 쓰지 못해" in env.log_text()
+
+
+# ---- fix/launchd-launcher 리뷰: 멈춤 신호(SIGTERM → SystemExit)로 끝나도 lock을 남기지 않는다 ----
+
+@pytest.mark.parametrize("exc", [SystemExit(143), KeyboardInterrupt()])
+def test_interrupted_step_releases_lock(env, steps_mod, exc):
+    """단계 중 launchd가 job을 내리면(SystemExit) 끝내기는 건너뛰지만, 클라우드 lock과 같은 기기 flock은 푼다.
+    전에는 TTL이 다할 때까지 다른 기기 루틴이 busy였다."""
+    def stop(ctx):
+        raise exc
+    with pytest.raises(type(exc)):
+        env.run(steps=[steps_mod.make("one", stop)])
+    assert not env.lock_exists()
+    from sb.lock import local_lock
+    local_lock("personal", env.home).close()  # flock도 풀렸다 (LockBusy가 아님)
+    assert "멈춤 신호를 받아 끝냄" in env.log_text()

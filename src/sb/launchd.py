@@ -58,8 +58,12 @@ def build_launcher(app: Path, home: Path, run: Optional[Callable] = None) -> Tup
     src = Path(app) / LAUNCHER_SRC
     dst = launcher_path(home)
     stamp = dst.with_name(dst.name + ".sha256")
-    try:
-        digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    steps = [["cc", "-O2", "-o", str(tmp), str(src)],
+             ["codesign", "--force", "--sign", "-", "--identifier", LAUNCHER_ID, str(tmp)]]
+    try:  # 소스와 빌드 방법(플래그·서명 식별자)이 같을 때만 그대로 쓴다
+        digest = hashlib.sha256(src.read_bytes() + repr(steps).replace(str(tmp), "<out>").replace(str(src), "<src>")
+                                .encode("utf-8")).hexdigest()
     except OSError as e:
         return dst.exists(), f"경고: launchd 실행 파일 소스를 읽지 못함 ({src}): {e}"
     try:
@@ -69,9 +73,7 @@ def build_launcher(app: Path, home: Path, run: Optional[Callable] = None) -> Tup
     if built == digest and os.access(str(dst), os.X_OK):
         return True, f"launchd 실행 파일 그대로: {dst}"
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.tmp")
-    steps = [["cc", "-O2", "-o", str(tmp), str(src)],
-             ["codesign", "--force", "--sign", "-", "--identifier", LAUNCHER_ID, str(tmp)]]
+    replacing = dst.exists()
     for argv in steps:
         try:
             r = run(argv, capture_output=True, text=True)
@@ -88,7 +90,8 @@ def build_launcher(app: Path, home: Path, run: Optional[Callable] = None) -> Tup
             return dst.exists(), f"경고: launchd 실행 파일을 만들지 못함 ({argv[0]}, 종료 코드 {code}){keep}: {err[-300:]}"
     os.replace(str(tmp), str(dst))
     atomic_write_text(stamp, digest + "\n")
-    note = " (새로 만들어 서명이 바뀜. 전체 디스크 접근 권한을 줬었다면 다시 줘야 할 수 있음)" if built else ""
+    note = (" (새로 만들어 서명이 바뀜. macOS가 접근 권한을 다시 물을 수 있음: sb routine doctor --launchd로 확인)"
+            if replacing else "")
     return True, f"launchd 실행 파일 만듦: {dst}{note}"
 
 

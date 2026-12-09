@@ -425,6 +425,10 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         failed = e
     except Exception as e:  # 준비 중 예외(보고 JSON 깨짐, 드라이브 오류 등)
         failed = _Failed("prepare", f"{type(e).__name__}: {e}", isinstance(e, StorageTimeout))
+    except BaseException:  # launchd SIGTERM(SystemExit)·Ctrl-C: 끝내기는 건너뛰어도 lock은 푼다
+        log("멈춤 신호를 받아 끝냄 (lock을 풂)")
+        release(lock)
+        raise
     storage_ok: Optional[bool] = None
     try:
         if failed is not None:

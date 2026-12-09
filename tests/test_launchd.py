@@ -341,7 +341,45 @@ def test_real_launcher_passes_exit_code_and_signals(tmp_path):
     assert subprocess.run([exe, "/bin/sh", "-c", "exit 7"]).returncode == 7
     assert subprocess.run([exe, "/nonexistent"], capture_output=True).returncode == 127
     assert subprocess.run([exe, "/bin/sh", "-c", "kill -TERM $$"]).returncode == 128 + signal.SIGTERM
-    p = subprocess.Popen([exe, "/bin/sh", "-c", "trap 'exit 3' TERM; while :; do sleep 0.05; done"])
-    time.sleep(0.5)
+    ready = tmp_path / "ready"
+    p = subprocess.Popen([exe, "/bin/sh", "-c", f"trap 'exit 3' TERM; touch '{ready}'; while :; do sleep 0.05; done"])
+    deadline = time.monotonic() + 5
+    while not ready.exists() and time.monotonic() < deadline:  # 자식이 trap을 건 뒤에 보낸다
+        time.sleep(0.02)
     p.send_signal(signal.SIGTERM)  # launchd가 launcher에 보낸 TERM은 자식에 넘어간다
     assert p.wait(timeout=5) == 3
+
+
+def test_build_launcher_rebuilds_when_build_recipe_changes(tmp_path, monkeypatch):
+    """소스가 같아도 빌드 방법(서명 식별자·플래그)이 바뀌면 다시 빌드한다."""
+    from conftest import FakeBuildTools
+    app, tools = _app_with_launcher(tmp_path), FakeBuildTools()
+    launchd.build_launcher(app, tmp_path, run=tools)
+    monkeypatch.setattr(launchd, "LAUNCHER_ID", "dev.second-brain.launcher2")
+    ok, line = launchd.build_launcher(app, tmp_path, run=tools)
+    assert ok and line.startswith("launchd 실행 파일 만듦") and [c[0] for c in tools.calls] == ["cc", "codesign"] * 2
+
+
+def test_build_launcher_warns_when_replacing_without_stamp(tmp_path):
+    """지문 파일이 없어져도, 있던 실행 파일을 바꾸면 서명이 바뀐다고 알린다."""
+    from conftest import FakeBuildTools
+    app = _app_with_launcher(tmp_path)
+    launchd.build_launcher(app, tmp_path, run=FakeBuildTools())
+    launchd.launcher_path(tmp_path).with_name("sb-launcher.sha256").unlink()
+    ok, line = launchd.build_launcher(app, tmp_path, run=FakeBuildTools())
+    assert ok and "서명이 바뀜" in line
+
+
+@pytest.mark.skipif(not __import__("shutil").which("cc"), reason="cc 없음")
+def test_real_launcher_never_drops_early_signal(tmp_path):
+    """띄우자마자 온 TERM도 잃지 않는다(띄우는 동안 신호를 막아 둠). 잃으면 launcher가 끝나지 않는다."""
+    import subprocess
+    ok, line = launchd.build_launcher(_app_with_launcher(tmp_path), tmp_path, run=subprocess.run)
+    assert ok, line
+    exe = str(launchd.launcher_path(tmp_path))
+    for _ in range(30):
+        p = subprocess.Popen([exe, "/bin/sleep", "30"])
+        p.terminate()
+        # 143: 자식에게 넘겨 자식이 끝남. -15: 신호를 막기 전(main 전)에 와서 launcher가 죽음, 아직 자식은 없다.
+        # 어느 쪽이든 곧 끝난다. 잃으면(전의 버그) sleep 30이 끝날 때까지 기다리다 시간 초과다.
+        assert p.wait(timeout=5) in (143, -15)

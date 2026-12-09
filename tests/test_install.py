@@ -465,9 +465,25 @@ def test_install_without_launcher_leaves_launchd(env, monkeypatch):
     app, home, cfg = env
     rec = LaunchctlRecorder()
     done = install(app, cfg, home, NOW, launchctl_run=rec)
-    assert rec.calls == [] and not (home / "Library").exists()
+    assert rec.calls == [] and not (home / "Library" / "LaunchAgents").exists()
     assert any("xcode-select --install" in l for l in done)
     assert (home / ".local" / "bin" / "sb").is_symlink() and (home / ".second-brain" / "config.json").exists()
+
+
+def test_install_without_launcher_still_removes_bot(env, monkeypatch):
+    """실행 파일이 없어도, slack이 아니면 있던 봇 LaunchAgent는 내린다(내리기에는 실행 파일이 필요 없다)."""
+    from conftest import FakeBuildTools, LaunchctlRecorder
+    import sb.launchd
+    monkeypatch.setattr(sb.launchd, "TOOL_RUN", FakeBuildTools(fail=["cc"]))
+    app, home, cfg = env
+    bot = home / "Library" / "LaunchAgents" / "dev.second-brain.personal.bot.plist"
+    bot.parent.mkdir(parents=True)
+    bot.write_text("x")
+    rec = LaunchctlRecorder()
+    done = install(app, cfg, home, NOW, launchctl_run=rec)
+    assert not bot.exists() and "LaunchAgent 지움: dev.second-brain.personal.bot" in done
+    assert [c[1] for c in rec.calls] == ["bootout"]
+    assert not (home / "Library" / "LaunchAgents" / "dev.second-brain.personal.routine.plist").exists()
 
 
 def test_install_app_installs_pydeps(tmp_path, source_repo):

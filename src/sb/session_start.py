@@ -121,7 +121,7 @@ def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check",
 
     결과는 꼭 한쪽만 받는다 (리뷰 5-3): 부른 쪽이 (True, 결과)를 받거나, 부른 쪽이 포기한 뒤 fn이 끝나면
     worker가 on_late(결과)를 부른다. 결과가 자원(lock 등)이면 on_late가 그것을 정리한다. 포기한 뒤 fn이 낸
-    예외와 on_late의 예외는 버린다(받을 쪽이 없다)."""
+    예외와 on_late의 예외는 버린다(받을 쪽이 없다). 부른 쪽이 기다리는 중에 예외(SystemExit 등)로 끝나도 포기로 본다."""
     box: Dict[str, object] = {}
     guard = threading.Lock()
 
@@ -146,7 +146,21 @@ def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check",
     worker = threading.Thread(target=work, name=name, daemon=True)
     _workers.append(worker)
     worker.start()
-    worker.join(budget)
+    try:
+        worker.join(budget)
+    except BaseException:
+        # 부른 쪽이 기다리다 끝남(launchd SIGTERM → SystemExit, Ctrl-C): 결과를 받을 쪽이 없으므로 포기로 본다.
+        # worker가 이미 끝냈으면 그 결과를 여기서 on_late에 넘기고, 아직이면 worker가 끝난 뒤 넘긴다.
+        with guard:
+            box["abandoned"] = True
+            finished_value = box.pop("value", None) if box.pop("done", False) else None
+            has_value = finished_value is not None
+        if has_value and on_late is not None:
+            try:
+                on_late(finished_value)
+            except Exception:
+                pass
+        raise
     with guard:  # join이 끝난 뒤 worker가 막 끝냈을 수 있으므로, 포기 여부를 worker와 같은 자물쇠 안에서 정한다
         if "done" not in box and "error" not in box:
             box["abandoned"] = True

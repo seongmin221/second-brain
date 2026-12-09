@@ -54,6 +54,9 @@ def build_argv(schema: dict, brain_root: Path, model: str, max_turns: int) -> Li
             "--max-turns", str(max_turns)]
 
 
+KILL_WAIT = 5.0  # 그룹을 죽인 뒤 출력 파이프가 닫히기를 기다리는 시간
+
+
 def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: float) -> subprocess.CompletedProcess:
     """subprocess.run과 같지만, 기다림이 어떤 까닭으로든 끝나면 프로세스 그룹 전체를 죽인다. 시간 초과는
     subprocess.TimeoutExpired. claude는 새 세션(그룹)에서 띄우므로, 부른 프로세스만 죽으면 claude가 남는다.
@@ -68,7 +71,13 @@ def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: floa
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        proc.communicate()
+        try:  # 그룹을 떠난 자손이 파이프를 붙잡고 있어도 오래 기다리지 않는다
+            proc.communicate(timeout=KILL_WAIT)
+        except subprocess.TimeoutExpired:
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                if f is not None:
+                    f.close()
+            proc.wait()
         raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
