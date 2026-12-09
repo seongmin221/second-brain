@@ -809,3 +809,29 @@ def test_sanitize_title_idempotent(name):
 def test_project_log_path_same_for_create_and_hook(store, brain, name):
     a = store.create(CreateOp("project", "일지", "s", "", {}, "r", name))
     assert brain / a.path == project_log_path(brain, name)  # hook은 원래 이름을 넘긴다
+
+
+# ---- 2a D1: 새 노트 id를 미리 정해 두고 그 id로 만든다 ----
+
+def test_reserve_id_unique(store, brain):
+    existing = store.create(_lesson()).note_id
+    got = {store.reserve_id() for _ in range(500)}
+    assert len(got) == 500 and existing not in got
+    assert all(re.fullmatch(r"20261207-[a-z0-9]{4}", i) for i in got)
+    assert store.create(_lesson(title="other")).note_id not in got  # 예약한 id는 새로 뽑지 않는다
+    assert _snapshot(brain).keys() == {"base/index.md", f"base/결정은 되돌리기 쉬운 쪽.md", "base/other.md"}
+
+
+def test_create_with_note_id(store, brain):
+    note_id = store.reserve_id()
+    a = store.create(_lesson(), note_id=note_id)
+    assert a.note_id == note_id and store.ids[note_id] == brain / a.path
+    assert parse((brain / a.path).read_text())[0]["id"] == note_id
+
+
+def test_create_with_existing_id_rejected(store, brain):
+    a = store.create(_lesson())
+    before = _snapshot(brain)
+    with pytest.raises(OpError, match="이미 있는 노트 id"):
+        store.create(_lesson(title="다른"), note_id=a.note_id)
+    assert _snapshot(brain) == before

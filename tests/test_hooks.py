@@ -534,3 +534,27 @@ def test_stop_hook_no_kick_without_brain(cfg_path, brain, log_dir, kicks):
     brain.rmdir()
     out = run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
     assert out == "" and kicks == [] and errors(log_dir) == []
+
+
+# --- 수집함 항목의 project (2a 결정 2): 그 기기에서 계산해 적는다 ---
+
+@pytest.mark.parametrize("layout,cwd,expected", [
+    ("repo", "repo/src", "repo"),                      # git 저장소 안 하위 폴더 → 저장소 이름
+    ("worktree", "wt/feature-x", "second-brain"),      # git worktree → 본 저장소 이름 (다른 기기는 계산 못 함)
+    ("plain", "plain/notes", "notes"),                 # git 밖 → 폴더 이름
+    ("missing", "", None),                             # cwd 없음 → 키 없음
+])
+def test_entry_has_project(cfg_path, brain, log_dir, tmp_path, layout, cwd, expected):
+    work = tmp_path / "w"
+    (work / "repo" / ".git").mkdir(parents=True)
+    (work / "repo" / "src").mkdir()
+    (work / "second-brain" / ".git" / "worktrees" / "feature-x").mkdir(parents=True)
+    (work / "wt" / "feature-x").mkdir(parents=True)
+    (work / "wt" / "feature-x" / ".git").write_text(
+        f"gitdir: {work / 'second-brain' / '.git' / 'worktrees' / 'feature-x'}\n", encoding="utf-8")
+    (work / "plain" / "notes").mkdir(parents=True)
+    payload = prompt_payload(prompt="안녕", cwd=str(work / cwd) if cwd else "")
+    run_hook("user-prompt", json.dumps(payload), {}, NOW, cfg_path, log_dir)
+    e = read_lines(inbox(brain))[0]
+    assert e.get("project") == expected
+    assert ("project" in e) == (expected is not None)

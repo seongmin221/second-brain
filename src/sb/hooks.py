@@ -5,10 +5,11 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Optional
 
 from sb.config import SB_HOME, Config, ConfigError, brain_available, load_config
 from sb.inbox import append_entry, make_entry
+from sb.project import project_name
 from sb.textclean import clean_obj, clean_text
 from sb.usage import record_read
 from sb.session_start import SB_GUIDE, build_context, call_within
@@ -44,7 +45,21 @@ def _log_error(log_dir: Path, now: datetime, event: str, exc: BaseException) -> 
         pass
 
 
+def _project(cwd: str) -> Optional[str]:
+    """그 기기에서 계산한 프로젝트 이름. 추출하는 다른 기기는 이 작업 폴더를 볼 수 없어 같은 이름을 계산할 수 없다
+    (2a 결정 2). 작업 일지 경로(SessionStart)와 같은 함수다. 못 정하면 None(키를 두지 않음)."""
+    if not cwd:
+        return None
+    try:
+        return project_name(Path(cwd))
+    except (OSError, ValueError):
+        return None
+
+
 def _entry(cfg: Config, payload: dict, kind: str, now: datetime, **fields) -> dict:
+    project = _project(payload.get("cwd", ""))
+    if project is not None:
+        fields["project"] = project
     return make_entry(cfg, kind, payload.get("session_id"), payload.get("cwd", ""), now,
                       transcript_path=payload.get("transcript_path"), **fields)
 
