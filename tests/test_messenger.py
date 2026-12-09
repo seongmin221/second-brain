@@ -137,3 +137,17 @@ def test_dispatch_no_handler_keeps_open(tmp_path, monkeypatch):
     with pytest.raises(MessengerError):
         dispatch_answer(cfg, _q().qid, "yes", "U1", NOW)
     assert [q.qid for q in open_questions(cfg)] == [_q().qid]
+
+
+
+def test_open_questions_skips_broken_file(tmp_path):
+    """리뷰 3-2: 질문 파일 하나가 깨져도 나머지는 읽고, 건너뛴 것을 알린다."""
+    cfg = _cfg(tmp_path)
+    save_question(cfg, _q(), "2026-12-07")
+    folder = tmp_path / "brain" / "state" / "questions"
+    (folder / "demote-20261207-bad1.json").write_text(json.dumps({"v": 1, "qid": "demote-20261207-bad1",
+                                                                  "status": "open"}))
+    (folder / "demote-20261207-bad2.json").write_text("{깨짐")
+    warns = []
+    assert [q.qid for q in open_questions(cfg, on_error=warns.append)] == [_q().qid]
+    assert len(warns) == 2 and all(w.startswith("WARN 질문 파일을 건너뜀") for w in warns)

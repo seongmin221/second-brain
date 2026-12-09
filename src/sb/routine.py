@@ -19,8 +19,8 @@ from typing import Callable, List, Optional, Tuple
 from sb import __version__, drive, fetch, llm
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
-from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, open_questions,
-                          question_asked, save_question)
+from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
+                          open_questions, question_asked, record_question)
 from sb.notes import NoteStore
 from sb.report import Report
 from sb.session_start import call_within
@@ -255,6 +255,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         if once_per_day(cfg, "old-version", today, sb_home):
             notify(f"Second Brain: 이 기기의 sb({__version__})가 {lr.device}의 sb({lr.sb_version})보다 오래돼"  # type: ignore[union-attr]
                    " 추출하지 않음. scripts/install-app.sh로 갱신하세요")
+        local_set(cfg, "old-version", f"{today} {__version__}", sb_home)  # 이 버전으로는 오늘 깨우지 않음 (리뷰 3-10)
         return outcome("old-version", f"{lr.device}의 sb {lr.sb_version}")  # type: ignore[union-attr]
     if not force and local_get(cfg, "failed", sb_home) == today:
         return outcome("failed-today", "이 기기는 오늘 이미 실패함 (sb routine run --force로 다시)")
@@ -274,7 +275,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
 
     # 5: lock
     try:
-        lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep), "lock 잡기")
+        lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep, sb_home=sb_home), "lock 잡기")
     except LockBusy as e:
         return outcome("busy", str(e))
     except (TimeoutError, OSError) as e:  # 저장소가 멈춤: 그날 실패로 두지 않고 다음 깨우기에 다시 본다
@@ -304,11 +305,20 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         # 7: 내려받기 (D85)
         roots = _within(lambda: [cfg.brain_root / d for d in FETCH_DIRS if (cfg.brain_root / d).is_dir()],
                         "저장소 폴더 확인")
-        fetched, fetch_failed, finished = fetch_tree(roots, FETCH_BUDGET, suffix=(".md", ".jsonl", ".json"))
+        # 내려받기 실패·시간 초과·OSError는 저장소가 아직 준비되지 않은 것으로 본다(매니저 결정, 리뷰 3-7).
+        # no-access처럼 lock만 풀고 끝낸다: 보고·last-run·로컬 failed·알림 없이 다음 깨우기에 다시 본다.
+        # 시간 초과 때 남은 내려받기 스레드는 읽기만 하고, 여기서는 저장소에 lock 풀기 말고는 쓰지 않는다.
+        try:
+            fetched, fetch_failed, finished = fetch_tree(roots, FETCH_BUDGET, suffix=(".md", ".jsonl", ".json"))
+        except OSError as e:
+            fetched, fetch_failed, finished, why = 0, 0, False, f"내려받기 오류 ({type(e).__name__}: {e})"
+        else:
+            why = (f"내려받기 실패 {fetch_failed}개" if finished
+                   else f"내려받기 시간 초과 ({FETCH_BUDGET}초 안에 다 내려받지 못함)")
         log(f"내려받기: {fetched}개, 실패 {fetch_failed}개, {'끝남' if finished else '시간 초과'}")
         if fetch_failed or not finished:
-            raise _Failed("fetch", f"내려받기 실패 {fetch_failed}개" if finished
-                          else f"{FETCH_BUDGET}초 안에 다 내려받지 못함")
+            release(lock)
+            return outcome("no-access", f"{why}, 다음 깨우기에 다시 봄")
 
         # 8: claude 인증과 Read (D32 대신)
         try:
@@ -406,7 +416,7 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
             except (MessengerError, OSError) as e:
                 log(f"메신저 오류(무시): {type(e).__name__}: {e}")
             try:
-                io(lambda: report.set_message_ref(ref), "message_ref 쓰기")  # type: ignore[union-attr]
+                io(lambda: report.add_message_ref(ref), "message_ref 쓰기")  # type: ignore[union-attr]
             except Exception as e:
                 log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
     _send_questions(cfg, today, ctx, messenger, ref, log, io)
@@ -434,22 +444,25 @@ def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenge
     io = io or _Io(log)
     if not io.ok:
         return
-    try:
-        pending = list(ctx.questions) if ctx is not None else []
+    pending = list(ctx.questions) if ctx is not None else []
+    try:  # 읽기가 실패해도 오늘의 새 질문(ctx.questions)은 보낸다 (리뷰 3-2)
         seen = {q.qid for q in pending}
-        pending += [q for q in io(lambda: open_questions(cfg), "질문 읽기", []) if q.qid not in seen]  # type: ignore
+        stored = io(lambda: open_questions(cfg, on_error=log), "질문 읽기", [])
+        pending += [q for q in stored if q.qid not in seen]  # type: ignore[union-attr]
     except Exception as e:
-        log(f"질문을 읽지 못함: {type(e).__name__}: {e}")
-        return
+        log(f"WARN 질문을 읽지 못함: {type(e).__name__}: {e}")
     for q in pending:
         if not io.ok:
-            return
+            log(f"저장소가 응답하지 않아 질문을 보내지 못함: {q.qid}")
+            continue
         try:
+            # 보내기 전에 저장한다: 보내기가 실패해도 open으로 남아 다음 실행에서 다시 보낸다 (리뷰 3-3)
+            io(lambda: record_question(cfg, q), "질문 저장")
             asked = io(lambda: question_asked(cfg, q.qid), "질문 기록 읽기")
             if not io.ok or today in (asked or []):  # type: ignore[operator]
                 continue
             messenger.ask(q, thread=thread)
-            io(lambda: save_question(cfg, q, today), "질문 기록 쓰기")
+            io(lambda: mark_asked(cfg, q.qid, today), "질문 기록 쓰기")
             log(f"질문 보냄: {q.qid}")
         except (MessengerError, OSError, StateError) as e:
             log(f"질문을 보내지 못함 ({q.qid}): {type(e).__name__}: {e}")
@@ -469,7 +482,7 @@ def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: 
     lines.append(_ok(bool(finished and exists), "저장소 있음" if finished and exists
                      else ("저장소를 확인하지 못함 (멈춘 마운트?)" if not finished else "저장소가 없음")))
     slot = local_get(cfg, "probe-slot", sb_home)
-    acc = access(cfg, now, sb_home)
+    acc = access(cfg, now, sb_home, record=False)  # doctor는 판정 상태를 바꾸지 않는다 (리뷰 3-9)
     lines.append(_ok(acc.ok, f"접근 판정: {acc.reason} (지금 칸 {slot or '-'}"
                              f"{', 업로드 3시간 넘게 늦음' if acc.stuck and not acc.not_cloud else ''})"))
     stuck_text = f"{IO_BUDGET:g}초 안에 읽지 못함 (멈춘 마운트?)"

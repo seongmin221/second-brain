@@ -33,7 +33,7 @@ def test_numbering_promote_first(tmp_path):
     assert [(i.n, i.title) for i in items] == [(1, "p1"), (2, "e1"), (3, "e2")]
     data = json.loads((tmp_path / "brain" / "state" / "reports" / f"{DATE}.json").read_text())
     assert data["v"] == 1 and data["purpose"] == "personal" and data["runs"][0]["run_id"] == RUN
-    assert [i["n"] for i in data["items"]] == [1, 2, 3] and data["message_ref"] is None
+    assert [i["n"] for i in data["items"]] == [1, 2, 3] and data["message_refs"] == []
 
 
 def test_unknown_stage(tmp_path):
@@ -124,11 +124,11 @@ def test_load_and_mark_excluded(tmp_path):
 
 def test_find_by_message_ref(tmp_path):
     r = _summary_report(tmp_path)
-    r.set_message_ref("file-1")
+    r.add_message_ref("file-1")
     cfg = _cfg(tmp_path)
     assert find_by_message_ref(cfg, "file-1") == DATE
     assert find_by_message_ref(cfg, "file-2") is None
-    assert Report(cfg, DATE, None, None).message_ref == "file-1"
+    assert Report(cfg, DATE, None, None).message_refs == ["file-1"]
 
 
 def test_notes_only_not_empty(tmp_path):
@@ -137,3 +137,18 @@ def test_notes_only_not_empty(tmp_path):
     r.note("충돌 사본 1개: base/a 2.md")
     assert r.is_empty() is False
     assert "⚠️ 충돌 사본 1개: base/a 2.md" in r.summary_text(0)
+
+
+
+def test_message_refs_accumulate_and_old_format(tmp_path):
+    """리뷰 3-4: 같은 날 여러 실행의 ref를 모두 둔다. 이전 형식(message_ref 문자열)도 읽는다."""
+    r = _report(tmp_path)
+    r.add_message_ref("file-1")
+    r.add_message_ref("file-3")
+    cfg = _cfg(tmp_path)
+    assert find_by_message_ref(cfg, "file-1") == DATE and find_by_message_ref(cfg, "file-3") == DATE
+    path = tmp_path / "brain" / "state" / "reports" / "2026-12-06.json"
+    path.write_text(json.dumps({"v": 1, "date": "2026-12-06", "purpose": "personal", "runs": [], "items": [],
+                                "failures": [], "message_ref": "old-1"}))
+    assert find_by_message_ref(cfg, "old-1") == "2026-12-06"
+    assert Report(cfg, "2026-12-06", None, None).message_refs == ["old-1"]

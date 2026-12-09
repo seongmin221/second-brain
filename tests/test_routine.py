@@ -37,7 +37,7 @@ class Env:
         self.ping_error = None
         self.ticks = 0
 
-    def access(self, cfg, now, sb_home):
+    def access(self, cfg, now, sb_home, record=True):
         return self.access_result
 
     def ping(self, brain_root, log=None):
@@ -207,7 +207,7 @@ def test_report_sent_with_thread(env, steps_mod):
     assert msgs[0]["text"].startswith("📒 Second Brain (개인) 12/7") and "수집함 1.5MB" in msgs[0]["text"]
     assert msgs[1]["thread"] == "file-1" and msgs[1]["path"].endswith(f"reports/{TODAY}.md")
     data = json.loads((env.brain / "state" / "reports" / f"{TODAY}.json").read_text())
-    assert data["message_ref"] == "file-1"
+    assert data["message_refs"] == ["file-1"]
 
 
 def _question(qid="demote-20261207-ab12"):
@@ -247,7 +247,7 @@ def test_ping_failure(env, steps_mod):
 
 def test_fetch_failure(env, steps_mod):
     r = env.run(steps=[steps_mod.make("one")], fetch_tree=lambda roots, budget, suffix: (0, 2, True))
-    assert r.status == "failed" and r.reason.startswith("fetch") and steps_mod.calls == []
+    assert r.status == "no-access" and "내려받기" in r.reason and steps_mod.calls == []  # 리뷰 3-7
 
 
 def test_lint_weekly(env, steps_mod):
@@ -460,7 +460,7 @@ def test_null_messenger_ref_not_used(env, steps_mod, tmp_path):
     log_dir = tmp_path / "nm"
     assert env.run(steps=[steps_mod.make("one", add)], messenger=NullMessenger(log_dir)).status == "ran"
     data = json.loads((env.brain / "state" / "reports" / f"{TODAY}.json").read_text())
-    assert data["message_ref"] is None
+    assert data["message_refs"] == []
     ops = [l.split(" ", 2)[1] for l in (log_dir / "messenger.log").read_text().splitlines()]
     assert ops == ["text"]
 
@@ -560,3 +560,94 @@ def test_messenger_build_failure_warns(env, steps_mod, monkeypatch):
     monkeypatch.setattr(routine, "get_messenger", broken)
     assert env.run(steps=[steps_mod.make("one")], messenger=None).status == "ran"
     assert "WARN 메신저를 만들지 못함" in env.log_text() and "slack_sdk" in env.log_text()
+
+
+
+# ---- 리뷰 3 ----
+
+def test_broken_question_file_does_not_drop_new_questions(env, steps_mod):
+    """리뷰 3-2: 질문 파일 하나가 깨져도 오늘의 새 질문은 보낸다."""
+    folder = env.brain / "state" / "questions"
+    folder.mkdir(parents=True)
+    (folder / "demote-20261206-bad1.json").write_text(json.dumps({"qid": "demote-20261206-bad1", "status": "open"}))
+
+    def ask(ctx):
+        ctx.questions.append(_question())
+        return StepResult("ok")
+    assert env.run(steps=[steps_mod.make("one", ask)]).status == "ran"
+    asks = [m for m in env.messages() if m["op"] == "ask"]
+    assert [a["question"]["qid"] for a in asks] == ["demote-20261207-ab12"]
+    assert "WARN 질문 파일을 건너뜀" in env.log_text()
+
+
+def test_new_question_saved_before_ask(env, steps_mod):
+    """리뷰 3-3: 보내기 전에 저장한다. 보내기가 실패하면 다음 실행에서 다시 보낸다."""
+    class Flaky(FileMessenger):
+        fail = True
+
+        def ask(self, q, thread=None):
+            if Flaky.fail:
+                raise MessengerError("끊김")
+            return super().ask(q, thread=thread)
+
+    def ask(ctx):
+        ctx.questions.append(_question())
+        return StepResult("ok")
+    assert env.run(steps=[steps_mod.make("one", ask)], messenger=Flaky(env.out)).status == "ran"
+    data = json.loads((env.brain / "state" / "questions" / "demote-20261207-ab12.json").read_text())
+    assert data["status"] == "open" and data["asked"] == []
+    Flaky.fail = False
+    assert env.run(steps=[steps_mod.make("two")], messenger=Flaky(env.out), force=True).status == "ran"
+    data = json.loads((env.brain / "state" / "questions" / "demote-20261207-ab12.json").read_text())
+    assert data["asked"] == [TODAY] and len([m for m in env.messages() if m["op"] == "ask"]) == 1
+
+
+def test_second_run_keeps_first_message_ref(env, steps_mod):
+    """리뷰 3-4: 같은 날 두 번째 실행이 앞 보고 메시지 ref를 덮어쓰지 않는다."""
+    from sb.report import find_by_message_ref
+
+    def add(title):
+        def f(ctx):
+            ctx.report.add("extract", _applied(title), "r")
+            return StepResult("ok")
+        return f
+    env.run(steps=[steps_mod.make("one", add("A"))])
+    env.run(steps=[steps_mod.make("two", add("B"))], force=True)
+    data = json.loads((env.brain / "state" / "reports" / f"{TODAY}.json").read_text())
+    assert data["message_refs"] == ["file-1", "file-3"]
+    assert find_by_message_ref(env.cfg, "file-1") == TODAY and find_by_message_ref(env.cfg, "file-3") == TODAY
+
+
+def test_fetch_failure_retried_next_kick(env, steps_mod):
+    """리뷰 3-7(매니저 결정): 내려받기 실패·시간 초과는 저장소가 아직 준비되지 않은 것. failed를 남기지 않는다."""
+    for result in [(0, 2, True), (3, 0, False)]:
+        r = env.run(steps=[steps_mod.make("one")], fetch_tree=lambda roots, budget, suffix, res=result: res)
+        assert r.status == "no-access" and "내려받기" in r.reason and steps_mod.calls == []
+        assert local_get(env.cfg, "failed", env.home) is None and not env.lock_exists()
+        assert not (env.brain / "state" / "last-run.json").exists() and env.messages() == []
+        assert not (env.brain / "reports" / f"{TODAY}.md").exists()
+    def boom(roots, budget, suffix):
+        raise OSError("Resource deadlock avoided")
+    assert env.run(steps=[steps_mod.make("one")], fetch_tree=boom).status == "no-access"
+    assert env.run(steps=[steps_mod.make("one")]).status == "ran"
+
+
+def test_old_version_sets_local_mark(env):
+    """리뷰 3-10: old-version이면 로컬 표시를 남겨 hook이 깨우지 않게 한다."""
+    from sb import __version__
+    write_last_run(env.cfg, _lr(date="2026-12-06", ver="9.0.0"))
+    assert env.run().status == "old-version"
+    assert local_get(env.cfg, "old-version", env.home) == f"{TODAY} {__version__}"
+
+
+def test_doctor_does_not_record_probe_state(env):
+    """리뷰 3-9: doctor는 probe 판정 상태를 바꾸지 않는 모드로 본다."""
+    seen = []
+
+    def access(cfg, now, sb_home, record=True):
+        seen.append(record)
+        return Access(True, "업로드됨")
+    from types import SimpleNamespace
+    routine.doctor(env.cfg, NOW, sb_home=env.home, access=access, ping=env.ping,
+                   run=lambda *a, **kw: SimpleNamespace(returncode=0))
+    assert seen == [False]

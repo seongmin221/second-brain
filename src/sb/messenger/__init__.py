@@ -126,20 +126,30 @@ def new_qid(kind: str, now: datetime) -> str:
     return f"{kind}-{now:%Y%m%d}-" + "".join(random.choice(alphabet) for _ in range(4))
 
 
-def save_question(cfg: Config, q: Question, asked_on: str) -> None:
-    """처음이면 open으로 저장하고, 이미 있으면 asked에 날짜만 더한다."""
+def record_question(cfg: Config, q: Question) -> None:
+    """처음이면 open, asked=[]로 저장한다. 이미 있으면 그대로. 보내기 전에 불러 질문을 잃지 않게 한다 (리뷰 3-3)."""
     path = _question_path(cfg, q.qid)
+    if read_json(path) is None:
+        write_json(path, {"v": 1, **question_to_dict(q), "status": "open", "asked": [], "answer": None})
+
+
+def mark_asked(cfg: Config, qid: str, asked_on: str) -> None:
+    """보낸 뒤 asked에 날짜를 더한다."""
+    path = _question_path(cfg, qid)
     data = read_json(path)
-    if data is None:
-        data = {"v": 1, **question_to_dict(q), "status": "open", "asked": [asked_on], "answer": None}
-    elif asked_on not in data.get("asked", []):
-        data["asked"] = list(data.get("asked", [])) + [asked_on]
-    else:
+    if data is None or asked_on in data.get("asked", []):
         return
+    data["asked"] = list(data.get("asked", [])) + [asked_on]
     write_json(path, data)
 
 
-def _load_all(cfg: Config) -> List[dict]:
+def save_question(cfg: Config, q: Question, asked_on: str) -> None:
+    """record_question + mark_asked (보낸 질문을 한 번에 기록)."""
+    record_question(cfg, q)
+    mark_asked(cfg, q.qid, asked_on)
+
+
+def _load_all(cfg: Config, on_error: Optional[Callable[[str], None]] = None) -> List[dict]:
     folder = _questions_dir(cfg)
     if not folder.is_dir():
         return []
@@ -147,15 +157,27 @@ def _load_all(cfg: Config) -> List[dict]:
     for path in sorted(folder.glob("*.json")):
         try:
             data = read_json(path)
-        except StateError:
+        except StateError as e:
+            if on_error is not None:
+                on_error(f"WARN 질문 파일을 건너뜀 ({path.name}): {e}")
             continue
         if data:
             out.append(data)
     return out
 
 
-def open_questions(cfg: Config) -> List[Question]:
-    return [question_from_dict(d) for d in _load_all(cfg) if d.get("status") == "open"]
+def open_questions(cfg: Config, on_error: Optional[Callable[[str], None]] = None) -> List[Question]:
+    """답 없는 질문. 깨진 파일(JSON·필드)은 그 파일만 건너뛰고 on_error에 WARN 한 줄을 넘긴다 (리뷰 3-2)."""
+    out = []
+    for d in _load_all(cfg, on_error):
+        if d.get("status") != "open":
+            continue
+        try:
+            out.append(question_from_dict(d))
+        except (KeyError, TypeError, ValueError) as e:
+            if on_error is not None:
+                on_error(f"WARN 질문 파일을 건너뜀 ({d.get('qid')}): {type(e).__name__}: {e}")
+    return out
 
 
 def load_question(cfg: Config, qid: str) -> Optional[Question]:

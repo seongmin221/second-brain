@@ -79,7 +79,10 @@ class Report:
         self.runs: List[dict] = list(data.get("runs", []))
         self.failures: List[dict] = list(data.get("failures", []))
         self.notes: List[dict] = list(data.get("notes", []))
-        self.message_ref: Optional[str] = data.get("message_ref")
+        # 같은 날 여러 실행의 보고 메시지 ref를 모두 둔다 (리뷰 3-4). 이전 형식 message_ref(문자열)도 읽는다
+        refs = data.get("message_refs")
+        old = data.get("message_ref")
+        self.message_refs: List[str] = [str(r) for r in refs] if isinstance(refs, list) else ([str(old)] if old else [])
         if run_id is not None and not any(r.get("run_id") == run_id for r in self.runs):
             self.runs.append({"run_id": run_id, "device": device, "sb_version": __version__})
 
@@ -120,7 +123,7 @@ class Report:
         write_json(_json_path(self.cfg, self.date), {
             "v": 1, "date": self.date, "purpose": self.cfg.purpose, "runs": self.runs,
             "items": [asdict(i) for i in self.items], "failures": self.failures, "notes": self.notes,
-            "message_ref": self.message_ref})
+            "message_refs": self.message_refs})
 
     def md_path(self) -> Path:
         return self.cfg.brain_root / "reports" / f"{self.date}.md"
@@ -131,8 +134,9 @@ class Report:
         atomic_write_text(path, self.render_markdown())
         return path
 
-    def set_message_ref(self, ref: str) -> None:
-        self.message_ref = ref
+    def add_message_ref(self, ref: str) -> None:
+        if ref not in self.message_refs:
+            self.message_refs.append(ref)
         self._save()
 
     # ---- 글 ----
@@ -220,7 +224,7 @@ def find_by_message_ref(cfg: Config, ref: str) -> Optional[str]:
             data = read_json(path)
         except StateError:
             continue
-        if data and data.get("message_ref") == ref:
+        if data and (ref in (data.get("message_refs") or []) or data.get("message_ref") == ref):
             return str(data.get("date") or path.stem)
     return None
 
