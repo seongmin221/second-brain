@@ -263,3 +263,43 @@ def test_exclusion_only_chunk_when_no_inbox(cfg, excl):
     assert [(i.stage, i.type) for i in ctx.report.items] == [("extract", "observation")]
     assert read_marks(cfg).exclusions_seen == [X.exclusion_key(_exclusion(2))]
     assert X.extract(make_ctx(cfg, run_id="run-2")).message == "새 수집함 없음"
+
+
+# ---- 가짜 claude로 루틴 한 번 (Task 9) ----
+
+def test_routine_runs_extract_with_fake_claude(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from sb import llm
+    from test_routine import Env, TODAY
+    env = Env(tmp_path)
+    fake = Path(__file__).parent / "fake_claude.py"
+    wrapper = tmp_path / "claude"
+    wrapper.write_text(f"#!/bin/sh\nexec '{sys.executable}' '{fake}' \"$@\"\n")
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("SB_CLAUDE_BIN", str(wrapper))
+    monkeypatch.setattr(llm, "RUN_DIR", tmp_path / "sbh" / "run")
+    log, out = tmp_path / "fake-log.json", tmp_path / "out.json"
+    monkeypatch.setenv("FAKE_CLAUDE_LOG", str(log))
+    monkeypatch.setenv("FAKE_CLAUDE_OUT", str(out))
+    out.write_text(json.dumps({"type": "result", "subtype": "success", "is_error": False, "num_turns": 4,
+                               "usage": {}, "total_cost_usd": 0.01, "structured_output": {"ops": [
+                                   {"op": "create", "type": "lesson", "title": "결정은 되돌리기 쉬운 쪽",
+                                    "summary": "s", "body": "본문\n", "meta": {}, "reason": "세션에서",
+                                    "project": None}], "applied": []}}))
+    from extract_util import entry as mk
+    lines = [mk("user", "되돌리기 쉬운 쪽으로 하자", ts=f"{TODAY}T09:00:00+09:00"),
+             mk("note", "끝", ts=f"{TODAY}T09:01:00+09:00", note_kind="end")]
+    write_inbox(env.cfg, "s1", lines)
+    r = env.run(steps=(("extract", "sb.extract:extract"), ("sessions", "sb.extract:close_sessions")))
+    assert r.status == "ran", env.log_text()
+    assert (env.brain / "base" / "결정은 되돌리기 쉬운 쪽.md").exists()
+    assert (env.brain / "archive" / "inbox" / "s1.jsonl").exists() and not (env.brain / "inbox" / "s1.jsonl").exists()
+    report = (env.brain / "reports" / f"{TODAY}.md").read_text()
+    assert "## 단기기억" in report and "[[결정은 되돌리기 쉬운 쪽]] — 세션에서" in report
+    summary = env.messages()[0]["text"]
+    assert "단기기억 1건 (지식 1)" in summary
+    got = json.loads(log.read_text())
+    assert "--json-schema" in got["argv"] and got["argv"][got["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
+    assert "[1.0]" in got["stdin"] and "되돌리기 쉬운 쪽으로 하자" in got["stdin"] and got["env_sb_disable"] == "1"
+    assert "단계 extract: ok 세션 1개, 만듦 1 · 고침 0 · 거부 0" in env.log_text()
