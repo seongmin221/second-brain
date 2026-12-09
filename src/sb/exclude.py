@@ -192,6 +192,9 @@ def exclude_item(cfg: Config, store: NoteStore, report: Report, n: int, reason: 
     if item is None:
         return ItemResult(n, False, "error", f"{n}번은 이 보고에 없음")
     if item.excluded is not None:
+        last = _last_by_item(_read_lines(cfg)).get((report.date, n))
+        if last is not None and last.get("op") == "exclude" and last.get("reply_ts") == reply_ts:
+            return ItemResult(n, True, "excluded", f"{_label(item)} ({item.excluded})")  # 끊긴 같은 답장의 다시 처리
         return ItemResult(n, True, "skip", f"{_label(item)}은 이미 제외됨")
     reason = reason.strip() or NO_REASON
     try:
@@ -214,6 +217,9 @@ def undo_item(cfg: Config, store: NoteStore, report: Report, n: int, *, reply_ts
     if item is None:
         return ItemResult(n, False, "error", f"{n}번은 이 보고에 없음")
     if item.excluded is None:
+        last = _last_by_item(_read_lines(cfg)).get((report.date, n))
+        if last is not None and last.get("op") == "undo" and last.get("reply_ts") == reply_ts:
+            return ItemResult(n, True, "undone", _label(item))  # 끊긴 같은 답장의 다시 처리
         return ItemResult(n, False, "error", f"{_label(item)}은 제외되지 않음")
     row = _last_exclude(cfg, report.date, n)
     version = row.get("undo_version") if row else None
@@ -292,8 +298,7 @@ def _int(v: object) -> Optional[int]:
 
 def interpret(llm: Callable, report: Report, reply_text: str, history: List[dict]) -> Plan:
     """답장을 해석해 검사한 Plan을 돌려준다. LlmError는 그대로 낸다(부르는 쪽이 다음에 다시 본다).
-    없는 번호, 이미 제외된 번호의 제외, 제외되지 않은 번호의 되돌리기, 제외와 되돌리기에 함께 든 번호는
-    그 번호만 rejected로 뺀다."""
+    알아볼 수 없는 요청, 없는 번호, 제외와 되돌리기에 함께 든 번호는 그 번호만 rejected로 뺀다."""
     data = llm(build_prompt(report, reply_text, history), INTERPRET_SCHEMA, **LLM_LIMITS).data
     data = data if isinstance(data, dict) else {}
     rejected: List[str] = []
@@ -317,25 +322,11 @@ def interpret(llm: Callable, report: Report, reply_text: str, history: List[dict
     items = {i.n: i for i in report.items}
     both = {n for n, _ in want_ex} & set(want_undo)
     rejected += [f"{n}번: 제외와 되돌리기를 함께 요청함" for n in sorted(both)]
-    exclude: List[Tuple[int, str]] = []
-    for n, reason in want_ex:
-        if n in both:
-            continue
-        if n not in items:
-            rejected.append(f"{n}번은 이 보고에 없음")
-        elif items[n].excluded is not None:
-            rejected.append(f"{n}번 {items[n].title}은 이미 제외됨")
-        else:
-            exclude.append((n, reason))
-    undo: List[int] = []
-    for n in want_undo:
-        if n in both:
-            continue
-        if n not in items:
-            rejected.append(f"{n}번은 이 보고에 없음")
-        elif items[n].excluded is None:
-            rejected.append(f"{n}번 {items[n].title}은 제외되지 않음")
-        else:
-            undo.append(n)
+    # "이미 제외됨"·"제외되지 않음"처럼 지금 상태에 달린 검사는 여기서 하지 않고 exclude_item·undo_item이 lock 안에서 한다.
+    # 끊긴 답장을 다시 해석할 때 그 답장이 이미 반영한 번호를 거부하지 않게 하려는 것이다.
+    exclude = [(n, reason) for n, reason in want_ex if n not in both and n in items]
+    undo = [n for n in want_undo if n not in both and n in items]
+    rejected += [f"{n}번은 이 보고에 없음" for n in [x for x, _ in want_ex] + want_undo
+                 if n not in both and n not in items]
     unclear = data.get("unclear")
     return Plan(exclude, undo, rejected, "" if unclear is None else str(unclear).strip())

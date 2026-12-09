@@ -271,13 +271,12 @@ def test_interpret_ok(tmp_path):
 
 
 def test_interpret_rejects_bad_numbers(tmp_path):
+    """없는 번호만 해석에서 거부한다. 이미 제외됨·제외되지 않음은 lock 안의 exclude_item·undo_item이 본다."""
     _, report = _report_with(tmp_path, excluded=(2,))
     plan = interpret(FakeLlm({"exclude": [{"n": 99, "reason": ""}, {"n": 2, "reason": ""}, {"n": 1, "reason": "a"}],
-                              "undo": [4], "unclear": ""}), report, "x", [])
-    assert plan.exclude == [(1, "a")] and plan.undo == []
-    assert len(plan.rejected) == 3 and any("99번" in r for r in plan.rejected)
-    assert any("2번" in r and "이미 제외" in r for r in plan.rejected)
-    assert any("4번" in r and "제외되지 않음" in r for r in plan.rejected)
+                              "undo": [4, 98], "unclear": ""}), report, "x", [])
+    assert plan.exclude == [(2, ""), (1, "a")] and plan.undo == [4]
+    assert sorted(plan.rejected) == ["98번은 이 보고에 없음", "99번은 이 보고에 없음"]
 
 
 def test_interpret_dedup_and_conflict(tmp_path):
@@ -285,7 +284,22 @@ def test_interpret_dedup_and_conflict(tmp_path):
     plan = interpret(FakeLlm({"exclude": [{"n": 3, "reason": "a"}, {"n": 3, "reason": "b"}, {"n": 4, "reason": ""}],
                               "undo": [4, 4], "unclear": ""}), report, "x", [])
     assert plan.exclude == [(3, "a")]
-    assert plan.undo == [] and any("4번" in r for r in plan.rejected)
+    assert plan.undo == [] and plan.rejected == ["4번: 제외와 되돌리기를 함께 요청함"]
+
+
+def test_rerun_of_same_reply_counts_as_done(tmp_path):
+    """끊긴 같은 답장을 다시 처리하면, 그 답장이 이미 한 제외·되돌리기는 다시 하지 않고 한 것으로 돌려준다."""
+    cfg, _, _ = make(tmp_path, "create")
+    store, report = fresh(cfg)
+    exclude_item(cfg, store, report, 1, "틀림", reply_ts="r1", device="d", now=LATER)
+    store, report = fresh(cfg)
+    assert exclude_item(cfg, store, report, 1, "틀림", reply_ts="r1", device="d", now=LATER).kind == "excluded"
+    assert exclude_item(cfg, store, report, 1, "틀림", reply_ts="r2", device="d", now=LATER).kind == "skip"
+    undo_item(cfg, store, report, 1, reply_ts="r3", device="d", now=LATER)
+    store, report = fresh(cfg)
+    assert undo_item(cfg, store, report, 1, reply_ts="r3", device="d", now=LATER).kind == "undone"
+    assert undo_item(cfg, store, report, 1, reply_ts="r4", device="d", now=LATER).kind == "error"
+    assert len(lines(cfg)) == 2
 
 
 def test_interpret_bad_shapes(tmp_path):

@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+import sb.bot as bot
+import sb.exclude as exclude
+from fake_slack import BOT_USER, DM, ME, FakeSlack
+from sb.config import Config
+from sb.llm import LlmError
+from sb.lock import BOT_TTL, ROUTINE_TTL, acquire
+from sb.messenger.file import FileMessenger
+from sb.messenger.slack import SlackMessenger
+from sb.notes import CreateOp, NoteStore
+from sb.report import Report, load_items
+from sb.routine import RunContext
+from sb.state import state_dir, write_json
+
+KST = timezone(timedelta(hours=9))
+NOW = datetime(2026, 12, 7, 9, 30, tzinfo=KST)
+LATER = datetime(2026, 12, 7, 20, 0, tzinfo=KST)
+DATE = "2026-12-07"
+RUN = "20261207T093000-mac-mini-seongmin"
+
+
+class Crash(BaseException):
+    """프로세스가 그 자리에서 죽는 것을 흉내 낸다 (except Exception에 잡히지 않음)."""
+
+
+class FakeLlm:
+    """답장 글에 든 번호로 정해진 해석을 돌려준다. data를 바꾸면 그것을 돌려준다."""
+
+    def __init__(self, data=None, error=None):
+        self.data = data
+        self.error = error
+        self.calls = 0
+
+    def __call__(self, prompt, schema, **kw):
+        self.calls += 1
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(data=self.data)
+
+
+EXCLUDE_1_2 = {"exclude": [{"n": 1, "reason": "틀림"}, {"n": 2, "reason": ""}], "undo": [], "unclear": ""}
+
+
+@pytest.fixture
+def world(tmp_path):
+    """brain(보고 1개, 새 노트 항목 2개), 가짜 Slack(보고 메시지와 사용자 답장 하나)."""
+    cfg = Config("personal", "mac-mini-seongmin", tmp_path / "brain",
+                 {"type": "slack", "user": ME, "channel": None})
+    (cfg.brain_root / "state").mkdir(parents=True)
+    store = NoteStore(cfg.brain_root, RUN, NOW)
+    store.scan()
+    report = Report(cfg, DATE, cfg.device, RUN)
+    for i in (1, 2):
+        report.add("extract", store.create(CreateOp("lesson", f"노트{i}", "s", "b\n", {}, "r")), f"이유{i}")
+    report.write()
+    fake = FakeSlack()
+    parent = fake.post(DM, "📒 보고")
+    report.add_message_ref(parent)
+    reply_ts = fake.reply(DM, parent, "1번 제외. 틀림 / 2번 제외")
+    return SimpleNamespace(cfg=cfg, fake=fake, parent=parent, reply_ts=reply_ts, sb_home=tmp_path / "sbhome",
+                           tmp=tmp_path)
+
+
+def reply_of(w, ts=None):
+    ts = ts or w.reply_ts
+    return bot.Reply(DM, w.parent, ts, ME, w.fake.find(DM, ts)["text"])
+
+
+def bot_env(w, llm=None, access=True):
+    return bot.Env(cfg=w.cfg, api=w.fake, holder="bot", llm=llm or FakeLlm(EXCLUDE_1_2), now=lambda: LATER,
+                   log=lambda s: None, device=w.cfg.device, access_ok=lambda: access,
+                   acquire=lambda: acquire(w.cfg, "bot", BOT_TTL, LATER, sleep=lambda s: None, sb_home=w.sb_home))
+
+
+def routine_ctx(w, llm=None, messenger=None, today=DATE, report=None):
+    lock = acquire(w.cfg, "routine", ROUTINE_TTL, LATER, sleep=lambda s: None, sb_home=w.sb_home)
+    store = NoteStore(w.cfg.brain_root, "20261207T200000-mac-mini-seongmin", LATER)
+    store.scan()
+    report = report or Report(w.cfg, today, w.cfg.device, "20261207T200000-mac-mini-seongmin")
+    messenger = messenger or SlackMessenger(w.cfg, api=w.fake)
+    logs = []
+    ctx = RunContext(w.cfg, LATER, today, "20261207T200000-mac-mini-seongmin", store, report, lock, messenger,
+                     llm or FakeLlm(EXCLUDE_1_2), logs.append)
+    return ctx
+
+
+def run_catch_up(w, **kw):
+    ctx = routine_ctx(w, **kw)
+    try:
+        return bot.catch_up(ctx), ctx
+    finally:
+        ctx.lock.release()
+
+
+def note_paths(w):
+    root = w.cfg.brain_root
+    return sorted(p.relative_to(root).as_posix() for top in ("base", "important", "archive")
+                  for p in (root / top).rglob("*.md") if "versions" not in p.parts)
+
+
+def applied_rows(w):
+    p = state_dir(w.cfg) / "slack" / "applied.jsonl"
+    return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+
+def excluded_rows(w):
+    p = exclude.excluded_path(w.cfg)
+    return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
+
+
+def final_state(w):
+    """끊김 비교용: 노트 경로, 보고 제외 표시, excluded.jsonl(op·n), applied 줄 수, 답장 반응."""
+    items = load_items(w.cfg, DATE)
+    return {
+        "notes": note_paths(w),
+        "marks": {n: i.excluded for n, i in items.items()},
+        "excluded": [(r["op"], r["n"], bool(r["undo_version"])) for r in excluded_rows(w)],
+        "applied": [(r["reply_ts"], r["excluded"], r["undone"]) for r in applied_rows(w)],
+        "reactions": w.fake.reactions(DM, w.reply_ts),
+    }
+
+
+# ---- process_reply ----
+
+def test_reply_applied(world):
+    w = world
+    assert bot.process_reply(bot_env(w), reply_of(w)) == "applied"
+    assert note_paths(w) == ["archive/노트1.md", "archive/노트2.md"]
+    assert load_items(w.cfg, DATE)[1].excluded == "틀림" and load_items(w.cfg, DATE)[2].excluded == "이유 없음"
+    [row] = applied_rows(w)
+    assert row["reply_ts"] == w.reply_ts and row["thread_ts"] == w.parent and row["excluded"] == [1, 2]
+    assert row["holder"] == "bot" and row["date"] == DATE
+    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
+    [summary] = w.fake.bot_replies(DM, w.parent)
+    assert summary.startswith("제외함: 1번 노트1 (틀림) · 2번 노트2 (이유 없음)")
+    assert not (state_dir(w.cfg) / "lock").exists()  # 봇 lock을 풀었다
+
+
+def test_reply_already_reacted_bot(world):
+    w = world
+    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")  # 다른 기기의 봇이 먼저
+    llm = FakeLlm(EXCLUDE_1_2)
+    assert bot.process_reply(bot_env(w, llm), reply_of(w)) == "skipped-other"
+    assert llm.calls == 0 and applied_rows(w) == [] and note_paths(w) == ["base/노트1.md", "base/노트2.md"]
+
+
+def test_reply_busy(world):
+    w = world
+    write_json(state_dir(w.cfg) / "lock", {"v": 1, "token": "x", "holder": "routine", "device": "other",
+                                           "expires_at": (LATER + timedelta(hours=1)).isoformat()})
+    assert bot.process_reply(bot_env(w), reply_of(w)) == "skipped-busy"
+    assert w.fake.reactions(DM, w.reply_ts) == {} and applied_rows(w) == []
+    assert note_paths(w) == ["base/노트1.md", "base/노트2.md"]
+
+
+def test_reply_no_access(world):
+    w = world
+    assert bot.process_reply(bot_env(w, access=False), reply_of(w)) == "skipped-access"
+    assert w.fake.reactions(DM, w.reply_ts) == {} and applied_rows(w) == []
+
+
+def test_reply_llm_error(world):
+    w = world
+    assert bot.process_reply(bot_env(w, FakeLlm(error=LlmError("시간 초과"))), reply_of(w)) == "llm-failed"
+    assert w.fake.reactions(DM, w.reply_ts) == {} and applied_rows(w) == []
+    assert bot.process_reply(bot_env(w), reply_of(w)) == "applied"
+
+
+def test_reply_not_report_thread(world):
+    w = world
+    other = w.fake.post(DM, "다른 글")
+    ts = w.fake.reply(DM, other, "1번 제외")
+    r = bot.Reply(DM, other, ts, ME, "1번 제외")
+    assert bot.process_reply(bot_env(w), r) == "skipped-other"
+    assert w.fake.reactions(DM, ts) == {} and applied_rows(w) == []
+
+
+def test_reply_nothing_to_do(world):
+    w = world
+    llm = FakeLlm({"exclude": [], "undo": [], "unclear": "고맙다는 말"})
+    assert bot.process_reply(bot_env(w, llm), reply_of(w)) == "applied"
+    [summary] = w.fake.bot_replies(DM, w.parent)
+    assert summary == "제외할 번호를 찾지 못함: 고맙다는 말"
+    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]} and len(applied_rows(w)) == 1
+
+
+def test_reply_rejected_numbers_in_summary(world):
+    w = world
+    llm = FakeLlm({"exclude": [{"n": 1, "reason": ""}, {"n": 9, "reason": ""}], "undo": [], "unclear": ""})
+    bot.process_reply(bot_env(w, llm), reply_of(w))
+    [summary] = w.fake.bot_replies(DM, w.parent)
+    assert "제외함: 1번 노트1" in summary and "못 함: 9번은 이 보고에 없음" in summary
+
+
+def test_undo_without_number_uses_history(world):
+    """번호 없는 "되돌려"는 LLM이 스레드 기록으로 번호를 푼다(결정 Q4). 기록이 프롬프트에 들어간다."""
+    w = world
+    bot.process_reply(bot_env(w), reply_of(w))
+    ts = w.fake.reply(DM, w.parent, "되돌려")
+    seen = {}
+
+    def llm(prompt, schema, **kw):
+        seen["prompt"] = prompt
+        return SimpleNamespace(data={"exclude": [], "undo": [1, 2], "unclear": ""})
+    assert bot.process_reply(bot_env(w, llm), reply_of(w, ts)) == "applied"
+    assert f"답장 {w.reply_ts}: 제외 1, 2" in seen["prompt"]
+    assert note_paths(w) == ["base/노트1.md", "base/노트2.md"]
+    assert w.fake.bot_replies(DM, w.parent)[-1].startswith("되돌림: 1번 노트1 · 2번 노트2")
+
+
+# ---- 끊겨도 다시 돌리면 같은 결과 ----
+
+def _crash_after_calls(target, attr, n=1):
+    """target.attr를 감싸 n번째 부름이 끝난 뒤 Crash."""
+    orig = getattr(target, attr)
+    count = {"n": 0}
+
+    def wrapped(*a, **kw):
+        result = orig(*a, **kw)
+        count["n"] += 1
+        if count["n"] == n:
+            raise Crash(attr)
+        return result
+    return orig, wrapped
+
+
+@pytest.mark.parametrize("point", ["after_eyes", "after_note_op", "after_excluded_jsonl", "after_mark",
+                                   "after_item_1_of_2", "after_applied", "after_check"])
+def test_interrupted_then_rerun_same_result(point, world, tmp_path, monkeypatch):
+    w = world
+    # 끊기지 않고 한 번 돈 결과 (다른 brain에서)
+    import shutil
+    clean = SimpleNamespace(**vars(w))
+    clean_root = tmp_path / "clean"
+    shutil.copytree(str(w.cfg.brain_root), str(clean_root / "brain"))
+    clean.cfg = Config("personal", "mac-mini-seongmin", clean_root / "brain", w.cfg.messenger)
+    clean.fake = FakeSlack()
+    clean.fake.messages = json.loads(json.dumps(w.fake.messages))
+    clean.fake._ts = w.fake._ts
+    clean.sb_home = clean_root / "sbhome"
+    bot.process_reply(bot_env(clean), reply_of(clean))
+    expected = final_state(clean)
+
+    llm = FakeLlm(EXCLUDE_1_2)
+    if point == "after_eyes":
+        llm.error = Crash("after_eyes")
+    elif point == "after_note_op":
+        _, wrapped = _crash_after_calls(exclude.NoteStore, "archive")
+        monkeypatch.setattr(exclude.NoteStore, "archive", wrapped)
+    elif point == "after_excluded_jsonl":
+        _, wrapped = _crash_after_calls(exclude, "append_jsonl")
+        monkeypatch.setattr(exclude, "append_jsonl", wrapped)
+    elif point == "after_mark":
+        _, wrapped = _crash_after_calls(Report, "write")
+        monkeypatch.setattr(Report, "write", wrapped)
+    elif point == "after_item_1_of_2":
+        _, wrapped = _crash_after_calls(bot, "exclude_item")
+        monkeypatch.setattr(bot, "exclude_item", wrapped)
+    elif point == "after_applied":
+        w.fake.hooks["reactions.add"] = lambda p: (_ for _ in ()).throw(Crash(point)) \
+            if p["name"] == "white_check_mark" else None
+    elif point == "after_check":
+        w.fake.hooks["chat.postMessage"] = lambda p: (_ for _ in ()).throw(Crash(point))
+    with pytest.raises(Crash):
+        bot.process_reply(bot_env(w, llm), reply_of(w))
+    monkeypatch.undo()
+    w.fake.hooks.clear()
+
+    result, _ = run_catch_up(w)  # 다음 루틴의 Slack 응답 점검이 마저 처리한다
+    assert final_state(w) == expected
+    summaries = w.fake.bot_replies(DM, w.parent)
+    assert len(summaries) == (0 if point == "after_check" else 1)  # ✅ 뒤 되짚는 답 하나를 잃는 것은 감수
+    if point == "after_check":
+        assert result.counts["applied"] == 0
+    else:
+        assert result.counts["applied"] == 1
+
+
+def test_two_bots_one_applies(world):
+    w = world
+    assert bot.process_reply(bot_env(w), reply_of(w)) == "applied"
+    assert bot.process_reply(bot_env(w), reply_of(w)) in ("skipped-other", "repaired")
+    assert len(applied_rows(w)) == 1 and len(excluded_rows(w)) == 2
+    assert len(w.fake.bot_replies(DM, w.parent)) == 1  # ✅가 이미 있으면 되짚는 답을 다시 하지 않는다
+
+
+def test_two_bots_race_same_eyes(world):
+    """두 번째 봇이 👀를 달 때 첫 번째가 아직 👀를 쥐고 있음 → 두 번째는 손을 뗀다."""
+    w = world
+    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    assert bot.process_reply(bot_env(w), reply_of(w)) == "skipped-other"
+
+
+def test_bot_and_routine_overlap(world):
+    """봇이 👀만 단 채 죽음 → 루틴 catch_up이 처리, 반영 1번."""
+    w = world
+    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    result, _ = run_catch_up(w)
+    assert result.counts["applied"] == 1 and len(applied_rows(w)) == 1 and applied_rows(w)[0]["holder"] == "routine"
+    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
+
+
+# ---- catch_up ----
+
+def test_catch_up_skips_checked(world):
+    w = world
+    bot.process_reply(bot_env(w), reply_of(w))  # 이미 ✅
+    w.fake.reply(DM, w.parent, "1번 제외", user="UOTHER")
+    w.fake.reply(DM, w.parent, "1번 제외", subtype="message_changed")
+    w.fake.post(DM, "봇 글", thread_ts=w.parent)
+    llm = FakeLlm(EXCLUDE_1_2)
+    result, _ = run_catch_up(w, llm=llm)
+    assert llm.calls == 0 and result.counts == {"applied": 0, "deferred": 0}
+
+
+def test_pending_replies_filter():
+    msgs = [
+        {"ts": "1", "user": ME, "text": "보고", "thread_ts": "1"},  # 부모
+        {"ts": "2", "user": ME, "text": "a", "thread_ts": "1"},
+        {"ts": "3", "user": "UOTHER", "text": "b", "thread_ts": "1"},
+        {"ts": "4", "user": ME, "text": "c", "thread_ts": "1", "subtype": "message_changed"},
+        {"ts": "5", "user": ME, "text": "d", "thread_ts": "1", "bot_id": "B1"},
+        {"ts": "6", "user": ME, "text": "e", "thread_ts": "1",
+         "reactions": [{"name": "white_check_mark", "users": [BOT_USER]}]},
+        {"ts": "7", "user": ME, "text": "f", "thread_ts": "1",
+         "reactions": [{"name": "white_check_mark", "users": [ME]}, {"name": "eyes", "users": [BOT_USER]}]},
+    ]
+    assert [r.ts for r in bot.pending_replies(msgs, DM, ME, BOT_USER)] == ["2", "7"]
+
+
+def test_catch_up_days_window(world):
+    w = world
+    old = "2026-11-20"
+    data = json.loads((state_dir(w.cfg) / "reports" / f"{DATE}.json").read_text(encoding="utf-8"))
+    data["date"] = old
+    write_json(state_dir(w.cfg) / "reports" / f"{old}.json", data)
+    (state_dir(w.cfg) / "reports" / f"{DATE}.json").unlink()
+    llm = FakeLlm(EXCLUDE_1_2)
+    result, _ = run_catch_up(w, llm=llm)
+    assert llm.calls == 0 and "conversations.replies" not in w.fake.methods()
+
+
+def test_catch_up_today_uses_ctx_report(world):
+    """오늘 보고 항목 제외 → ctx.report 항목에 표시, 루틴 끝 write 뒤에도 남는다."""
+    w = world
+    ctx_report = Report(w.cfg, DATE, w.cfg.device, "20261207T200000-mac-mini-seongmin")
+    result, ctx = run_catch_up(w, report=ctx_report)
+    assert result.counts["applied"] == 1
+    assert ctx_report.items[0].excluded == "틀림"
+    ctx_report.write()  # 루틴 끝의 보고 노트 쓰기
+    assert load_items(w.cfg, DATE)[1].excluded == "틀림"
+
+
+def test_catch_up_not_slack(world):
+    w = world
+    result, _ = run_catch_up(w, messenger=FileMessenger(w.tmp / "out"))
+    assert result.status == "skipped"
+
+
+def test_catch_up_slack_error_continues(world):
+    w = world
+    # 다른 날 보고 하나 더: 그 스레드 읽기가 실패해도 오늘 보고는 처리한다
+    other = "2026-12-06"
+    parent2 = w.fake.post(DM, "📒 어제 보고")
+    write_json(state_dir(w.cfg) / "reports" / f"{other}.json",
+               {"v": 1, "date": other, "purpose": "personal", "runs": [], "items": [], "failures": [], "notes": [],
+                "message_refs": [parent2]})
+    w.fake.fail_next("conversations.replies", "ratelimited")
+    result, ctx = run_catch_up(w)
+    assert result.status == "ok" and result.counts["applied"] == 1
+
+
+def test_catch_up_skips_file_refs(world):
+    w = world
+    path = state_dir(w.cfg) / "reports" / f"{DATE}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["message_refs"] = ["file:F1", ""] + data["message_refs"]
+    write_json(path, data)
+    result, _ = run_catch_up(w)
+    assert result.counts["applied"] == 1
+    assert all(c[1].get("ts") == w.parent for c in w.fake.calls if c[0] == "conversations.replies")

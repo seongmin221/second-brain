@@ -237,8 +237,9 @@ def test_today_report_object_kept(brain)        # 넘긴 Report 객체의 항목
     - 이 스레드에서 앞서 반영한 것(`applied.jsonl`의 같은 `thread_ts` 줄의 `excluded`·`undone`). "되돌려"처럼 번호 없는 답을 풀기 위해서다.
     - 사용자 답장 글
   - `interpret(llm, report, reply_text, history) -> Plan`: 검사한다.
-    - 없는 번호, 이미 제외된 번호의 exclude, 제외되지 않은 번호의 undo, 같은 번호가 exclude와 undo에 둘 다 → 그 번호만 `rejected`에 문구로 넣는다.
+    - 알아볼 수 없는 요청, 없는 번호, 같은 번호가 exclude와 undo에 둘 다 → 그 번호만 `rejected`에 문구로 넣는다.
     - 같은 번호 중복은 하나로 합친다.
+    - **구현 중 바뀜:** "이미 제외됨"·"제외되지 않음"처럼 지금 상태에 달린 검사는 `interpret`가 아니라 lock 안의 `exclude_item`·`undo_item`이 한다. 끊긴 답장을 다시 해석하면 그 답장이 이미 반영한 번호가 "이미 제외됨"으로 거부돼, 한 번에 돈 것과 결과(`applied.jsonl`·되짚는 답)가 달라지기 때문이다. 같은 답장(`reply_ts`)이 한 제외·되돌리기는 다시 처리할 때 "한 것"으로 돌려준다.
   - 프롬프트는 "판단만, 파일을 읽을 필요 없음, 번호는 보고 목록에 있는 것만"을 적는다. 도구 호출이 필요 없으므로 `max_turns=3`.
 
 - [ ] **Step 1: 실패하는 테스트 작성** (가짜 llm: 정해진 `data`를 돌려주고 받은 prompt를 남김)
@@ -246,7 +247,8 @@ def test_today_report_object_kept(brain)        # 넘긴 Report 객체의 항목
 ```python
 def test_prompt_has_items_history_reply()     # 항목 줄, 앞서 제외한 번호, 답장 글이 prompt에 있음
 def test_interpret_ok()                       # {"exclude":[{"n":3,"reason":"틀림"},{"n":5,"reason":""}],"undo":[],...} → Plan
-def test_interpret_rejects_bad_numbers()      # 99, 이미 제외된 2의 exclude, 제외 안 된 4의 undo → rejected 3줄, 나머지 유지
+def test_interpret_rejects_bad_numbers()      # 없는 번호(99, undo 98) → rejected 2줄, 나머지 유지
+def test_rerun_of_same_reply_counts_as_done() # 같은 reply_ts의 다시 처리 → excluded/undone, 다른 답장 → skip/error
 def test_interpret_dedup_and_conflict()       # exclude [3,3] → 1개; exclude 3 + undo 3 → 둘 다 rejected
 def test_interpret_passes_limits()            # llm이 model="sonnet", max_turns=3, timeout=180으로 불림
 ```
