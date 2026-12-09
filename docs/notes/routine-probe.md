@@ -123,6 +123,39 @@ function run(argv) {
 - 실행 파일은 exec로 자식이 되지 않고 부모로 남아야 한다. exec하면 첫 프로그램이 다시 python이 된다.
 - 빌드할 때마다 서명(cdhash)이 바뀌므로, `sb install`은 소스가 바뀔 때만 다시 빌드한다(`sb-launcher.sha256`).
 
+## 7. 다른 기기 체크리스트 (Task 12 Step 6)
+
+Mac mini · seongmin(개인용)은 2026-12-09에 마쳤다. 남은 기기는 다음과 같다.
+- MacBook Air · user, MacBook Air · seongmin(개인용)
+- Mac mini · user, MacBook Pro(회사용)
+
+기기마다 다음을 한다.
+
+1. **준비.** `cc --version`이 되는지 본다. 안 되면 `xcode-select --install`을 실행한다.
+   - `sb-launcher` 빌드에 필요하다. 없으면 설치기가 LaunchAgent를 올리지 않고 안내한다.
+2. **설치.** `scripts/install-app.sh -- --purpose <personal|work> --device <기기 이름> --brain-root "<경로>"`
+   - 출력에 `launchd 실행 파일 만듦`과 `LaunchAgent 등록` 줄이 있어야 한다.
+   - `봇 의존성` 경고가 나오면 그 기기에서 PyPI에 닿지 않는 것이다. 회사 기기에서 특히 본다.
+3. **launchd 확인.** `sb routine doctor --launchd`
+   - 처음에는 `launchd claude -p … 권한 확인 창` 시간 초과가 나는 것이 정상이다. 화면의 "sb-launcher … 데스크탑 폴더" 창을 **허용**한 뒤 다시 돌린다.
+   - 모든 줄이 `OK`여야 한다. 처음 설치라면 접근 판정만 `앞 probe 없음`일 수 있다.
+   - `brain 읽기: PermissionError`(거부)이면 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에 `~/.second-brain/bin/sb-launcher`를 더한다. 이 계정이 관리자가 아니면 관리자 계정 암호가 필요하다.
+   - 회사 관리 기기에서 권한 창이 뜨지 않고 막히면 그 상태를 적는다. 관리 정책(MDM)이 막는 것일 수 있다.
+4. **깨우기 확인.** 평소처럼 Claude Code를 쓴다. 5분 넘는 간격으로 대화를 마치면 probe가 바뀌어 쓰이고, 업로드가 확인된 뒤 루틴이 돈다.
+   - `~/.second-brain/logs/routine-<날짜>.log`에 `접근 판정: ok` → `ping: ok` → `결과: ran`이 남아야 한다.
+   - 업로드에 걸린 시간(첫 probe를 쓴 시각부터 `접근 판정: ok`까지)을 아래 표에 적는다. 3시간 알림 기준을 정하는 데 쓴다.
+5. **회사용 기기만.**
+   - Task 1 Step 5: brain 파일 몇 개에서 JXA와 `fileproviderctl evaluate`의 `isUploaded`가 같은지 본다(4절 스크립트).
+   - WORKS 로그아웃 상태에서 쓴 probe는 올라가지 않으므로 `doctor`의 접근 판정이 `ok`가 아니어야 한다.
+
+| 기기 | 설치 | 권한 창 허용 | doctor --launchd | 업로드 시간 | 비고 |
+| --- | --- | --- | --- | --- | --- |
+| Mac mini · seongmin | 2026-12-09 | 데스크탑 | 모두 OK | 첫 probe 16:44 → 17:40 이전 확인 | 첫 실행은 권한 창 대기로 실패 |
+| MacBook Air · user | | | | | |
+| MacBook Air · seongmin | | | | | |
+| Mac mini · user | | | | | |
+| MacBook Pro (회사) | | | | | |
+
 ## 테스트 환경 메모
 
 `/usr/bin/python3`에 pytest가 없고 이 기기에 `uv`도 없어, worktree 안 `.venv`(gitignore)를
