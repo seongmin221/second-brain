@@ -45,22 +45,31 @@ def _log_error(log_dir: Path, now: datetime, event: str, exc: BaseException) -> 
         pass
 
 
+def _cwd(payload: dict) -> str:
+    """hook 입력의 작업 폴더. 글이 아니면(없음·null·숫자 등) 없는 것으로 본다. hook 입력 값의 타입을 믿지 않고
+    cwd를 쓰는 곳(끄기 판정·수집 항목·project·SessionStart)은 모두 이것을 거친다 (2a 리뷰 1-6)."""
+    cwd = payload.get("cwd")
+    return cwd if isinstance(cwd, str) else ""
+
+
 def _project(cwd: str) -> Optional[str]:
     """그 기기에서 계산한 프로젝트 이름. 추출하는 다른 기기는 이 작업 폴더를 볼 수 없어 같은 이름을 계산할 수 없다
-    (2a 결정 2). 작업 일지 경로(SessionStart)와 같은 함수다. 못 정하면 None(키를 두지 않음)."""
+    (2a 결정 2). 작업 일지 경로(SessionStart)와 같은 함수다. project는 덧붙이는 값이라, 계산이 어떤 이유로
+    실패해도 project만 비우고 수집 줄은 남긴다 (2a 리뷰 1-6)."""
     if not cwd:
         return None
     try:
         return project_name(Path(cwd))
-    except (OSError, ValueError):
+    except Exception:
         return None
 
 
 def _entry(cfg: Config, payload: dict, kind: str, now: datetime, **fields) -> dict:
-    project = _project(payload.get("cwd", ""))
+    cwd = _cwd(payload)
+    project = _project(cwd)
     if project is not None:
         fields["project"] = project
-    return make_entry(cfg, kind, payload.get("session_id"), payload.get("cwd", ""), now,
+    return make_entry(cfg, kind, payload.get("session_id"), cwd, now,
                       transcript_path=payload.get("transcript_path"), **fields)
 
 
@@ -169,7 +178,7 @@ def _session_start(stdin_text: str, env: Mapping[str, str], now: datetime,
         payload = json.loads(stdin_text)
         if not isinstance(payload, dict):
             raise ValueError("hook 입력이 JSON 객체가 아님")
-        cwd = payload.get("cwd") or ""
+        cwd = _cwd(payload)
         cfg_error = None
         try:
             cfg = load_config(config_path)
@@ -223,7 +232,7 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
             return ""
         if event == "post-tool-use" and payload.get("tool_name") not in _TOOL_COLLECTORS:
             return ""  # 기록하지 않는 도구는 저장소를 확인하지 않는다 (멈춘 마운트에서 도구마다 기다리지 않게)
-        if collection_disabled(env, payload.get("cwd", "")):
+        if collection_disabled(env, _cwd(payload)):
             return ""
         try:
             cfg = load_config(config_path)

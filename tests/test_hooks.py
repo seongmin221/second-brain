@@ -558,3 +558,34 @@ def test_entry_has_project(cfg_path, brain, log_dir, tmp_path, layout, cwd, expe
     e = read_lines(inbox(brain))[0]
     assert e.get("project") == expected
     assert ("project" in e) == (expected is not None)
+
+
+# --- 리뷰 1-6 불변식: cwd 값이 무엇이든 수집 줄은 남고, project 계산 실패는 project만 비운다 ---
+
+@pytest.mark.parametrize("cwd,stored,has_project", [
+    (None, "", False), (123, "", False), (["x"], "", False), ({"a": 1}, "", False), (True, "", False),
+    ("", "", False), ("/없는/폴더/proj", "/없는/폴더/proj", True), ("a\x00b", "a\x00b", None),
+])
+@pytest.mark.parametrize("event,payload", [
+    ("user-prompt", {"prompt": "안녕"}),
+    ("stop", {"last_assistant_message": "답"}),
+])
+def test_entry_kept_for_any_cwd(cfg_path, brain, log_dir, cwd, stored, has_project, event, payload):
+    base = load_fixture("user_prompt_submit") if event == "user-prompt" else load_fixture("stop")
+    full = {**base, **payload, "cwd": cwd}
+    run_hook(event, json.dumps(full), {}, NOW, cfg_path, log_dir)
+    lines = read_lines(inbox(brain, full["session_id"]))
+    assert len(lines) == 1 and lines[0]["cwd"] == stored, errors(log_dir)
+    if has_project is not None:
+        assert ("project" in lines[0]) is has_project
+
+
+def test_project_failure_only_drops_project(cfg_path, brain, log_dir, monkeypatch):
+    import sb.hooks
+
+    def boom(path):
+        raise RuntimeError("예상 못 한 실패")
+    monkeypatch.setattr(sb.hooks, "project_name", boom)
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt="안녕")), {}, NOW, cfg_path, log_dir)
+    e = read_lines(inbox(brain))[0]
+    assert e["text"] == "안녕" and "project" not in e and errors(log_dir) == []
