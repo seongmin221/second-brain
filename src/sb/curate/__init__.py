@@ -25,7 +25,8 @@ def promote(ctx: RunContext) -> StepResult:
 
 def rebuild_indexes(ctx: RunContext) -> StepResult:
     """인덱스와 뷰 재생성 (D23, D24, D34)."""
-    return StepResult("skipped", "아직 없음")
+    from sb.curate.indexes import rebuild_indexes as run
+    return run(ctx)
 
 
 def lint(ctx: RunContext) -> StepResult:
