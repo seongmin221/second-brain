@@ -222,3 +222,83 @@ def test_find_version_latest(tmp_path):
 def test_module_has_no_slack_sdk():
     import sb.exclude  # noqa: F401
     assert not any(name == "slack_sdk" or name.startswith("slack_sdk.") for name in sys.modules)
+
+
+# ---- Task 3: 해석 ----
+
+from types import SimpleNamespace  # noqa: E402
+
+from sb.exclude import INTERPRET_SCHEMA, Plan, build_prompt, interpret  # noqa: E402
+
+
+class FakeLlm:
+    def __init__(self, data):
+        self.data = data
+        self.calls = []
+
+    def __call__(self, prompt, schema, **kw):
+        self.calls.append((prompt, schema, kw))
+        return SimpleNamespace(data=self.data)
+
+
+def _report_with(tmp_path, count=5, excluded=()):
+    cfg = _cfg(tmp_path)
+    (cfg.brain_root / "state").mkdir(parents=True)
+    store = NoteStore(cfg.brain_root, RUN, NOW)
+    store.scan()
+    report = Report(cfg, DATE, cfg.device, RUN)
+    for i in range(count):
+        report.add("extract", store.create(CreateOp("lesson", f"노트{i + 1}", "s", "b\n", {}, "r")), f"이유{i + 1}")
+    report.finalize()
+    for n in excluded:
+        report.items[n - 1].excluded = "앞서"
+    return cfg, report
+
+
+def test_prompt_has_items_history_reply(tmp_path):
+    _, report = _report_with(tmp_path, excluded=(2,))
+    p = build_prompt(report, "3번 제외. 틀렸어", [{"reply_ts": "1.1", "excluded": [2], "undone": []}])
+    assert "1. [extract/create] 노트1 — 이유1" in p and "2. [extract/create] 노트2 — 이유2 (제외됨: 앞서)" in p
+    assert "제외 2" in p and "3번 제외. 틀렸어" in p and DATE in p and "<<" not in p
+    assert "(없음)" in build_prompt(report, "x", [])
+
+
+def test_interpret_ok(tmp_path):
+    _, report = _report_with(tmp_path)
+    plan = interpret(FakeLlm({"exclude": [{"n": 3, "reason": "틀림"}, {"n": 5, "reason": ""}], "undo": [],
+                              "unclear": ""}), report, "3번 제외. 틀림 / 5번 제외", [])
+    assert plan == Plan([(3, "틀림"), (5, "")], [], [], "")
+
+
+def test_interpret_rejects_bad_numbers(tmp_path):
+    _, report = _report_with(tmp_path, excluded=(2,))
+    plan = interpret(FakeLlm({"exclude": [{"n": 99, "reason": ""}, {"n": 2, "reason": ""}, {"n": 1, "reason": "a"}],
+                              "undo": [4], "unclear": ""}), report, "x", [])
+    assert plan.exclude == [(1, "a")] and plan.undo == []
+    assert len(plan.rejected) == 3 and any("99번" in r for r in plan.rejected)
+    assert any("2번" in r and "이미 제외" in r for r in plan.rejected)
+    assert any("4번" in r and "제외되지 않음" in r for r in plan.rejected)
+
+
+def test_interpret_dedup_and_conflict(tmp_path):
+    _, report = _report_with(tmp_path, excluded=(4,))
+    plan = interpret(FakeLlm({"exclude": [{"n": 3, "reason": "a"}, {"n": 3, "reason": "b"}, {"n": 4, "reason": ""}],
+                              "undo": [4, 4], "unclear": ""}), report, "x", [])
+    assert plan.exclude == [(3, "a")]
+    assert plan.undo == [] and any("4번" in r for r in plan.rejected)
+
+
+def test_interpret_bad_shapes(tmp_path):
+    _, report = _report_with(tmp_path)
+    plan = interpret(FakeLlm({"exclude": [{"n": "3"}, "x", {"n": True, "reason": ""}], "undo": ["a"],
+                              "unclear": 5}), report, "x", [])
+    assert plan.exclude == [] and plan.undo == [] and plan.unclear == "5" and len(plan.rejected) == 4
+
+
+def test_interpret_passes_limits(tmp_path):
+    _, report = _report_with(tmp_path)
+    llm = FakeLlm({"exclude": [], "undo": [], "unclear": "질문임"})
+    plan = interpret(llm, report, "고마워", [])
+    assert plan.unclear == "질문임"
+    prompt, schema, kw = llm.calls[0]
+    assert schema == INTERPRET_SCHEMA and kw == {"model": "sonnet", "max_turns": 3, "timeout": 180}

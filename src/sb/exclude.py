@@ -24,7 +24,7 @@ import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from sb.config import Config
 from sb.fsio import append_jsonl
@@ -231,3 +231,111 @@ def undo_item(cfg: Config, store: NoteStore, report: Report, n: int, *, reply_ts
     item.excluded = None
     report.write()
     return ItemResult(n, True, "undone", _label(item))
+
+
+# ---- 제외 답장 해석 (D80: LLM은 판단만, JSON으로) ----
+
+PROMPT_PATH = Path(__file__).parent / "prompts" / "exclude.md"
+LLM_LIMITS = {"model": "sonnet", "max_turns": 3, "timeout": 180}
+INTERPRET_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "exclude": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"n": {"type": "integer"}, "reason": {"type": "string"}},
+            "required": ["n", "reason"]}},
+        "undo": {"type": "array", "items": {"type": "integer"}},
+        "unclear": {"type": "string"},
+    },
+    "required": ["exclude", "undo", "unclear"],
+}
+
+
+@dataclass
+class Plan:
+    exclude: List[Tuple[int, str]]
+    undo: List[int]
+    rejected: List[str]  # 거부한 요청마다 되짚는 한 줄
+    unclear: str
+
+    def empty(self) -> bool:
+        return not self.exclude and not self.undo
+
+
+def _item_line(item: ReportItem) -> str:
+    line = f"{item.n}. [{item.stage}/{item.action}] {item.title} — {item.reason}"
+    if item.excluded is not None:
+        line += f" (제외됨: {item.excluded})"
+    return line
+
+
+def _history_line(row: dict) -> str:
+    parts = []
+    if row.get("excluded"):
+        parts.append("제외 " + ", ".join(str(n) for n in row["excluded"]))
+    if row.get("undone"):
+        parts.append("되돌림 " + ", ".join(str(n) for n in row["undone"]))
+    return f"- 답장 {row.get('reply_ts')}: {' / '.join(parts) if parts else '반영한 것 없음'}"
+
+
+def build_prompt(report: Report, reply_text: str, history: List[dict]) -> str:
+    template = PROMPT_PATH.read_text(encoding="utf-8")
+    items = "\n".join(_item_line(i) for i in sorted(report.items, key=lambda i: i.n)) or "(없음)"
+    hist = "\n".join(_history_line(r) for r in history) or "(없음)"
+    return (template.replace("<<DATE>>", report.date).replace("<<ITEMS>>", items)
+            .replace("<<HISTORY>>", hist).replace("<<REPLY>>", reply_text))
+
+
+def _int(v: object) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def interpret(llm: Callable, report: Report, reply_text: str, history: List[dict]) -> Plan:
+    """답장을 해석해 검사한 Plan을 돌려준다. LlmError는 그대로 낸다(부르는 쪽이 다음에 다시 본다).
+    없는 번호, 이미 제외된 번호의 제외, 제외되지 않은 번호의 되돌리기, 제외와 되돌리기에 함께 든 번호는
+    그 번호만 rejected로 뺀다."""
+    data = llm(build_prompt(report, reply_text, history), INTERPRET_SCHEMA, **LLM_LIMITS).data
+    data = data if isinstance(data, dict) else {}
+    rejected: List[str] = []
+    want_ex: List[Tuple[int, str]] = []
+    for e in data.get("exclude") or []:
+        n = _int(e.get("n")) if isinstance(e, dict) else None
+        reason = e.get("reason") if isinstance(e, dict) else None
+        if n is None or not isinstance(reason, str):
+            rejected.append(f"알아볼 수 없는 제외 요청: {json.dumps(e, ensure_ascii=False)}")
+            continue
+        if n not in [x for x, _ in want_ex]:
+            want_ex.append((n, reason.strip()))
+    want_undo: List[int] = []
+    for u in data.get("undo") or []:
+        n = _int(u)
+        if n is None:
+            rejected.append(f"알아볼 수 없는 되돌리기 요청: {json.dumps(u, ensure_ascii=False)}")
+            continue
+        if n not in want_undo:
+            want_undo.append(n)
+    items = {i.n: i for i in report.items}
+    both = {n for n, _ in want_ex} & set(want_undo)
+    rejected += [f"{n}번: 제외와 되돌리기를 함께 요청함" for n in sorted(both)]
+    exclude: List[Tuple[int, str]] = []
+    for n, reason in want_ex:
+        if n in both:
+            continue
+        if n not in items:
+            rejected.append(f"{n}번은 이 보고에 없음")
+        elif items[n].excluded is not None:
+            rejected.append(f"{n}번 {items[n].title}은 이미 제외됨")
+        else:
+            exclude.append((n, reason))
+    undo: List[int] = []
+    for n in want_undo:
+        if n in both:
+            continue
+        if n not in items:
+            rejected.append(f"{n}번은 이 보고에 없음")
+        elif items[n].excluded is None:
+            rejected.append(f"{n}번 {items[n].title}은 제외되지 않음")
+        else:
+            undo.append(n)
+    unclear = data.get("unclear")
+    return Plan(exclude, undo, rejected, "" if unclear is None else str(unclear).strip())
