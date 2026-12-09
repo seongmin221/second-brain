@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from types import ModuleType
 
@@ -359,9 +360,11 @@ def test_launchd_ping(tmp_path, monkeypatch):
                 f.write("OK claude -p: '# 장기기억' (3 turns, $0.01)\n")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     cfg = Config("personal", "d", tmp_path / "brain", None)
-    line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None)
+    launcher = _fake_launcher(tmp_path)
+    line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None, home=tmp_path)
     assert line == "OK launchd claude -p: '# 장기기억' (3 turns, $0.01)"
-    assert calls[0][:4] == ["launchctl", "submit", "-l", "dev.second-brain.personal.doctor"]
+    assert calls[0][:5] == ["launchctl", "submit", "-l", "dev.second-brain.personal.doctor", "--"]
+    assert calls[0][5] == str(launcher)  # LaunchAgent와 같은 길로 띄운다 (D91)
     assert "SB_DISABLE_HOOKS=1" in calls[0] and calls[-1] == ["launchctl", "remove", "dev.second-brain.personal.doctor"]
 
 
@@ -375,8 +378,85 @@ def test_launchd_ping_timeout(tmp_path, monkeypatch):
     def fake_run(argv, **kw):
         calls.append(argv)
         return SimpleNamespace(returncode=0, stdout="", stderr="")
-    line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None, monotonic=lambda: next(clock))
-    assert line.startswith("FAIL launchd") and calls[-1][1] == "remove"
+    _fake_launcher(tmp_path)
+    line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None, monotonic=lambda: next(clock),
+                                 home=tmp_path)
+    assert line.startswith("FAIL launchd") and calls[-1][1] == "remove" and "권한 확인 창" in line
+
+
+def test_launchd_ping_hung_claude_mentions_permission_dialog(tmp_path, monkeypatch):
+    """launchd 아래 claude -p 시간 초과는 대개 떠 있는 권한 확인 창 때문이다. 그 안내를 붙인다."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(routine, "SB_HOME", tmp_path)
+
+    def fake_run(argv, **kw):
+        if argv[1] == "submit":
+            (tmp_path / "logs").mkdir(exist_ok=True)
+            Path(argv[argv.index("--out") + 1]).write_text("FAIL claude -p: claude -p가 120초 안에 끝나지 않음\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    _fake_launcher(tmp_path)
+    line = routine._launchd_ping(Config("personal", "d", tmp_path / "brain", None), run=fake_run,
+                                 sleep=lambda _: None, home=tmp_path)
+    assert line.startswith("FAIL launchd claude -p: claude -p가 120초 안에 끝나지 않음")
+    assert "권한 확인 창(sb-launcher)" in line
+
+
+def _fake_launcher(home):
+    from sb import launchd
+    exe = launchd.launcher_path(home)
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_text("#!/bin/sh\nexec \"$@\"\n")
+    exe.chmod(0o755)
+    return exe
+
+
+def test_launchd_ping_without_launcher(tmp_path, monkeypatch):
+    """sb-launcher가 없으면 submit하지 않고 sb install을 안내한다."""
+    monkeypatch.setattr(routine, "SB_HOME", tmp_path)
+    calls = []
+    line = routine._launchd_ping(Config("personal", "d", tmp_path / "brain", None),
+                                 run=lambda argv, **kw: calls.append(argv), home=tmp_path)
+    assert line.startswith("FAIL launchd: 실행 파일이 없음") and "sb install" in line and calls == []
+
+
+def test_launchd_ping_brain_blocked_says_how_to_grant(tmp_path, monkeypatch):
+    """launchd 아래에서 brain을 못 읽으면(TCC) 어느 파일에 권한을 줄지 알려 준다."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(routine, "SB_HOME", tmp_path)
+
+    def fake_run(argv, **kw):
+        if argv[1] == "submit":
+            (tmp_path / "logs").mkdir(exist_ok=True)
+            Path(argv[argv.index("--out") + 1]).write_text(
+                "FAIL brain 읽기: PermissionError: [Errno 1] Operation not permitted\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    launcher = _fake_launcher(tmp_path)
+    line = routine._launchd_ping(Config("personal", "d", tmp_path / "brain", None), run=fake_run,
+                                 sleep=lambda _: None, home=tmp_path)
+    assert line.startswith("FAIL launchd brain 읽기: PermissionError") and "전체 디스크 접근 권한" in line
+    assert str(launcher) in line
+
+
+def test_ping_only_line_checks_brain_before_ping(tmp_path, monkeypatch):
+    """brain을 못 읽는 프로세스에서는 claude -p도 막혀 멈추므로 ping을 부르지 않는다."""
+    brain = tmp_path / "brain"
+    (brain / "important").mkdir(parents=True)
+    cfg = Config("personal", "d", brain, None)
+    pinged = []
+    from types import SimpleNamespace
+
+    def ping(root):
+        pinged.append(root)
+        return SimpleNamespace(data={"first_line": "# 장기기억"}, num_turns=3, cost_usd=0.01)
+    line = routine._ping_only_line(cfg, ping)
+    assert line.startswith("FAIL brain 읽기: FileNotFoundError") and pinged == []
+    (brain / "important" / "index.md").write_text("# 장기기억\n", encoding="utf-8")
+    assert routine._ping_only_line(cfg, ping).startswith("OK claude -p: '# 장기기억'") and pinged == [brain]
+
+    def blocked(*a, **k):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(Path, "read_bytes", blocked)
+    assert routine._ping_only_line(cfg, ping).startswith("FAIL brain 읽기: PermissionError")
 
 
 # ---- 리뷰 1 ----

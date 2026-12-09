@@ -106,3 +106,36 @@ def test_ping(tmp_path, fake):
     respond({**OK, "structured_output": {"first_line": ""}})
     with pytest.raises(LlmError):
         ping(tmp_path)
+
+
+# ---- run_group: 기다림이 어떻게 끝나든 claude 그룹을 남기지 않는다 ----
+
+def test_run_group_kills_group_on_interrupt(tmp_path, monkeypatch):
+    """시간 초과뿐 아니라 Ctrl-C(KeyboardInterrupt)로 기다림이 끝나도 claude 그룹을 죽인다.
+    run_group이 거두는 직계 자식이 아니라 손자(claude가 띄운 도구 프로세스 자리)가 죽는지 본다."""
+    import os
+    import signal
+    import subprocess
+    pidfile = tmp_path / "child.pid"
+    real = subprocess.Popen.communicate
+
+    def interrupted(self, input=None, timeout=None):
+        if timeout != llm.KILL_WAIT:  # 첫 기다림: 자식이 뜬 뒤 끊긴다
+            deadline = time.monotonic() + 10
+            while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        return real(self, input, timeout)
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        llm.run_group(["/bin/sh", "-c", f"sleep 60 & echo $! > {pidfile}; wait"], input="", cwd=".", env={},
+                      timeout=100)
+    child = int(pidfile.read_text())
+    for _ in range(100):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(child, signal.SIGKILL)
+    pytest.fail("끊긴 뒤에도 claude 그룹이 남음")

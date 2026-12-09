@@ -65,6 +65,8 @@ def fake_app(tmp_path):
     for n in ("sb", "sb-note"):
         (app / "bin" / n).write_text("#!/bin/sh\n", encoding="utf-8")
     (app / "skill" / "second-brain").mkdir(parents=True)
+    (app / "launcher").mkdir()
+    shutil.copy2(REPO / "launcher" / "sb-launcher.c", app / "launcher" / "sb-launcher.c")
     return app
 
 
@@ -172,7 +174,7 @@ def git(cwd, *args):
 def source_repo(tmp_path):
     src = tmp_path / "source"
     src.mkdir()
-    for d in ("bin", "src", "skill", "scripts"):
+    for d in ("bin", "src", "skill", "scripts", "launcher"):
         shutil.copytree(REPO / d, src / d, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(REPO / "requirements-bot.txt", src / "requirements-bot.txt")
     git(src, "init", "-q", "-b", "main")
@@ -188,6 +190,12 @@ def fake_tools(tmp_path, pip_exit=0):
     lc = bin_dir / "launchctl"
     lc.write_text(f"#!/bin/sh\necho \"$@\" >> '{tmp_path / 'launchctl.log'}'\nexit 0\n")
     lc.chmod(0o755)
+    for tool in ("cc", "codesign"):  # 진짜 빌드·서명 대신: cc는 -o 파일을 만든다
+        t = bin_dir / tool
+        t.write_text(f"#!/bin/sh\necho {tool} \"$@\" >> '{tmp_path / 'build.log'}'\n"
+                     "while [ $# -gt 0 ]; do [ \"$1\" = -o ] && { printf '#!/bin/sh\\n' > \"$2\"; chmod +x \"$2\"; }; shift; done\n"
+                     "exit 0\n")
+        t.chmod(0o755)
     py = bin_dir / "fakepython"
     py.write_text(f"#!/bin/sh\necho \"$@\" >> '{tmp_path / 'pip.log'}'\nexit {pip_exit}\n")
     py.chmod(0o755)
@@ -448,6 +456,36 @@ def test_install_failure_before_agents_leaves_launchd(env):
     assert rec.calls == [] and not (home / "Library").exists()
 
 
+def test_install_without_launcher_leaves_launchd(env, monkeypatch):
+    """D91: sb-launcher를 만들지 못하면 LaunchAgent를 바꾸지 않는다(python을 바로 띄우는 job은 brain을 못 읽음).
+    hook·링크·설정은 그대로 설치한다."""
+    from conftest import FakeBuildTools, LaunchctlRecorder
+    import sb.launchd
+    monkeypatch.setattr(sb.launchd, "TOOL_RUN", FakeBuildTools(fail=["cc"]))
+    app, home, cfg = env
+    rec = LaunchctlRecorder()
+    done = install(app, cfg, home, NOW, launchctl_run=rec)
+    assert rec.calls == [] and not (home / "Library" / "LaunchAgents").exists()
+    assert any("xcode-select --install" in l for l in done)
+    assert (home / ".local" / "bin" / "sb").is_symlink() and (home / ".second-brain" / "config.json").exists()
+
+
+def test_install_without_launcher_still_removes_bot(env, monkeypatch):
+    """실행 파일이 없어도, slack이 아니면 있던 봇 LaunchAgent는 내린다(내리기에는 실행 파일이 필요 없다)."""
+    from conftest import FakeBuildTools, LaunchctlRecorder
+    import sb.launchd
+    monkeypatch.setattr(sb.launchd, "TOOL_RUN", FakeBuildTools(fail=["cc"]))
+    app, home, cfg = env
+    bot = home / "Library" / "LaunchAgents" / "dev.second-brain.personal.bot.plist"
+    bot.parent.mkdir(parents=True)
+    bot.write_text("x")
+    rec = LaunchctlRecorder()
+    done = install(app, cfg, home, NOW, launchctl_run=rec)
+    assert not bot.exists() and "LaunchAgent 지움: dev.second-brain.personal.bot" in done
+    assert [c[1] for c in rec.calls] == ["bootout"]
+    assert not (home / "Library" / "LaunchAgents" / "dev.second-brain.personal.routine.plist").exists()
+
+
 def test_install_app_installs_pydeps(tmp_path, source_repo):
     r = run_install_app(tmp_path, source_repo)
     assert r.returncode == 0, r.stderr
@@ -456,6 +494,7 @@ def test_install_app_installs_pydeps(tmp_path, source_repo):
     assert f"--target {tmp_path / 'home' / '.second-brain' / 'pydeps'}" in pip
     assert "LaunchAgent 등록: dev.second-brain.personal.routine" in r.stdout
     assert "bootstrap" in (tmp_path / "launchctl.log").read_text()
+    assert "launchd 실행 파일 만듦" in r.stdout and "codesign" in (tmp_path / "build.log").read_text()
 
 
 def test_install_app_pip_failure_warns_and_continues(tmp_path, source_repo):
@@ -478,7 +517,8 @@ def test_install_agent_uses_app_path(env):
     app, home, cfg = env
     install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
     plist = plistlib.loads((home / "Library/LaunchAgents/dev.second-brain.personal.routine.plist").read_bytes())
-    assert plist["ProgramArguments"][1] == str(app / "bin" / "sb")
+    assert plist["ProgramArguments"][:3] == [str(home / ".second-brain/bin/sb-launcher"), "/usr/bin/python3",
+                                             str(app / "bin" / "sb")]
 
 
 

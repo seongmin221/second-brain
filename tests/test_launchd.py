@@ -22,7 +22,8 @@ UID = os.getuid()
 def test_routine_plist(tmp_path):
     p = routine_plist(tmp_path, "personal")
     assert p["Label"] == "dev.second-brain.personal.routine"
-    assert p["ProgramArguments"] == ["/usr/bin/python3", str(tmp_path / ".second-brain/app/bin/sb"), "routine", "run"]
+    assert p["ProgramArguments"] == [str(tmp_path / ".second-brain/bin/sb-launcher"), "/usr/bin/python3",
+                                     str(tmp_path / ".second-brain/app/bin/sb"), "routine", "run"]
     assert p["EnvironmentVariables"]["SB_DISABLE_HOOKS"] == "1"
     assert p["EnvironmentVariables"]["PATH"].startswith(f"{tmp_path}/.local/bin:")
     assert p["WorkingDirectory"] == str(tmp_path / ".second-brain/run") and p["ProcessType"] == "Background"
@@ -145,8 +146,8 @@ def test_bot_plist_restarts_only_on_failure(tmp_path):
 def test_plists_use_given_app(tmp_path):
     """리뷰 2-3: install이 받은 app 경로의 bin/sb를 쓴다."""
     app = tmp_path / "elsewhere" / "app"
-    assert routine_plist(tmp_path, "personal", app)["ProgramArguments"][1] == str(app / "bin" / "sb")
-    assert bot_plist(tmp_path, "personal", app)["ProgramArguments"][1] == str(app / "bin" / "sb")
+    assert routine_plist(tmp_path, "personal", app)["ProgramArguments"][2] == str(app / "bin" / "sb")
+    assert bot_plist(tmp_path, "personal", app)["ProgramArguments"][2] == str(app / "bin" / "sb")
 
 
 def test_install_agent_same_plist_keeps_running_job(tmp_path):
@@ -260,3 +261,110 @@ def test_no_stop_while_routine_changes_storage(tmp_path, name):
     assert not any(tuple(c[1:1 + len(k)]) == k for c in rec.calls for k in _KILLS)
     assert line.startswith("경고:") and "sb install을 다시" in line
     assert {p.name: p.read_bytes() for p in agents.iterdir()} == before
+
+
+# ---- D91: launchd 실행은 모두 sb-launcher를 거친다 ----
+
+REPO = __import__("pathlib").Path(__file__).resolve().parent.parent
+
+
+def _app_with_launcher(tmp_path, text=None):
+    app = tmp_path / "app"
+    (app / "launcher").mkdir(parents=True)
+    src = (REPO / "launcher" / "sb-launcher.c").read_text(encoding="utf-8") if text is None else text
+    (app / "launcher" / "sb-launcher.c").write_text(src, encoding="utf-8")
+    return app
+
+
+@pytest.mark.parametrize("plist", [routine_plist, bot_plist])
+def test_every_agent_goes_through_launcher(tmp_path, plist):
+    """LaunchAgent가 python을 바로 띄우면 TCC가 brain 읽기를 막는다. 모든 plist의 첫 프로그램은 sb-launcher다."""
+    args = plist(tmp_path, "personal")["ProgramArguments"]
+    assert args[0] == str(launchd.launcher_path(tmp_path)) and args[1] == launchd.PYTHON
+
+
+def test_build_launcher_builds_signs_and_skips_same_source(tmp_path):
+    from conftest import FakeBuildTools
+    app, tools = _app_with_launcher(tmp_path), FakeBuildTools()
+    ok, line = launchd.build_launcher(app, tmp_path, run=tools)
+    dst = launchd.launcher_path(tmp_path)
+    assert ok and line == f"launchd 실행 파일 만듦: {dst}" and os.access(str(dst), os.X_OK)
+    assert [c[0] for c in tools.calls] == ["cc", "codesign"]
+    assert tools.calls[1][-1].endswith(".sb-launcher.tmp") and launchd.LAUNCHER_ID in tools.calls[1]
+    assert not dst.with_name(".sb-launcher.tmp").exists()
+    tools.calls.clear()
+    ok, line = launchd.build_launcher(app, tmp_path, run=tools)  # 같은 소스: 서명이 바뀌지 않게 다시 빌드하지 않는다
+    assert ok and line.startswith("launchd 실행 파일 그대로") and tools.calls == []
+
+
+def test_build_launcher_rebuilds_on_changed_source_and_warns(tmp_path):
+    from conftest import FakeBuildTools
+    tools = FakeBuildTools()
+    launchd.build_launcher(_app_with_launcher(tmp_path), tmp_path, run=tools)
+    app2 = tmp_path / "v2"
+    (app2 / "launcher").mkdir(parents=True)
+    (app2 / "launcher" / "sb-launcher.c").write_text("int main(void){return 0;}\n", encoding="utf-8")
+    ok, line = launchd.build_launcher(app2, tmp_path, run=tools)
+    assert ok and "서명이 바뀜" in line and [c[0] for c in tools.calls] == ["cc", "codesign"] * 2
+
+
+@pytest.mark.parametrize("failing", ["cc", "codesign"])
+def test_build_launcher_failure(tmp_path, failing):
+    """만들지 못하면: 있던 실행 파일이 없으면 False, 있으면 그것을 쓴다. 반쯤 만든 파일은 남기지 않는다."""
+    from conftest import FakeBuildTools
+    app = _app_with_launcher(tmp_path)
+    ok, line = launchd.build_launcher(app, tmp_path, run=FakeBuildTools(fail=[failing]))
+    dst = launchd.launcher_path(tmp_path)
+    assert not ok and line.startswith("경고:") and failing in line and not dst.exists()
+    assert not dst.with_name(".sb-launcher.tmp").exists()
+    assert launchd.build_launcher(app, tmp_path, run=FakeBuildTools())[0]
+    (app / "launcher" / "sb-launcher.c").write_text("changed", encoding="utf-8")
+    ok, line = launchd.build_launcher(app, tmp_path, run=FakeBuildTools(fail=[failing]))
+    assert ok and "있던 실행 파일을 그대로 씀" in line and os.access(str(dst), os.X_OK)
+
+
+def test_build_launcher_missing_tool(tmp_path):
+    def no_cc(argv, **kw):
+        raise FileNotFoundError(2, "No such file", argv[0])
+    ok, line = launchd.build_launcher(_app_with_launcher(tmp_path), tmp_path, run=no_cc)
+    assert not ok and "cc" in line and "종료 코드 None" in line
+
+
+@pytest.mark.skipif(not __import__("shutil").which("cc"), reason="cc 없음")
+def test_real_launcher_passes_exit_code_and_signals(tmp_path):
+    """진짜로 빌드한 sb-launcher: 자식의 종료 코드를 돌려주고, 신호로 끝나면 128+신호, 못 띄우면 127."""
+    import signal
+    import subprocess
+    ok, line = launchd.build_launcher(_app_with_launcher(tmp_path), tmp_path, run=subprocess.run)
+    assert ok, line
+    exe = str(launchd.launcher_path(tmp_path))
+    assert subprocess.run([exe, "/bin/sh", "-c", "exit 7"]).returncode == 7
+    assert subprocess.run([exe, "/nonexistent"], capture_output=True).returncode == 127
+    assert subprocess.run([exe, "/bin/sh", "-c", "kill -TERM $$"]).returncode == 128 + signal.SIGTERM
+    ready = tmp_path / "ready"
+    p = subprocess.Popen([exe, "/bin/sh", "-c", f"trap 'exit 3' TERM; touch '{ready}'; while :; do sleep 0.05; done"])
+    deadline = time.monotonic() + 5
+    while not ready.exists() and time.monotonic() < deadline:  # 자식이 trap을 건 뒤에 보낸다
+        time.sleep(0.02)
+    p.send_signal(signal.SIGTERM)  # launchd가 launcher에 보낸 TERM은 자식에 넘어간다
+    assert p.wait(timeout=5) == 3
+
+
+def test_build_launcher_rebuilds_when_build_recipe_changes(tmp_path, monkeypatch):
+    """소스가 같아도 빌드 방법(서명 식별자·플래그)이 바뀌면 다시 빌드한다."""
+    from conftest import FakeBuildTools
+    app, tools = _app_with_launcher(tmp_path), FakeBuildTools()
+    launchd.build_launcher(app, tmp_path, run=tools)
+    monkeypatch.setattr(launchd, "LAUNCHER_ID", "dev.second-brain.launcher2")
+    ok, line = launchd.build_launcher(app, tmp_path, run=tools)
+    assert ok and line.startswith("launchd 실행 파일 만듦") and [c[0] for c in tools.calls] == ["cc", "codesign"] * 2
+
+
+def test_build_launcher_warns_when_replacing_without_stamp(tmp_path):
+    """지문 파일이 없어져도, 있던 실행 파일을 바꾸면 서명이 바뀐다고 알린다."""
+    from conftest import FakeBuildTools
+    app = _app_with_launcher(tmp_path)
+    launchd.build_launcher(app, tmp_path, run=FakeBuildTools())
+    launchd.launcher_path(tmp_path).with_name("sb-launcher.sha256").unlink()
+    ok, line = launchd.build_launcher(app, tmp_path, run=FakeBuildTools())
+    assert ok and "서명이 바뀜" in line

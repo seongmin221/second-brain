@@ -3,16 +3,21 @@
 루틴 LaunchAgent에는 자동 실행(RunAtLoad·StartInterval·KeepAlive)이 없다. Stop hook이 수집함에 쓴 뒤
 5분에 한 번 probe를 쓰고 `launchctl kickstart`로 깨운다. 이미 도는 job에 kickstart하면 launchd가 아무것도
 하지 않는다(`-k` 없음). docs/notes/routine-probe.md 3절에서 Claude Code가 띄운 프로세스의 kickstart를 확인했다.
+
+LaunchAgent·doctor는 python을 바로 띄우지 않고 전용 실행 파일 sb-launcher를 거친다 (D91). launchd가 띄운 python은
+macOS TCC 때문에 iCloud Drive(brain)와 데스크탑을 읽지 못한다(routine-probe.md 6절). sb install이 설치본의
+launcher/sb-launcher.c를 기기에서 빌드하고 ad-hoc 서명해 ~/.second-brain/bin/sb-launcher에 둔다.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import plistlib
 import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Tuple
 
 from sb import drive
 from sb.config import SB_HOME, Config
@@ -26,9 +31,69 @@ KICK_INTERVAL = 300
 PROBE_BUDGET = 2.0  # hook timeout 10초 중 수집 5초를 뺀 안
 BOOTSTRAP_TRIES = 3
 
-# 테스트가 바꿔 끼우는 기본값 (진짜 launchctl을 부르지 않게)
+LAUNCHER_SRC = Path("launcher") / "sb-launcher.c"  # 설치본 기준
+LAUNCHER_ID = "dev.second-brain.launcher"  # ad-hoc 서명 식별자
+PYTHON = "/usr/bin/python3"
+
+# 테스트가 바꿔 끼우는 기본값 (진짜 launchctl·cc·codesign을 부르지 않게)
 RUN: Callable = subprocess.run
 POPEN: Callable = subprocess.Popen
+TOOL_RUN: Callable = subprocess.run
+
+
+def launcher_path(home: Path) -> Path:
+    return Path(home) / ".second-brain" / "bin" / "sb-launcher"
+
+
+def launched(home: Path, argv: list) -> list:
+    """launchd 아래에서 argv(절대 경로 프로그램부터)를 sb-launcher로 감싼다. 모든 launchd 실행이 거친다 (D91)."""
+    return [str(launcher_path(home)), *argv]
+
+
+def build_launcher(app: Path, home: Path, run: Optional[Callable] = None) -> Tuple[bool, str]:
+    """설치본의 sb-launcher.c를 빌드해 ~/.second-brain/bin/sb-launcher에 둔다. (쓸 수 있는 실행 파일이 있는지, 한 일 줄).
+    소스와 빌드 방법(cc 플래그·서명 식별자)이 같으면 다시 빌드하지 않는다: 빌드할 때마다 서명(cdhash)이 바뀌어,
+    기기에서 준 접근 권한이 풀리고 macOS가 다시 물을 수 있다. 둘 중 하나를 바꾸면 모든 기기가 다시 빌드한다.
+    빌드에 실패하면 있던 실행 파일을 그대로 쓴다. 없으면 False."""
+    run = run or TOOL_RUN
+    src = Path(app) / LAUNCHER_SRC
+    dst = launcher_path(home)
+    stamp = dst.with_name(dst.name + ".sha256")
+    tmp = dst.with_name(f".{dst.name}.tmp")
+    steps = [["cc", "-O2", "-o", str(tmp), str(src)],
+             ["codesign", "--force", "--sign", "-", "--identifier", LAUNCHER_ID, str(tmp)]]
+    try:  # 소스와 빌드 방법(플래그·서명 식별자)이 같을 때만 그대로 쓴다
+        digest = hashlib.sha256(src.read_bytes() + repr(steps).replace(str(tmp), "<out>").replace(str(src), "<src>")
+                                .encode("utf-8")).hexdigest()
+    except OSError as e:
+        return dst.exists(), f"경고: launchd 실행 파일 소스를 읽지 못함 ({src}): {e}"
+    try:
+        built = stamp.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        built = None
+    if built == digest and os.access(str(dst), os.X_OK):
+        return True, f"launchd 실행 파일 그대로: {dst}"
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    replacing = dst.exists()
+    for argv in steps:
+        try:
+            r = run(argv, capture_output=True, text=True)
+            err = (r.stderr or "").strip()
+            code = r.returncode
+        except OSError as e:
+            err, code = str(e), None
+        if code != 0:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            keep = " (있던 실행 파일을 그대로 씀)" if dst.exists() else ""
+            return dst.exists(), f"경고: launchd 실행 파일을 만들지 못함 ({argv[0]}, 종료 코드 {code}){keep}: {err[-300:]}"
+    os.replace(str(tmp), str(dst))
+    atomic_write_text(stamp, digest + "\n")
+    note = (" (새로 만들어 서명이 바뀜. macOS가 접근 권한을 다시 물을 수 있음: sb routine doctor --launchd로 확인)"
+            if replacing else "")
+    return True, f"launchd 실행 파일 만듦: {dst}{note}"
 
 
 def routine_label(purpose: str) -> str:
@@ -50,7 +115,7 @@ def _base_plist(home: Path, label: str, args: list, log_name: str, app: Optional
     app = Path(app) if app is not None else sb_home / "app"
     return {
         "Label": label,
-        "ProgramArguments": ["/usr/bin/python3", str(app / "bin" / "sb"), *args],
+        "ProgramArguments": launched(home, [PYTHON, str(app / "bin" / "sb"), *args]),
         "WorkingDirectory": str(sb_home / "run"),
         "EnvironmentVariables": {
             "PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",

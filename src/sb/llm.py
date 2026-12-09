@@ -54,19 +54,32 @@ def build_argv(schema: dict, brain_root: Path, model: str, max_turns: int) -> Li
             "--max-turns", str(max_turns)]
 
 
+KILL_WAIT = 5.0  # 그룹을 죽인 뒤 출력 파이프가 닫히기를 기다리는 시간
+
+
 def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: float) -> subprocess.CompletedProcess:
-    """subprocess.run과 같지만, 시간이 지나면 프로세스 그룹 전체를 죽인다. claude가 띄운 자식이 출력 파이프를
-    붙잡고 있어도 기다리지 않게 하려는 것이다. 시간 초과는 subprocess.TimeoutExpired."""
+    """subprocess.run과 같지만, 기다림이 어떤 까닭으로든 끝나면(시간 초과, 예외) 프로세스 그룹 전체를 죽인다.
+    시간 초과는 subprocess.TimeoutExpired. claude는 새 세션(그룹)에서 띄우므로 부른 프로세스만 끝나면 claude가 남는다.
+    claude가 띄운 자식이 출력 파이프를 붙잡고 있어도 오래 기다리지 않는다."""
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=cwd, env=env, start_new_session=True)
     try:
         out, err = proc.communicate(input, timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except BaseException:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
             proc.kill()
-        proc.communicate()
+        try:  # 그룹을 떠난 자손이 파이프를 붙잡고 있어도 오래 기다리지 않는다
+            proc.communicate(timeout=KILL_WAIT)
+        except subprocess.TimeoutExpired:
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                if f is not None:
+                    f.close()
+            try:  # 권한 확인 창에 걸린 claude는 SIGKILL도 창이 닫힐 때까지 듣지 않는다. 기다리지 않고 넘어간다
+                proc.wait(timeout=KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
         raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
