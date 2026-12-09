@@ -56,4 +56,6 @@ def _no_real_launchctl(tmp_path, monkeypatch):
     monkeypatch.setattr(sb.launchd, "RUN", run)
     monkeypatch.setattr(sb.launchd, "POPEN", popen)
     monkeypatch.setattr(sb.launchd, "SB_HOME", tmp_path / "sbhome")
+    import sb.lock
+    monkeypatch.setattr(sb.lock, "SB_HOME", tmp_path / "sbhome")  # 같은 기기 lock(flock) 파일
     return run, popen

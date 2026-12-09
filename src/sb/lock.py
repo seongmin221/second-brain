@@ -1,11 +1,17 @@
 """state/lock: 루틴과 봇이 brain 저장소를 한 번에 하나만 바꾸게 한다 (D70, D86).
 
-클라우드 드라이브의 파일은 한 기기 안에서만 원자적이다. 다른 기기와의 동기화 지연으로 생기는 겹침은
-설계대로 감수하고 충돌 사본 점검이 잡는다. 이 모듈은 같은 기기 안의 경합과 죽은 실행이 남긴 lock을 다룬다.
+클라우드 드라이브의 파일은 한 기기 안에서도 "읽고-쓰고-다시 읽기"로는 원자적이지 않다. 그래서 같은 기기 안의
+배타는 로컬 파일(~/.second-brain/state/<purpose>/lock.flock)의 fcntl.flock(LOCK_EX|LOCK_NB)으로 한다 (리뷰 3-6).
+클라우드 `state/lock`은 기기 사이의 표시다. 다른 기기와의 동기화 지연으로 생기는 겹침은 설계대로 감수하고
+충돌 사본 점검이 잡는다.
+
+flock을 잡았는데 클라우드 lock이 이 기기 것이면, 그것을 잡은 프로세스는 이미 죽은 것이다(살아 있으면 flock을
+쥐고 있다). 그래서 만료 전이어도 넘겨받는다.
 """
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import time
 import uuid
@@ -13,8 +19,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from sb.config import Config
-from sb.state import StateError, read_json, state_dir, write_json
+from sb.config import SB_HOME, Config
+from sb.state import StateError, local_dir, read_json, state_dir, write_json
 
 ROUTINE_TTL = 1800
 BOT_TTL = 300
@@ -61,9 +67,37 @@ def _live(info: Optional[dict], now: datetime) -> bool:
         return False
 
 
+class _LocalLock:
+    """같은 기기 안의 배타. 프로세스가 죽으면 OS가 풀어 준다."""
+
+    def __init__(self, fd: int):
+        self._fd: Optional[int] = fd
+
+    def close(self) -> None:
+        if self._fd is not None:
+            try:
+                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            finally:
+                os.close(self._fd)
+                self._fd = None
+
+
+def _local_lock(cfg: Config, sb_home: Path) -> _LocalLock:
+    path = local_dir(cfg, sb_home) / "lock.flock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise LockBusy({"holder": "같은 기기의 다른 프로세스", "device": cfg.device, "expires_at": "-"})
+    return _LocalLock(fd)
+
+
 class Lock:
     def __init__(self, cfg: Config, token: str, holder: str, ttl: int, data: dict,
-                 took_over: Optional[dict] = None):
+                 took_over: Optional[dict] = None, local: Optional[_LocalLock] = None):
+        self._local = local
         self._cfg = cfg
         self._ttl = ttl
         self._data = data
@@ -85,32 +119,42 @@ class Lock:
         self.expires_at = expires_at
 
     def release(self) -> None:
-        if self._mine():
-            try:
-                lock_path(self._cfg).unlink()
-            except FileNotFoundError:
-                pass
+        try:
+            if self._mine():
+                try:
+                    lock_path(self._cfg).unlink()
+                except FileNotFoundError:
+                    pass
+        finally:
+            if self._local is not None:
+                self._local.close()
 
 
 def acquire(cfg: Config, holder: str, ttl: int, now: datetime, pid: Optional[int] = None,
-            sleep: Callable[[float], None] = time.sleep) -> Lock:
-    path = lock_path(cfg)
-    current = _read(path)
-    if _live(current, now):
-        raise LockBusy(current)  # type: ignore[arg-type]
-    took_over = current if current else None
-    if current == {}:  # 깨진 파일
-        took_over = {"broken": True}
-    token = uuid.uuid4().hex
-    data = {"v": 1, "token": token, "holder": holder, "device": cfg.device,
-            "pid": os.getpid() if pid is None else pid,
-            "acquired_at": now.isoformat(), "expires_at": (now + timedelta(seconds=ttl)).isoformat()}
-    write_json(path, data)
-    sleep(SETTLE)
-    after = _read(path)
-    if not after or after.get("token") != token:
-        raise LockBusy(after or {"holder": None, "device": None})
-    return Lock(cfg, token, holder, ttl, data, took_over)
+            sleep: Callable[[float], None] = time.sleep, sb_home: Optional[Path] = None) -> Lock:
+    """같은 기기 flock을 먼저 잡고(못 잡으면 LockBusy), 그다음 클라우드 lock을 본다."""
+    local = _local_lock(cfg, Path(sb_home) if sb_home is not None else SB_HOME)
+    try:
+        path = lock_path(cfg)
+        current = _read(path)
+        if _live(current, now) and current.get("device") != cfg.device:  # type: ignore[union-attr]
+            raise LockBusy(current)  # type: ignore[arg-type]
+        took_over = current if current else None
+        if current == {}:  # 깨진 파일
+            took_over = {"broken": True}
+        token = uuid.uuid4().hex
+        data = {"v": 1, "token": token, "holder": holder, "device": cfg.device,
+                "pid": os.getpid() if pid is None else pid,
+                "acquired_at": now.isoformat(), "expires_at": (now + timedelta(seconds=ttl)).isoformat()}
+        write_json(path, data)
+        sleep(SETTLE)
+        after = _read(path)
+        if not after or after.get("token") != token:
+            raise LockBusy(after or {"holder": None, "device": None})
+        return Lock(cfg, token, holder, ttl, data, took_over, local)
+    except BaseException:
+        local.close()
+        raise
 
 
 @contextlib.contextmanager

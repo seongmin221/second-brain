@@ -107,3 +107,27 @@ def test_held_releases_on_exception(tmp_path):
             assert lock.holder == "routine" and _lock_path(tmp_path).exists()
             raise RuntimeError("boom")
     assert not _lock_path(tmp_path).exists()
+
+
+
+def test_same_device_flock_excludes(tmp_path):
+    """리뷰 3-6: 같은 기기 안의 배타는 로컬 flock으로 한다. 못 잡으면 클라우드 lock을 건드리지 않고 LockBusy."""
+    first = acquire(_cfg(tmp_path), "routine", ROUTINE_TTL, NOW, sleep=_no_sleep)
+    before = _lock_path(tmp_path).read_text()
+    with pytest.raises(LockBusy) as e:
+        acquire(_cfg(tmp_path), "bot", 300, NOW, sleep=_no_sleep)
+    assert "같은 기기" in str(e.value) and _lock_path(tmp_path).read_text() == before
+    first.release()
+    acquire(_cfg(tmp_path), "bot", 300, NOW, sleep=_no_sleep).release()
+
+
+def test_same_device_dead_holder_taken_over(tmp_path):
+    """flock을 잡았는데 클라우드 lock이 이 기기 것이면 그 프로세스는 죽은 것이다. 만료 전이어도 넘겨받는다."""
+    p = _lock_path(tmp_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"v": 1, "token": "dead", "holder": "routine", "device": "mac-mini-seongmin", "pid": 1,
+                             "acquired_at": NOW.isoformat(),
+                             "expires_at": (NOW + timedelta(minutes=20)).isoformat()}))
+    lock = acquire(_cfg(tmp_path), "routine", ROUTINE_TTL, NOW, sleep=_no_sleep)
+    assert lock.took_over["token"] == "dead"
+    lock.release()
