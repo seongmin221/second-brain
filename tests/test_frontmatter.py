@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from sb.frontmatter import FrontmatterError, dump, parse
+from sb.frontmatter import FrontmatterError, dump, parse, parse_detailed
 
 
 def test_parse_obsidian_block_list():
@@ -172,6 +172,8 @@ def test_unsupported_flow_read_as_text(text, value):
     """리뷰 5-6: 지원 밖 한 줄 흐름 모양은 노트를 거부하지 않고 글자 그대로 읽는다. 다시 쓰면 따옴표가 붙고 왕복한다."""
     meta, _ = parse(text)
     assert meta["tags"] == value
+    assert parse_detailed(text)[2] == ["tags"]  # 글자 그대로 읽은 키를 알려 준다 (리뷰 6-5)
+    assert parse_detailed(dump(meta, ""))[2] == []  # 따옴표로 쓴 글은 그냥 글이다
     out = dump(meta, "")
     assert parse(out)[0] == meta and dump(*parse(out)) == out
 

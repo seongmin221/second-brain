@@ -9,6 +9,8 @@ true/false, 정수·소수, 빈 값(None), 흐름 리스트 `[a, "b"]`, 블록 �
 글자 그대로 글로 읽는다 (리뷰 5-6. Obsidian의 따옴표 없는 위키링크 `[[노트]]`가 흔하다). dump는 이런 글을
 따옴표로 감싸므로 parse→dump→parse 왕복은 같은 값이다(리뷰 4-4의 불변식). 여러 줄로 이어질 수 있는 블록 중첩
 (`- - x`, `- a: b`)은 일부만 읽으면 틀리므로 여전히 거부한다.
+글자 그대로 읽은 키는 parse_detailed가 알려 준다. 다시 쓰면 Obsidian에서 맵·리스트였던 값이 글로 바뀌므로,
+NoteStore는 그런 노트를 고치지 않는다 (리뷰 6-5).
 """
 from __future__ import annotations
 
@@ -45,6 +47,10 @@ def _strip_comment(value: str) -> str:
     """평문 값 끝의 ` #…` 주석을 뗀다."""
     idx = value.find(" #")
     return value[:idx].rstrip() if idx >= 0 else value
+
+
+class _Literal(str):
+    """지원 밖 모양을 글자 그대로 읽은 값의 표시. parse_detailed 안에서만 쓰고 밖으로는 보통 str로 내보낸다."""
 
 
 class _Nested(Exception):
@@ -94,7 +100,7 @@ def _value(raw: str, lineno: int) -> Any:
         try:
             items = _split_flow(v[1:-1], lineno)
         except _Nested:
-            return v  # 지원 밖 한 줄 흐름 모양: 글자 그대로 (리뷰 5-6)
+            return _Literal(v)  # 지원 밖 한 줄 흐름 모양: 글자 그대로 (리뷰 5-6)
         return [_scalar(item, lineno, in_flow=True) for item in items]
     return _scalar(raw, lineno)
 
@@ -126,7 +132,7 @@ def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
             v = _strip_comment(v)
         if not v.endswith("]" if v[0] == "[" else "}"):
             raise _err(lineno, "닫히지 않은 흐름 모양")
-        return v
+        return _Literal(v)
     if v[0] in _RESERVED_START:
         raise _err(lineno, f"지원하지 않는 형식: {v[:20]!r}")
     if not in_flow:
@@ -147,9 +153,15 @@ def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
 
 def parse(text: str) -> Tuple[dict, str]:
     """(meta, body). 첫 줄이 `---`가 아니면 ({}, text). 닫는 `---` 바로 뒤의 빈 줄 하나는 구분으로 보고 뗀다."""
+    meta, body, _ = parse_detailed(text)
+    return meta, body
+
+
+def parse_detailed(text: str) -> Tuple[dict, str, List[str]]:
+    """parse와 같고, 지원 밖 모양을 글자 그대로 읽은 키 목록을 더 돌려준다 (리뷰 6-5)."""
     lines = text.split("\n")
     if lines[0].rstrip("\r") != _DELIM:
-        return {}, text
+        return {}, text, []
     end = None
     for i in range(1, len(lines)):
         if lines[i].rstrip("\r") == _DELIM:
@@ -196,7 +208,13 @@ def parse(text: str) -> Tuple[dict, str]:
         body = body[1:]
     elif body.startswith("\r\n"):
         body = body[2:]
-    return meta, body
+    literal: List[str] = []
+    for name, v in meta.items():
+        items = v if isinstance(v, list) else [v]
+        if any(isinstance(x, _Literal) for x in items):
+            literal.append(name)
+            meta[name] = [str(x) if isinstance(x, _Literal) else x for x in v] if isinstance(v, list) else str(v)
+    return meta, body, literal
 
 
 def _needs_quote(s: str) -> bool:

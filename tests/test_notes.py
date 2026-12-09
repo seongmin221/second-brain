@@ -684,3 +684,32 @@ def test_project_log_path_same_everywhere(tmp_path, monkeypatch, project):
     again.scan()
     assert again.ids[a.note_id] == expected  # 사본 모양 이름이어도 고유한 id면 정본
 
+
+
+# ---- 리뷰 6-5 불변식: sb는 사용자가 쓴 frontmatter의 타입을 바꿔 쓰지 않는다 ----
+
+_LITERAL_SHAPES = ["tags:\n  - [a, b]", "related: [[노트]]", "meta: {a: 1}", "tags:\n  - {a: 1}\n  - x"]
+
+
+@pytest.mark.parametrize("shape", _LITERAL_SHAPES)
+def test_literal_frontmatter_note_is_read_only(tmp_path, shape):
+    _w(tmp_path / "base" / "n.md", f"---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n{shape}\n---\n\n본문\n")
+    store = NoteStore(tmp_path, RUN, NOW)
+    store.scan()
+    assert "n1" in store.ids and store.get("n1").body == "본문\n"  # 읽기는 된다
+    before = _snapshot(tmp_path)
+    for op in (lambda: store.update(UpdateOp("n1", {"summary": "새"}, None, "r")),
+               lambda: store.move_tier("n1", "important"),
+               lambda: store.archive("n1", "제외")):
+        with pytest.raises(OpError, match="지원 밖 frontmatter"):
+            op()
+    assert _snapshot(tmp_path) == before
+    assert sum("지원 밖 frontmatter" in p for p in store.problems) == 3
+
+
+def test_quoted_flow_text_is_writable(tmp_path):
+    """따옴표로 쓴 글(`"[[노트]]"`)은 그냥 글이라 고칠 수 있고 그대로 남는다."""
+    _w(tmp_path / "base" / "n.md", '---\nid: n1\ntype: lesson\ntier: base\nsummary: s\nrelated: "[[노트]]"\n---\n\n본문\n')
+    store = NoteStore(tmp_path, RUN, NOW)
+    store.update(UpdateOp("n1", {"summary": "새"}, None, "r"))
+    assert 'related: "[[노트]]"' in (tmp_path / "base" / "n.md").read_text()

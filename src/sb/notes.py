@@ -18,7 +18,7 @@ from typing import Dict, List, Optional, Set, Tuple, Union
 
 from sb.conflicts import COPY, UNKNOWN, judge, looks_like_copy
 from sb.fsio import atomic_write_text, move
-from sb.frontmatter import FrontmatterError, dump, parse
+from sb.frontmatter import FrontmatterError, dump, parse, parse_detailed
 
 NOTE_DIRS = ("base", "important", "projects", "archive")
 _SKIP_UNDER = (("archive", "inbox"), ("archive", "versions"))
@@ -189,9 +189,13 @@ class NoteStore:
         path = self.ids[note_id]
         try:
             text = path.read_text(encoding="utf-8")
-            meta, body = parse(text)
+            meta, body, literal = parse_detailed(text)
         except (FrontmatterError, OSError, UnicodeDecodeError) as e:
             raise OpError(f"노트를 읽지 못함 ({self.rel(path)}): {e}") from e
+        if literal:  # 다시 쓰면 사용자가 쓴 맵·리스트가 글로 바뀐다. sb는 frontmatter 타입을 바꿔 쓰지 않는다 (리뷰 6-5)
+            msg = (f"지원 밖 frontmatter 모양 ({', '.join(literal)}), 사람이 고친 뒤 다시: {self.rel(path)}")
+            self.problems.append(msg)
+            raise OpError(msg)
         return Note(note_id, path, meta, body), text
 
     def _applied(self, action: str, note: Note, path: Path, prev: Optional[Path], version: Optional[str]) -> Applied:
