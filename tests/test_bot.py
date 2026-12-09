@@ -688,10 +688,12 @@ def test_worker_survives_errors(world, monkeypatch):
         seen.append(reply.ts)
         raise RuntimeError("x")
     monkeypatch.setattr(bot, "process_reply", boom)
+    other = w.fake.reply(DM, w.parent, "2번 제외")
     b.enqueue(("reply", reply_of(w)))
-    b.enqueue(("reply", reply_of(w)))
+    b.enqueue(("reply", reply_of(w, other)))
+    b.enqueue(("reply", reply_of(w)))  # 예외로 끝난 답장은 봇이 다시 하지 않는다 (리뷰 2)
     b.drain()
-    assert seen == [w.reply_ts, w.reply_ts]
+    assert seen == [w.reply_ts, other]
 
 
 def test_bot_env_rechecks_access(world):
@@ -896,7 +898,7 @@ def test_failed_attempt_leaves_no_eyes(point, world, monkeypatch):
         result = bot.process_reply(env, reply_of(w))
     except Exception:
         result = "raised"
-    assert result in bot.RETRY_STATES or result == "raised"
+    assert result in bot.RETRY_STATES + bot.PARK_STATES or result == "raised"
     assert w.fake.reactions(DM, w.reply_ts) == {}  # 👀가 남지 않는다
     monkeypatch.undo()
     w.fake.hooks.clear()
@@ -907,43 +909,133 @@ def test_failed_attempt_leaves_no_eyes(point, world, monkeypatch):
     assert len(applied_rows(w)) == 1 and note_paths(w) == ["archive/노트1.md", "archive/노트2.md"]
 
 
-# ---- 리뷰 1-4: 연결돼 있으면 미룬 답장은 다음 점검(CHECK_INTERVAL) 안에 다시 시도한다 ----
+# ---- 리뷰 1-4·2: 5분 재시도는 LLM 전에 막힌 것(접근·lock·일시적 Slack 오류)만 ----
 
 def _hold_lock(w):
     return acquire(w.cfg, "routine", ROUTINE_TTL, LATER, sleep=lambda s: None, sb_home=w.sb_home)
 
 
-DEFERRALS = {  # 첫 시도를 미루게 하는 것 → 되돌리는 것
-    "busy": (lambda w, b: _hold_lock(w), lambda w, b, held: held.release()),
-    "llm-failed": (lambda w, b: setattr(b._llm, "error", LlmError("x")),
-                   lambda w, b, held: setattr(b._llm, "error", None)),
-    "slack-error": (lambda w, b: _fail_check(w), lambda w, b, held: w.fake.hooks.clear()),
-    "thread-read-error": (lambda w, b: w.fake.fail_next("conversations.replies", "internal_error"), None),
+def _setup_busy(w, b, mp):
+    held = _hold_lock(w)
+    return held.release
+
+
+def _setup_access(w, b, mp):
+    b.recheck = lambda: False
+    return lambda: delattr(b, "recheck")
+
+
+def _setup_llm(w, b, mp):
+    b._llm.error = LlmError("사용량 한도")
+    return lambda: setattr(b._llm, "error", None)
+
+
+def _setup_slack(error):
+    def f(w, b, mp):
+        w.fake.fail_next("reactions.add", error)  # 👀 달기(LLM 전)에서
+        return lambda: None
+    return f
+
+
+def _setup_exception(w, b, mp):
+    mp.setattr(bot, "append_jsonl", _raise(OSError("disk")))  # LLM 뒤에서
+    return mp.undo
+
+
+# 끝 상태 → (첫 시도의 LLM 호출, 다음 tick에 다시 훑는가, 그때 LLM 호출)
+END_STATES = {
+    "applied": (None, 1, False, 0),
+    "skipped-busy": (_setup_busy, 0, True, 1),
+    "skipped-access": (_setup_access, 0, True, 1),
+    "llm-failed": (_setup_llm, 1, False, 0),
+    "slack-permanent": (_setup_slack("missing_scope"), 0, False, 0),
+    "slack-transient": (_setup_slack("internal_error"), 0, True, 1),
+    "exception": (_setup_exception, 1, False, 0),
 }
 
 
-@pytest.mark.parametrize("why,via", [(why, via) for why in DEFERRALS for via in ("sweep", "event")
-                                     if not (why == "thread-read-error" and via == "event")])  # 이벤트는 스레드를 읽지 않음
-def test_deferred_reply_retried_next_tick(why, via, world):
+@pytest.mark.parametrize("state,via", [(s_, v) for s_ in END_STATES for v in ("sweep", "event")
+                                       if not (s_ == "exception" and v == "sweep")])
+def test_retry_only_before_llm(state, via, world, monkeypatch):
+    """한 답장에 대한 LLM 호출 수는 5분 재시도로 늘지 않는다. (sweep 안의 예외는 훑기 전체를 멈추는 넘긴 지적이라
+    표에서 뺐다.)"""
     w = world
+    setup, first_llm, retried, later_llm = END_STATES[state]
     clock = Clock(LATER)
     b = make_bot(w, [Access(OK, "ok")], clock=clock)
-    defer, undo = DEFERRALS[why]
-    held = defer(w, b)
+    undo = setup(w, b, monkeypatch) if setup else None
     b.tick()
     if via == "event":
         b._queue.queue.clear()  # 연결 때 훑기 대신 실시간 이벤트로 받는다
         b.enqueue(("reply", reply_of(w)))
     b.drain()
-    assert w.fake.reactions(DM, w.reply_ts) == {} and b.retry  # ✅ 없음, 👀도 없음
+    assert b._llm.calls == first_llm
     if undo is not None:
-        undo(w, b, held)
+        undo()
     clock.advance(5)
     b.tick()
-    assert b.pending() == [("sweep", None)]
+    assert (b.pending() == [("sweep", None)]) is retried
     b.drain()
-    assert len(applied_rows(w)) == 1 and not b.retry
-    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
+    assert b._llm.calls == first_llm + later_llm
+    b._sweep_later()  # 다른 답장 때문에 다시 훑어도
+    b.drain()
+    assert b._llm.calls == first_llm + later_llm  # 이 답장의 LLM은 다시 부르지 않는다
+    # 반영됨: 처음부터 또는 5분 재시도로. LLM 실패·영구 오류·예외는 봇이 접고 루틴 catch_up이 받는다
+    assert (len(applied_rows(w)) == 1) is (state in ("applied", "skipped-busy", "skipped-access", "slack-transient"))
+
+
+def test_parked_reply_goes_to_routine(world):
+    """봇이 다시 하지 않는 답장(LLM 실패)은 루틴 catch_up이 받는다."""
+    w = world
+    b = make_bot(w, [Access(OK, "ok")])
+    b._llm.error = LlmError("시간 초과")
+    b.tick()
+    b.drain()
+    assert b.parked and applied_rows(w) == []
+    result, _ = run_catch_up(w)
+    assert result.counts["applied"] == 1
+
+
+def test_edited_reply_is_not_parked(world):
+    w = world
+    b = make_bot(w, [Access(OK, "ok")])
+    b._llm.error = LlmError("x")
+    b.tick()
+    b.drain()
+    b._llm.error = None
+    w.fake.find(DM, w.reply_ts)["text"] = "1번 제외. 틀림"  # 사용자가 고침
+    b._sweep_later()
+    b.drain()
+    assert len(applied_rows(w)) == 1
+
+
+# 리뷰 2-4: 👀를 단 쪽 × 끝 → 남는 👀
+@pytest.mark.parametrize("eyes_by,end,eyes_left", [
+    ("this", "applied", False),
+    ("this", "llm-failed", False),
+    ("this", "exception", False),
+    ("other", "applied", False),  # ✅로 끝나면 남은 👀도 정리한다
+    ("other", "llm-failed", True),
+    ("other", "exception", True),
+])
+def test_eyes_removed_only_by_owner(eyes_by, end, eyes_left, world, monkeypatch):
+    w = world
+    if eyes_by == "other":  # 죽은 봇이 남긴 👀 → 루틴이 처리한다
+        w.fake.api.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    llm = FakeLlm(EXCLUDE_1_2, error=LlmError("x") if end == "llm-failed" else None)
+    if end == "exception":
+        monkeypatch.setattr(bot, "append_jsonl", _raise(OSError("disk")))
+    ctx = routine_ctx(w, llm=llm)
+    env = bot.Env(cfg=w.cfg, api=w.fake.api, holder="routine", llm=llm, now=lambda: LATER, log=lambda s: None,
+                  device=w.cfg.device, store=ctx.store, lock=ctx.lock)
+    try:
+        try:
+            bot.process_reply(env, reply_of(w))
+        except OSError:
+            pass
+    finally:
+        ctx.lock.release()
+    assert ("eyes" in w.fake.reactions(DM, w.reply_ts)) is eyes_left
 
 
 def test_no_retry_sweep_when_nothing_deferred(world):

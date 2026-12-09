@@ -38,8 +38,11 @@ EYES = "eyes"
 CHECK = "white_check_mark"
 CATCH_UP_DAYS = 14
 APPLIED_STATES = ("applied", "repaired")
-# 다시 시도하면 될 수 있는 결과. skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 넣지 않는다
-RETRY_STATES = ("skipped-access", "skipped-busy", "llm-failed", "slack-error")
+# 봇의 5분 재시도 규칙 (리뷰 2): LLM을 부르기 전에 막힌 것과 일시적 Slack 오류만 다시 한다.
+# LLM 실패와 다시 해도 같은 오류는 봇이 다시 하지 않고(PARK) 루틴의 하루 한 번 catch_up에 맡긴다.
+# skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 어느 쪽도 아니다.
+RETRY_STATES = ("skipped-access", "skipped-busy", "slack-transient")
+PARK_STATES = ("llm-failed", "slack-error", "error")
 
 
 def _now() -> datetime:
@@ -196,21 +199,26 @@ def process_reply(env: Env, reply: Reply) -> str:
     👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 👀를 떼고 나간다(리뷰 1-3). 그래야 다음
     훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 프로세스가 죽어 남은 👀는 루틴 catch_up이
     받는다(루틴은 👀를 보지 않는다). 예외(SlackError·OSError 등)는 그대로 낸다."""
-    if not _react(env, reply, EYES) and env.holder == "bot":
+    mine = _react(env, reply, EYES)  # 이 시도가 👀를 달았는가
+    if not mine and env.holder == "bot":
         env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")
         return "skipped-other"
     try:
         result = _attempt(env, reply)
     except Exception:
-        _unreact(env, reply, EYES)
+        if mine:
+            _unreact(env, reply, EYES)
         raise
-    if result not in APPLIED_STATES:
-        _unreact(env, reply, EYES)
+    if result not in APPLIED_STATES and mine:
+        _unreact(env, reply, EYES)  # 남(죽은 봇)이 단 👀는 떼지 않는다 (리뷰 2-4). ✅로 끝나면 _finish가 뗀다
     return result
 
 
 def _attempt(env: Env, reply: Reply) -> str:
-    """👀를 단 뒤의 한 번. applied·repaired면 ✅까지 달고 👀를 뗐다."""
+    """👀를 단 뒤의 한 번. applied·repaired면 ✅까지 달고 👀를 뗐다.
+    LLM(interpret)은 막힐 수 있는 것(접근, lock)을 모두 지난 뒤 lock 안에서 부른다(리뷰 2-3): skipped-access·
+    skipped-busy는 LLM을 부르지 않은 채 끝나므로 5분마다 다시 해도 LLM 비용이 없다. lock을 LLM 동안 쥐는 것은
+    루틴 catch_up과 같다(봇 lock TTL 300초 > LLM 시간 제한 180초, 반영 전에 refresh)."""
     cfg = env.cfg
     date = find_by_message_ref(cfg, reply.thread_ts)
     if date is None:
@@ -219,10 +227,6 @@ def _attempt(env: Env, reply: Reply) -> str:
     if row is not None:
         _finish(env, reply, row)
         return "repaired"
-    try:
-        plan = interpret(env.llm, _report(env, date), reply.text, thread_history(cfg, reply.thread_ts))
-    except LlmError as e:
-        return _leave(env, reply, f"해석 실패: {e}", "llm-failed")
     if env.access_ok is not None and not env.access_ok():
         return _leave(env, reply, "드라이브 접근 확인 전", "skipped-access")
     lock = env.lock
@@ -236,6 +240,10 @@ def _attempt(env: Env, reply: Reply) -> str:
         row = _applied_row(cfg, reply.ts)  # lock 안에서 다시 본다
         result = "repaired" if row is not None else "applied"
         if row is None:
+            try:
+                plan = interpret(env.llm, _report(env, date), reply.text, thread_history(cfg, reply.thread_ts))
+            except LlmError as e:
+                return _leave(env, reply, f"해석 실패: {e}", "llm-failed")
             row = _apply(env, reply, date, plan, lock)
     finally:
         if owned is not None:
@@ -311,10 +319,26 @@ def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> Li
     return out
 
 
-def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DAYS) -> Tuple[int, int]:
+def try_reply(env: Env, reply: Reply) -> str:
+    """process_reply의 결과, 또는 Slack 오류면 slack-transient/slack-error."""
+    try:
+        return process_reply(env, reply)
+    except SlackError as e:
+        env.log(f"답장 {reply.ts}: Slack 오류: {e}")
+        return "slack-transient" if e.transient else "slack-error"
+
+
+def park_key(reply: Reply) -> Tuple[str, str]:
+    """봇이 다시 하지 않을 답장의 열쇠. 글이 바뀌면(고친 답장) 다른 열쇠다."""
+    return (reply.ts, reply.text)
+
+
+def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DAYS,
+          parked: Optional[set] = None) -> Tuple[int, int]:
     """최근 보고 스레드의 ✅ 없는 답장을 차례로 처리한다. (반영한 수, 미룬 수).
-    미룬 수는 다시 시도하면 될 수 있는 것(RETRY_STATES)과 읽지 못한 스레드다. 0이 아니면 봇은 다음 점검 때
-    다시 훑는다. 한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
+    미룬 수는 5분 재시도 대상(RETRY_STATES)과 일시적 오류로 읽지 못한 스레드다. 0이 아니면 봇은 다음 점검 때
+    다시 훑는다. parked(봇만)를 주면 그 안의 답장은 건너뛰고, PARK_STATES로 끝난 답장을 넣는다.
+    한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
     bot_user_id = str(env.api.call("auth.test").get("user_id") or "")  # type: ignore[attr-defined]
     done = deferred = 0
     for date, ref in recent_report_refs(env.cfg, today, days):
@@ -322,18 +346,19 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
             messages = _replies(env.api, channel, ref)
         except SlackError as e:
             env.log(f"보고 {date} 스레드를 읽지 못함 ({ref}): {e}")
-            deferred += 1
+            if e.transient:
+                deferred += 1
             continue
         for reply in pending_replies(messages, channel, user, bot_user_id):
-            try:
-                result = process_reply(env, reply)
-            except SlackError as e:
-                env.log(f"답장 {reply.ts}: Slack 오류로 미룸: {e}")
-                result = "slack-error"
+            if parked is not None and park_key(reply) in parked:
+                continue
+            result = try_reply(env, reply)
             if result in APPLIED_STATES:
                 done += 1
             elif result in RETRY_STATES:
                 deferred += 1
+            elif result in PARK_STATES and parked is not None:
+                parked.add(park_key(reply))
     return done, deferred
 
 
@@ -489,6 +514,7 @@ class Bot:
         self._queue: "queue.Queue" = queue.Queue()
         self.client = None
         self.retry = False  # 미룬 답장이 있음 → 연결돼 있으면 다음 tick에 훑는다 (리뷰 1-4)
+        self.parked: set = set()  # 봇이 다시 하지 않을 답장(park_key). 루틴 catch_up이 받는다 (리뷰 2)
         self.channel = messenger.channel()
         self.user = messenger.user
 
@@ -605,19 +631,25 @@ class Bot:
         kind, arg = job
         try:
             if kind == "reply":
-                if process_reply(self.env(), arg) in RETRY_STATES:
+                if park_key(arg) in self.parked:
+                    return
+                result = try_reply(self.env(), arg)
+                if result in RETRY_STATES:
                     self.retry = True
+                elif result in PARK_STATES:
+                    self.parked.add(park_key(arg))
             elif kind == "action":
                 handle_action(self.env(), arg, self.user)
             elif kind == "sweep":
-                done, deferred = sweep(self.env(), self.channel, self.user, self._clock().date().isoformat())
+                done, deferred = sweep(self.env(), self.channel, self.user, self._clock().date().isoformat(),
+                                       parked=self.parked)
                 self.log(f"훑기: 답장 {done}개 반영, {deferred}개 미룸")
                 if deferred:
                     self.retry = True
-        except Exception as e:  # 작업 하나의 실패로 봇이 멈추지 않는다. ✅가 없으니 다음 훑기가 다시 본다
+        except Exception as e:  # 작업 하나의 실패로 봇이 멈추지 않는다. 다시 하지 않고 루틴 catch_up에 맡긴다
             self.log(f"작업 실패 ({kind}): {type(e).__name__}: {e}")
-            if kind != "action":
-                self.retry = True
+            if kind == "reply":
+                self.parked.add(park_key(arg))
 
     def drain(self) -> None:
         """큐에 있는 작업을 지금 스레드에서 차례로 한다 (테스트용)."""

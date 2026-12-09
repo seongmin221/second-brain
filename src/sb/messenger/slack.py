@@ -40,6 +40,16 @@ class SlackError(MessengerError):
         self.error = error
         super().__init__(f"Slack {method}: {error}" + (f" ({detail})" if detail else ""))
 
+    @property
+    def transient(self) -> bool:
+        """잠시 뒤 다시 하면 될 수 있는 오류(네트워크, 한도, Slack 서버 쪽). 나머지(thread_not_found,
+        missing_scope, invalid_auth 등)는 다시 해도 같다 (리뷰 2-2)."""
+        return self.error in TRANSIENT_ERRORS or self.error.startswith("http-5")
+
+
+TRANSIENT_ERRORS = frozenset({"network", "ratelimited", "internal_error", "fatal_error", "service_unavailable",
+                              "request_timeout", "team_added_to_org"})
+
 
 def bot_service(purpose: str) -> str:
     return f"dev.second-brain.{purpose}.slack-bot"
