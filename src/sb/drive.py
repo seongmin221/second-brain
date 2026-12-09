@@ -6,7 +6,8 @@
 
 판정할 앞 칸이 판정되기 전(올라간 것을 보거나 쓸모없다고 볼 때까지)에는 새 probe로 덮어쓰지 않는다
 (리뷰 2-1). 5분마다 번갈아 덮어쓰면 판정할 칸이 늘 5분 전 것이라 업로드(15분–1시간)를 따라잡지 못한다.
-- 업로드를 3시간(STUCK_AFTER) 넘게 못 보면 stuck: 기준은 아직 올라가지 않은 그 probe를 쓴 시각이다.
+- 업로드를 3시간(STUCK_AFTER) 넘게 못 보면 stuck: 기준은 이 기기가 그 probe를 "안 올라감"으로 처음 본 시각
+  (로컬 `probe-first-miss` = "<probe ts> <처음 본 시각>")이다. 잠자기 뒤 거짓 알림을 막는다 (리뷰 3-5).
 - 올라갔어도 3시간 넘게 전에 쓴 probe는 "지금" 업로드된다는 증거가 아니므로 통과시키지 않고 새 probe를 쓰게 한다.
 - 로컬 `probe-judged`에 판정을 마친 probe의 ts를 둔다. write_probe는 앞 칸의 ts가 이것과 같을 때만 새로 쓴다.
 """
@@ -111,9 +112,23 @@ def _older_than(now: datetime, ts: str, seconds: float) -> bool:
         return False
 
 
+def _first_miss(cfg: Config, ts: str, now: datetime, sb_home: Path, record: bool) -> datetime:
+    """이 probe(ts)를 "안 올라감"으로 처음 본 시각. record면 처음일 때 지금으로 적는다."""
+    mark = (local_get(cfg, "probe-first-miss", sb_home) or "").split(" ")
+    if len(mark) == 2 and mark[0] == ts:
+        try:
+            return datetime.fromisoformat(mark[1])
+        except ValueError:
+            pass
+    if record:
+        local_set(cfg, "probe-first-miss", f"{ts} {now.isoformat()}", sb_home)
+    return now
+
+
 def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
-                 uploaded: Callable[[Path], Optional[bool]] = is_uploaded) -> Access:
-    """방금 쓴 칸이 아닌 앞 칸의 probe가 업로드됐는지 본다. 기다리지 않는다."""
+                 uploaded: Callable[[Path], Optional[bool]] = is_uploaded, record: bool = True) -> Access:
+    """방금 쓴 칸이 아닌 앞 칸의 probe가 업로드됐는지 본다. 기다리지 않는다.
+    record=False(doctor)면 로컬 판정 상태(probe-judged, probe-first-miss)를 바꾸지 않는다 (리뷰 3-9)."""
     current = local_get(cfg, "probe-slot", sb_home)
     if current not in SLOTS:
         return Access(False, "앞 probe 없음")
@@ -123,13 +138,16 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         return Access(False, "앞 probe 없음")
     path = probe_path(cfg, other)
 
-    stuck = _older_than(now, ts, STUCK_AFTER)  # 아직 올라가지 않은 그 probe를 쓴 시각부터 잰다
+    def judged() -> None:
+        if record:
+            local_set(cfg, "probe-judged", ts, sb_home)
 
     def not_ok(reason: str, not_cloud: bool = False) -> Access:
+        stuck = (now - _first_miss(cfg, ts, now, sb_home, record)).total_seconds() > STUCK_AFTER
         return Access(False, reason, stuck, not_cloud)
 
     def unusable(reason: str) -> Access:  # 기다려도 올라가지 않을 probe: 판정을 마쳐 새 probe를 쓰게 한다
-        local_set(cfg, "probe-judged", ts, sb_home)
+        judged()
         return Access(False, reason)
 
     try:
@@ -144,8 +162,8 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         return unusable(f"앞 probe의 ts가 기록과 다름 ({other}: {data.get('ts')} ≠ {ts}), 새 probe를 씀")
     result = uploaded(path)
     if result is True:
-        local_set(cfg, "probe-judged", ts, sb_home)
-        if stuck:
+        judged()
+        if _older_than(now, ts, STUCK_AFTER):  # 오래된 probe는 "지금" 올라간다는 증거가 아니다 (ts 기준)
             return Access(False, f"앞 probe가 오래됨({ts} 쓴 probe, 새 probe를 씀)")
         return Access(True, f"업로드됨({ts} 쓴 probe)")
     if result is False:

@@ -99,8 +99,9 @@ def test_check_not_uploaded(env):
 def test_check_stuck_after_3h(env):
     cfg, home = env
     write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(hours=3), home)
-    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=1), home, uploaded=Rec(False))
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    assert check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False)).stuck is False  # 처음 봄
+    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=7), home, uploaded=Rec(False))
     assert not acc.ok and acc.stuck is True
 
 
@@ -171,7 +172,8 @@ def test_check_not_cloud_reason(env):
     cfg, home = env
     write_probe(cfg, T0, home)
     write_probe(cfg, T0 + timedelta(hours=3, minutes=1), home)
-    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(None))
+    check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(None))  # 처음 봄
+    acc = check_access(cfg, T0 + timedelta(hours=6, minutes=3), home, uploaded=Rec(None))
     assert not acc.ok and acc.not_cloud and acc.stuck
     assert acc.reason == "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)"
     acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(False))
@@ -208,13 +210,17 @@ def test_check_stale_uploaded_probe(env):
     assert write_probe(cfg, T0 + timedelta(hours=3, minutes=2), home) == probe_path(cfg, "a")
 
 
-def test_check_stuck_measured_from_unjudged_probe(env):
-    """3시간은 아직 올라가지 않은 그 probe를 쓴 시각부터 잰다."""
+def test_check_stuck_resets_for_new_probe(env):
+    """처음 본 시각은 probe마다 따로 잰다. 새 probe로 바뀌면 다시 0부터."""
     cfg, home = env
     write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(hours=2), home)
-    assert check_access(cfg, T0 + timedelta(hours=2, minutes=59), home, uploaded=Rec(False)).stuck is False
-    assert check_access(cfg, T0 + timedelta(hours=3, minutes=1), home, uploaded=Rec(False)).stuck is True
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))
+    probe_path(cfg, "a").unlink()  # 쓸모없는 probe → 새 probe
+    check_access(cfg, T0 + timedelta(hours=1), home, uploaded=Rec(True))
+    write_probe(cfg, T0 + timedelta(hours=1), home)
+    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=7), home, uploaded=Rec(False))
+    assert acc.stuck is False
 
 
 def test_unusable_probe_is_replaced(env):
@@ -225,3 +231,28 @@ def test_unusable_probe_is_replaced(env):
     probe_path(cfg, "a").unlink()
     assert not check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(True)).ok
     assert write_probe(cfg, T0 + timedelta(minutes=10), home) == probe_path(cfg, "a")
+
+
+
+def test_stuck_measured_from_first_local_miss(env):
+    """리뷰 3-5: 잠자기 뒤 처음 본 "안 올라감"부터 3시간을 잰다(probe ts가 아니라)."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    wake = T0 + timedelta(hours=10)  # 밤새 잠잠
+    assert check_access(cfg, wake, home, uploaded=Rec(False)).stuck is False
+    assert check_access(cfg, wake + timedelta(hours=2, minutes=59), home, uploaded=Rec(False)).stuck is False
+    assert check_access(cfg, wake + timedelta(hours=3, minutes=1), home, uploaded=Rec(False)).stuck is True
+    acc = check_access(cfg, wake + timedelta(minutes=5), home, uploaded=Rec(True))
+    assert not acc.ok and "오래됨" in acc.reason  # 오래된 probe 규칙은 그대로(ts 기준)
+
+
+def test_check_without_record(env):
+    """리뷰 3-9: record=False는 판정 상태(probe-judged, 처음 본 시각)를 바꾸지 않는다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    before = sorted((p.name, p.read_text()) for p in (home / "state" / "personal").iterdir())
+    check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False), record=False)
+    check_access(cfg, T0 + timedelta(minutes=7), home, uploaded=Rec(True), record=False)
+    assert sorted((p.name, p.read_text()) for p in (home / "state" / "personal").iterdir()) == before
