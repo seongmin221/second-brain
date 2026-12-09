@@ -333,9 +333,12 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         for p in store.problems:
             log(f"노트 문제: {p}")
 
-        def llm_call(prompt: str, schema: dict, **kw) -> "llm.LlmResult":
+        def llm_call(prompt: str, schema: dict, *, model: str = llm.DEFAULT_MODEL,
+                     max_turns: int = llm.DEFAULT_MAX_TURNS, timeout: float = llm.DEFAULT_TIMEOUT) -> "llm.LlmResult":
+            """단계가 정하는 것은 model·max_turns·timeout뿐이다. brain_root·log·run은 루틴이 정한다 (리뷰 4-7)."""
             _within(lambda: lock.refresh(clock()), "lock 갱신")
-            return llm.run_json(prompt, schema, brain_root=cfg.brain_root, log=log, **kw)
+            return llm.run_json(prompt, schema, brain_root=cfg.brain_root, model=model, max_turns=max_turns,
+                                timeout=timeout, log=log)
 
         ctx = RunContext(cfg, now, today, run_id, store, report, lock, messenger, llm_call, log)
 

@@ -651,3 +651,30 @@ def test_doctor_does_not_record_probe_state(env):
     routine.doctor(env.cfg, NOW, sb_home=env.home, access=access, ping=env.ping,
                    run=lambda *a, **kw: SimpleNamespace(returncode=0))
     assert seen == [False]
+
+
+# ---- 리뷰 4 ----
+
+def test_ctx_llm_signature(env, steps_mod, monkeypatch):
+    """리뷰 4-7 불변식: ctx.llm은 model·max_turns·timeout만 받고, brain_root·log는 루틴이 정한다."""
+    import inspect
+    seen = []
+    monkeypatch.setattr(routine.llm, "run_json", lambda prompt, schema, **kw: seen.append(kw) or "r")
+    results = {}
+
+    def use(ctx):
+        params = inspect.signature(ctx.llm).parameters
+        results["params"] = sorted(params)
+        assert ctx.llm("p", {}, model="haiku", max_turns=3, timeout=5) == "r"
+        assert ctx.llm("p", {}) == "r"
+        for bad in ({"brain_root": "/x"}, {"log": print}, {"run": None}):
+            try:
+                ctx.llm("p", {}, **bad)
+            except TypeError:
+                continue
+            raise AssertionError(f"{bad}를 받아들임")
+        return StepResult("ok")
+    assert env.run(steps=[steps_mod.make("one", use)]).status == "ran"
+    assert results["params"] == ["max_turns", "model", "prompt", "schema", "timeout"]
+    assert seen[0]["model"] == "haiku" and seen[0]["brain_root"] == env.brain and callable(seen[0]["log"])
+    assert seen[1]["model"] == routine.llm.DEFAULT_MODEL and seen[1]["max_turns"] == routine.llm.DEFAULT_MAX_TURNS

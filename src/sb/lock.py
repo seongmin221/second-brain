@@ -158,8 +158,9 @@ def acquire(cfg: Config, holder: str, ttl: int, now: datetime, pid: Optional[int
 
 
 @contextlib.contextmanager
-def held(cfg: Config, holder: str, ttl: int, now: datetime, **kw) -> Iterator[Lock]:
-    lock = acquire(cfg, holder, ttl, now, **kw)
+def held(cfg: Config, holder: str, ttl: int, now: datetime, *, pid: Optional[int] = None,
+         sleep: Callable[[float], None] = time.sleep, sb_home: Optional[Path] = None) -> Iterator[Lock]:
+    lock = acquire(cfg, holder, ttl, now, pid=pid, sleep=sleep, sb_home=sb_home)
     try:
         yield lock
     finally:

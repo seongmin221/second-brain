@@ -86,9 +86,14 @@ def _parse(stdout: str) -> dict:
     return data
 
 
-def run_json(prompt: str, schema: dict, *, brain_root: Path, model: str = "sonnet", max_turns: int = 30,
-             timeout: float = 900, run: Callable = run_group, log: Optional[Callable[[str], None]] = None
-             ) -> LlmResult:
+DEFAULT_MODEL = "sonnet"
+DEFAULT_MAX_TURNS = 30
+DEFAULT_TIMEOUT = 900.0
+
+
+def run_json(prompt: str, schema: dict, *, brain_root: Path, model: str = DEFAULT_MODEL,
+             max_turns: int = DEFAULT_MAX_TURNS, timeout: float = DEFAULT_TIMEOUT, run: Callable = run_group,
+             log: Optional[Callable[[str], None]] = None) -> LlmResult:
     argv = build_argv(schema, brain_root, model, max_turns)
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "SB_DISABLE_HOOKS": "1"}
