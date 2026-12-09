@@ -309,3 +309,14 @@ def test_write_failure_after_move_moves_back(store, brain, monkeypatch, op):
         store.move_tier(a.note_id, "important") if op == "move_tier" else store.archive(a.note_id, "제외")
     assert (brain / a.path).read_text() == original
     assert not (brain / "important" / (brain / a.path).name).exists() and not list((brain / "archive").glob("*.md"))
+
+
+def test_move_tier_keeps_subfolder(store, brain):
+    """리뷰 2-8: 하위 폴더 노트를 옮겨도 하위 경로를 유지한다."""
+    (brain / "base" / "swift").mkdir(parents=True, exist_ok=True)
+    (brain / "base" / "swift" / "옵셔널.md").write_text("---\nid: 20261201-sw01\ntype: lesson\ntier: base\nsummary: s\n---\n\n본문\n")
+    store.scan()
+    m = store.move_tier("20261201-sw01", "important")
+    assert m.path == "important/swift/옵셔널.md" and (brain / m.path).exists()
+    with pytest.raises(OpError):
+        store.move_tier("20261201-sw01", "important")

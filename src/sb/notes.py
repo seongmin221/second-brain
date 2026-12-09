@@ -235,9 +235,12 @@ class NoteStore:
             raise OpError("작업 일지(project)는 계층을 옮기지 않음")
         if self._in_archive(note.path):
             raise OpError(f"보관된 노트는 계층을 옮기지 않음: {self.rel(note.path)}")
-        dst = self.root / to_tier / note.path.name
-        if dst == note.path:
+        parts = self.rel(note.path).split("/")
+        if parts[0] not in TIERS:  # 지금 계층은 rel 경로의 첫 조각이다 (리뷰 2-8)
+            raise OpError(f"계층 폴더 밖의 노트는 옮기지 않음: {self.rel(note.path)}")
+        if parts[0] == to_tier:
             raise OpError(f"이미 {to_tier}에 있음: {self.rel(note.path)}")
+        dst = self.root.joinpath(to_tier, *parts[1:])  # 하위 경로를 유지한다
         if dst.exists():
             raise OpError(f"옮길 곳에 이미 파일이 있음: {self.rel(dst)}")
         meta = {**note.meta, "tier": to_tier, "modified": self._today()}
