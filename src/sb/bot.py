@@ -4,9 +4,10 @@
   1. 👀를 단다. 봇이면 already_reacted일 때 손을 뗀다(다른 기기의 봇이 처리 중, D86).
   2. 스레드 → 보고 날짜. 보고 스레드가 아니면 손을 뗀다.
   3. 이미 반영한 답장(state/slack/applied.jsonl)이면 ✅만 고친다.
-  4. LLM으로 해석한다(lock 밖. 길어도 lock을 오래 쥐지 않게).
-  5. (봇) 접근 확인, 6. (봇) lock. 안 되면 👀를 떼고 남긴다 → 다음 catch_up·연결 때 훑기가 처리한다.
-  7. lock 안에서 applied.jsonl을 다시 본다. 8. 항목마다 제외·되돌리기 → applied.jsonl 한 줄.
+  4. (봇) 접근 확인, 5. (봇) lock. 안 되면 👀를 떼고 남긴다 → 봇이 연결돼 있으면 다음 점검(5분) 때 다시 훑는다.
+  6. lock 안에서 applied.jsonl을 다시 본다.
+  7. LLM으로 해석한다(lock 안. LLM 전에 막히는지 먼저 본다, 리뷰 2). 실패하면 봇은 접고 루틴 catch_up이 받는다.
+  8. 항목마다 제외·되돌리기 → applied.jsonl 한 줄.
   9. ✅를 달고 👀를 뗀다. 10. 스레드에 되짚는 답.
 끊긴 뒤 다시 처리해도 같은 결과다: 항목마다 "이미 된 상태"를 보고(sb.exclude), applied.jsonl과 ✅가 남은 단계를 고른다.
 
@@ -42,7 +43,7 @@ APPLIED_STATES = ("applied", "repaired")
 # LLM 실패와 다시 해도 같은 오류는 봇이 다시 하지 않고(PARK) 루틴의 하루 한 번 catch_up에 맡긴다.
 # skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 어느 쪽도 아니다.
 RETRY_STATES = ("skipped-access", "skipped-busy", "slack-transient")
-PARK_STATES = ("llm-failed", "slack-error", "error")
+PARK_STATES = ("llm-failed", "slack-error")  # 작업 예외도 봇이 접는다(Bot._do)
 
 
 def _now() -> datetime:
@@ -196,9 +197,10 @@ def _finish(env: Env, reply: Reply, row: dict) -> None:
 
 def process_reply(env: Env, reply: Reply) -> str:
     """결과: applied, repaired, skipped-other, skipped-access, skipped-busy, llm-failed.
-    👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 👀를 떼고 나간다(리뷰 1-3). 그래야 다음
-    훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 프로세스가 죽어 남은 👀는 루틴 catch_up이
-    받는다(루틴은 👀를 보지 않는다). 예외(SlackError·OSError 등)는 그대로 낸다."""
+    👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 이 시도가 단 👀만 떼고 나간다(리뷰 1-3,
+    리뷰 2-4). 그래야 다음 훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 남(죽은 봇)이 단
+    👀는 떼지 않고, 루틴 catch_up이 반영해 ✅를 달 때 정리한다(루틴은 👀를 보지 않는다).
+    예외(SlackError·OSError 등)는 그대로 낸다."""
     mine = _react(env, reply, EYES)  # 이 시도가 👀를 달았는가
     if not mine and env.holder == "bot":
         env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")

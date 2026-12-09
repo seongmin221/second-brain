@@ -554,3 +554,10 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 - **`sweep` 안의 예외:** `process_reply`가 `SlackError` 밖의 예외(OSError 등)로 끝나면 훑기 전체가 멈춘다. 남은 답장은 다음 훑기·`catch_up`이 본다. 봇에서는 그 답장이 접히지 않아, 다른 미룸 때문에 다시 훑으면 그 답장의 LLM을 다시 부를 수 있다.
 - **`http.client.IncompleteRead`:** 응답을 읽다 끊긴 `HTTPException`이 `SlackError`로 바뀌지 않는다.
 - **첨부 파일 답장:** subtype `file_share` 답장은 무시된다(`REPLY_SUBTYPES`는 `thread_broadcast`만).
+
+리뷰 3 (사용자 결정: 재시도 장치의 가장자리는 덧대지 않는다. 모두 드문 순간의 처리 지연이고 하루 한 번 루틴 `catch_up`이 받는다):
+- **연결 때 훑기의 `auth.test` 실패:** 훑기 맨 앞 `auth.test`가 일시적 오류로 실패하면 retry가 켜지지 않는다. 다음 실시간 이벤트나 `catch_up`이 받는다.
+- **LLM 전 예외도 접힘:** LLM 전 단계의 OSError·TimeoutError도 `parked`로 접힌다. 원리상 "LLM을 부른 뒤에만 접는다"가 맞는 규칙이고, 다음에 손볼 때 이 규칙으로 바꾼다.
+- **영구로 분류되는 일시 오류:** `bad-response`, `http-408` 등이 `SlackError.transient`에서 영구 오류로 분류된다.
+- **LLM 뒤 lock refresh 없음:** LLM 뒤 `_apply` 전에 lock을 refresh하지 않는다(항목마다 refresh는 함). brain scan이 아주 크면 TTL이 지날 수 있다.
+- **동기화 전 보고:** 보고 JSON이 아직 이 기기에 동기화되지 않았으면 답장을 skipped-other(보고 스레드 아님)로 판정해 봇이 다시 보지 않는다(리뷰 전부터 있던 것). `catch_up`이 받는다.
