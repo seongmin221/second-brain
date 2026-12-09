@@ -37,6 +37,8 @@ def test_write_probe_alternates(env):
     cfg, home = env
     slots = []
     for i in range(3):
+        if i == 2:  # 판정할 칸(a)이 올라간 것을 본 뒤에만 a를 다시 쓴다 (리뷰 2-1)
+            assert check_access(cfg, T0 + timedelta(minutes=9), home, uploaded=Rec(True)).ok
         p = write_probe(cfg, T0 + timedelta(minutes=5 * i), home)
         data = json.loads(p.read_text())
         assert set(data) == {"v", "device", "slot", "ts"} and data["device"] == "mac-mini-seongmin"
@@ -53,11 +55,16 @@ def test_write_probe_brain_missing(tmp_path):
     assert not (tmp_path / "nope").exists()
 
 
-def test_pending_since_set_once(env):
+def test_write_waits_until_judged(env):
+    """리뷰 2-1: 판정할 칸이 올라가기 전에는 새 probe로 덮어쓰지 않는다."""
     cfg, home = env
-    write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(minutes=5), home)
-    assert local_get(cfg, "probe-pending-since", home) == T0.isoformat()
+    assert write_probe(cfg, T0, home) is not None                         # a
+    assert write_probe(cfg, T0 + timedelta(minutes=5), home) is not None  # b (앞 칸이 아직 없음)
+    a = probe_path(cfg, "a").read_text()
+    assert write_probe(cfg, T0 + timedelta(minutes=10), home) is None     # a가 판정 전 → 쓰지 않음
+    assert check_access(cfg, T0 + timedelta(minutes=11), home, uploaded=Rec(False)).ok is False
+    assert write_probe(cfg, T0 + timedelta(minutes=15), home) is None
+    assert probe_path(cfg, "a").read_text() == a and local_get(cfg, "probe-slot", home) == "b"
 
 
 def test_check_no_previous(env):
@@ -77,7 +84,7 @@ def test_check_uses_other_slot(env):
     rec = Rec(True)
     acc = check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=rec)
     assert acc.ok and rec.paths == [probe_path(cfg, "a")]
-    assert local_get(cfg, "probe-pending-since", home) is None
+    assert local_get(cfg, "probe-judged", home) == T0.isoformat()
 
 
 def test_check_not_uploaded(env):
@@ -86,7 +93,7 @@ def test_check_not_uploaded(env):
     write_probe(cfg, T0 + timedelta(minutes=5), home)
     acc = check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))
     assert not acc.ok and "업로드되지 않음" in acc.reason and acc.stuck is False
-    assert local_get(cfg, "probe-pending-since", home) == T0.isoformat()
+    assert local_get(cfg, "probe-judged", home) is None
 
 
 def test_check_stuck_after_3h(env):
@@ -169,3 +176,52 @@ def test_check_not_cloud_reason(env):
     assert acc.reason == "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)"
     acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(False))
     assert not acc.not_cloud
+
+
+def test_continuous_work_passes(env):
+    """리뷰 2-1 재현: 5분마다 깨우고 업로드에 30분 걸려도, 쉬지 않고 일하는 중에 판정이 통과한다."""
+    cfg, home = env
+    upload_delay = timedelta(minutes=30)
+    passed = None
+    for i in range(0, 25):
+        now = T0 + timedelta(minutes=5 * i)
+        write_probe(cfg, now, home)
+
+        def uploaded(path, now=now):
+            ts = datetime.fromisoformat(json.loads(path.read_text())["ts"])
+            return now - ts >= upload_delay
+        acc = check_access(cfg, now, home, uploaded=uploaded)
+        assert not acc.stuck
+        if acc.ok:
+            passed = now - T0
+            break
+    assert passed is not None and passed <= timedelta(minutes=35)
+
+
+def test_check_stale_uploaded_probe(env):
+    """올라갔어도 3시간 넘게 전에 쓴 probe는 지금 업로드된다는 증거가 아니다. 새 probe를 쓰게 한다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=1), home, uploaded=Rec(True))
+    assert not acc.ok and not acc.stuck and "오래됨" in acc.reason
+    assert write_probe(cfg, T0 + timedelta(hours=3, minutes=2), home) == probe_path(cfg, "a")
+
+
+def test_check_stuck_measured_from_unjudged_probe(env):
+    """3시간은 아직 올라가지 않은 그 probe를 쓴 시각부터 잰다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(hours=2), home)
+    assert check_access(cfg, T0 + timedelta(hours=2, minutes=59), home, uploaded=Rec(False)).stuck is False
+    assert check_access(cfg, T0 + timedelta(hours=3, minutes=1), home, uploaded=Rec(False)).stuck is True
+
+
+def test_unusable_probe_is_replaced(env):
+    """앞 probe 파일이 없거나 ts가 다르면 기다려도 소용없으므로 새 probe를 쓰게 한다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    probe_path(cfg, "a").unlink()
+    assert not check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(True)).ok
+    assert write_probe(cfg, T0 + timedelta(minutes=10), home) == probe_path(cfg, "a")

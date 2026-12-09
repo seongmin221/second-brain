@@ -3,6 +3,12 @@
 루틴과 봇은 brain 저장소가 "지금 업로드되는지"를 본 뒤에만 저장소를 바꾼다. 업로드는 정상이어도
 15분–1시간 걸리므로 방금 쓴 파일을 기다리지 않는다. Stop hook 깨우기(와 봇)가 기기별 probe 두 칸을
 번갈아 쓰고, 판정은 방금 쓴 칸이 아닌 앞 칸이 그사이 올라갔는지만 본다(대기 0초).
+
+판정할 앞 칸이 판정되기 전(올라간 것을 보거나 쓸모없다고 볼 때까지)에는 새 probe로 덮어쓰지 않는다
+(리뷰 2-1). 5분마다 번갈아 덮어쓰면 판정할 칸이 늘 5분 전 것이라 업로드(15분–1시간)를 따라잡지 못한다.
+- 업로드를 3시간(STUCK_AFTER) 넘게 못 보면 stuck: 기준은 아직 올라가지 않은 그 probe를 쓴 시각이다.
+- 올라갔어도 3시간 넘게 전에 쓴 probe는 "지금" 업로드된다는 증거가 아니므로 통과시키지 않고 새 probe를 쓰게 한다.
+- 로컬 `probe-judged`에 판정을 마친 probe의 ts를 둔다. write_probe는 앞 칸의 ts가 이것과 같을 때만 새로 쓴다.
 """
 from __future__ import annotations
 
@@ -14,7 +20,7 @@ from typing import Callable, Optional
 
 from sb.config import SB_HOME, Config
 from sb.session_start import call_within
-from sb.state import StateError, local_clear, local_get, local_set, read_json, state_dir, write_json
+from sb.state import StateError, local_get, local_set, read_json, state_dir, write_json
 
 SLOTS = ("a", "b")
 STUCK_AFTER = 3 * 3600
@@ -46,9 +52,23 @@ def _other_slot(current: str) -> str:
     return _next_slot(current)
 
 
+def waiting_for(cfg: Config, sb_home: Path = SB_HOME) -> Optional[str]:
+    """판정을 기다리는 앞 칸 probe의 ts. 없으면(앞 칸이 없거나 이미 판정함) None."""
+    current = local_get(cfg, "probe-slot", sb_home)
+    if current not in SLOTS:
+        return None
+    ts = local_get(cfg, f"probe-ts-{_other_slot(current)}", sb_home)
+    if not ts or local_get(cfg, "probe-judged", sb_home) == ts:
+        return None
+    return ts
+
+
 def write_probe(cfg: Config, now: datetime, sb_home: Path = SB_HOME) -> Optional[Path]:
     """다음 칸에 probe를 쓰고 그 경로를 돌려준다. 저장소가 없으면 아무것도 만들지 않고 None (D35).
+    다음 칸은 판정할 앞 칸이므로, 그 칸이 아직 판정 전이면 덮어쓰지 않고 None (리뷰 2-1).
     저장소가 멈췄을 수 있으므로 부르는 쪽이 call_within 안에서 부른다."""
+    if waiting_for(cfg, sb_home) is not None:
+        return None
     if not cfg.brain_root.is_dir():
         return None
     slot = _next_slot(local_get(cfg, "probe-slot", sb_home))
@@ -57,8 +77,6 @@ def write_probe(cfg: Config, now: datetime, sb_home: Path = SB_HOME) -> Optional
     write_json(path, {"v": 1, "device": cfg.device, "slot": slot, "ts": ts})
     local_set(cfg, "probe-slot", slot, sb_home)
     local_set(cfg, f"probe-ts-{slot}", ts, sb_home)
-    if local_get(cfg, "probe-pending-since", sb_home) is None:
-        local_set(cfg, "probe-pending-since", ts, sb_home)
     return path
 
 
@@ -86,12 +104,9 @@ class Access:
     not_cloud: bool = False  # isUploaded가 None: 업로드가 늦은 것이 아니라 값을 읽을 수 없다
 
 
-def _stuck(cfg: Config, now: datetime, sb_home: Path) -> bool:
-    since = local_get(cfg, "probe-pending-since", sb_home)
-    if not since:
-        return False
+def _older_than(now: datetime, ts: str, seconds: float) -> bool:
     try:
-        return (now - datetime.fromisoformat(since)).total_seconds() > STUCK_AFTER
+        return (now - datetime.fromisoformat(ts)).total_seconds() > seconds
     except (ValueError, TypeError):
         return False
 
@@ -108,8 +123,14 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         return Access(False, "앞 probe 없음")
     path = probe_path(cfg, other)
 
+    stuck = _older_than(now, ts, STUCK_AFTER)  # 아직 올라가지 않은 그 probe를 쓴 시각부터 잰다
+
     def not_ok(reason: str, not_cloud: bool = False) -> Access:
-        return Access(False, reason, _stuck(cfg, now, sb_home), not_cloud)
+        return Access(False, reason, stuck, not_cloud)
+
+    def unusable(reason: str) -> Access:  # 기다려도 올라가지 않을 probe: 판정을 마쳐 새 probe를 쓰게 한다
+        local_set(cfg, "probe-judged", ts, sb_home)
+        return Access(False, reason)
 
     try:
         finished, data = call_within(lambda: read_json(path), READ_BUDGET, name="sb-probe-read")
@@ -118,12 +139,14 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
     if not finished:
         return not_ok(f"앞 probe를 {READ_BUDGET:g}초 안에 읽지 못함 (클라우드 드라이브가 멈췄을 수 있음)")
     if data is None:
-        return not_ok(f"앞 probe 파일이 없음 ({other})")
+        return unusable(f"앞 probe 파일이 없음 ({other}), 새 probe를 씀")
     if data.get("ts") != ts:
-        return not_ok(f"앞 probe의 ts가 기록과 다름 ({other}: {data.get('ts')} ≠ {ts})")
+        return unusable(f"앞 probe의 ts가 기록과 다름 ({other}: {data.get('ts')} ≠ {ts}), 새 probe를 씀")
     result = uploaded(path)
     if result is True:
-        local_clear(cfg, "probe-pending-since", sb_home)
+        local_set(cfg, "probe-judged", ts, sb_home)
+        if stuck:
+            return Access(False, f"앞 probe가 오래됨({ts} 쓴 probe, 새 probe를 씀)")
         return Access(True, f"업로드됨({ts} 쓴 probe)")
     if result is False:
         return not_ok(f"업로드되지 않음({ts} 쓴 probe)")

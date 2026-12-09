@@ -180,7 +180,7 @@ def _routine_status(cfg) -> int:
         out.append(f"lock: {stuck}")
     except (StateError, OSError) as e:
         out.append(f"lock: 깨짐 ({e})")
-    for name in ("done", "failed", "last-kick", "probe-slot", "probe-ts-a", "probe-ts-b", "probe-pending-since"):
+    for name in ("done", "failed", "last-kick", "probe-slot", "probe-ts-a", "probe-ts-b", "probe-judged"):
         out.append(f"{name}: {local_get(cfg, name) or '-'}")
     sys.stdout.write("\n".join(out) + "\n")
     return 0
