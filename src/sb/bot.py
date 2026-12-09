@@ -38,6 +38,8 @@ EYES = "eyes"
 CHECK = "white_check_mark"
 CATCH_UP_DAYS = 14
 APPLIED_STATES = ("applied", "repaired")
+# 다시 시도하면 될 수 있는 결과. skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 넣지 않는다
+RETRY_STATES = ("skipped-access", "skipped-busy", "llm-failed", "slack-error")
 
 
 def _now() -> datetime:
@@ -125,8 +127,7 @@ def _unreact(env: Env, reply: Reply, name: str) -> None:
 
 
 def _leave(env: Env, reply: Reply, why: str, result: str) -> str:
-    """👀를 떼고 남긴다(D86). 다음 catch_up·봇 훑기가 처리한다."""
-    _unreact(env, reply, EYES)
+    """반영하지 않고 남긴다. 👀는 process_reply가 뗀다. 다음 catch_up·봇 훑기가 처리한다."""
     env.log(f"답장 {reply.ts}: {result} ({why})")
     return result
 
@@ -192,11 +193,25 @@ def _finish(env: Env, reply: Reply, row: dict) -> None:
 
 def process_reply(env: Env, reply: Reply) -> str:
     """결과: applied, repaired, skipped-other, skipped-access, skipped-busy, llm-failed.
-    SlackError·OSError는 그대로 낸다(부르는 쪽이 로그를 남기고 다음에 다시 본다)."""
-    cfg = env.cfg
+    👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 👀를 떼고 나간다(리뷰 1-3). 그래야 다음
+    훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 프로세스가 죽어 남은 👀는 루틴 catch_up이
+    받는다(루틴은 👀를 보지 않는다). 예외(SlackError·OSError 등)는 그대로 낸다."""
     if not _react(env, reply, EYES) and env.holder == "bot":
         env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")
         return "skipped-other"
+    try:
+        result = _attempt(env, reply)
+    except Exception:
+        _unreact(env, reply, EYES)
+        raise
+    if result not in APPLIED_STATES:
+        _unreact(env, reply, EYES)
+    return result
+
+
+def _attempt(env: Env, reply: Reply) -> str:
+    """👀를 단 뒤의 한 번. applied·repaired면 ✅까지 달고 👀를 뗐다."""
+    cfg = env.cfg
     date = find_by_message_ref(cfg, reply.thread_ts)
     if date is None:
         return _leave(env, reply, "보고 스레드가 아님", "skipped-other")
@@ -238,18 +253,29 @@ def _has_bot_check(msg: dict, bot_user_id: str) -> bool:
     return False
 
 
+REPLY_SUBTYPES = ("thread_broadcast",)  # "채널(DM)에도 보내기"로 단 답장. message_changed·deleted 등은 무시 (리뷰 1-5)
+
+
+def user_reply(msg: dict, channel: str, user: str) -> Optional[Reply]:
+    """메시지 하나가 처리할 답장인지: 스레드 안 답장(부모 아님), 설정 사용자, 봇 글 아님, subtype은
+    REPLY_SUBTYPES만. 실시간 이벤트(reply_from_event)와 훑기(pending_replies)가 같이 쓴다."""
+    thread_ts, ts = msg.get("thread_ts"), msg.get("ts")
+    if not thread_ts or not ts or thread_ts == ts:
+        return None
+    if msg.get("user") != user or msg.get("bot_id"):
+        return None
+    if msg.get("subtype") and msg.get("subtype") not in REPLY_SUBTYPES:
+        return None
+    return Reply(channel, str(thread_ts), str(ts), user, str(msg.get("text") or ""))
+
+
 def pending_replies(messages: List[dict], channel: str, user: str, bot_user_id: str) -> List[Reply]:
-    """✅(봇)가 없는 사용자 답장. 부모, 다른 사용자, 봇 글, subtype 있는 글(고침·지움 등)은 뺀다."""
+    """✅(봇)가 없는 사용자 답장."""
     out = []
     for m in messages:
-        thread_ts = m.get("thread_ts")
-        if not thread_ts or m.get("ts") == thread_ts:
-            continue
-        if m.get("user") != user or m.get("subtype") or m.get("bot_id"):
-            continue
-        if _has_bot_check(m, bot_user_id):
-            continue
-        out.append(Reply(channel, str(thread_ts), str(m["ts"]), str(m["user"]), str(m.get("text") or "")))
+        reply = user_reply(m, channel, user)
+        if reply is not None and not _has_bot_check(m, bot_user_id):
+            out.append(reply)
     return out
 
 
@@ -287,7 +313,8 @@ def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> Li
 
 def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DAYS) -> Tuple[int, int]:
     """최근 보고 스레드의 ✅ 없는 답장을 차례로 처리한다. (반영한 수, 미룬 수).
-    한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
+    미룬 수는 다시 시도하면 될 수 있는 것(RETRY_STATES)과 읽지 못한 스레드다. 0이 아니면 봇은 다음 점검 때
+    다시 훑는다. 한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
     bot_user_id = str(env.api.call("auth.test").get("user_id") or "")  # type: ignore[attr-defined]
     done = deferred = 0
     for date, ref in recent_report_refs(env.cfg, today, days):
@@ -295,6 +322,7 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
             messages = _replies(env.api, channel, ref)
         except SlackError as e:
             env.log(f"보고 {date} 스레드를 읽지 못함 ({ref}): {e}")
+            deferred += 1
             continue
         for reply in pending_replies(messages, channel, user, bot_user_id):
             try:
@@ -304,7 +332,7 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
                 result = "slack-error"
             if result in APPLIED_STATES:
                 done += 1
-            else:
+            elif result in RETRY_STATES:
                 deferred += 1
     return done, deferred
 
@@ -391,18 +419,10 @@ ACCESS_KEY = "bot-access-ok"  # 로컬 표시: 마지막으로 ok를 받은 prob
 
 
 def reply_from_event(event: dict, channel: str, user: str) -> Optional[Reply]:
-    """Socket Mode events_api의 event에서 처리할 답장만 고른다: 설정 채널, 설정 사용자, 스레드 안 답장,
-    subtype·bot_id 없음(고친 글·지운 글·봇 글 제외)."""
-    if not isinstance(event, dict) or event.get("type") != "message":
+    """Socket Mode events_api의 event에서 처리할 답장만 고른다(설정 채널, 판정은 user_reply)."""
+    if not isinstance(event, dict) or event.get("type") != "message" or event.get("channel") != channel:
         return None
-    if event.get("channel") != channel or event.get("user") != user:
-        return None
-    if event.get("subtype") or event.get("bot_id"):
-        return None
-    thread_ts, ts = event.get("thread_ts"), event.get("ts")
-    if not thread_ts or not ts or thread_ts == ts:
-        return None
-    return Reply(channel, str(thread_ts), str(ts), user, str(event.get("text") or ""))
+    return user_reply(event, channel, user)
 
 
 def connect_socket(app_token: str, on_request: Callable, log: Callable[[str], None]):
@@ -468,6 +488,7 @@ class Bot:
         self._llm = llm or self._run_llm
         self._queue: "queue.Queue" = queue.Queue()
         self.client = None
+        self.retry = False  # 미룬 답장이 있음 → 연결돼 있으면 다음 tick에 훑는다 (리뷰 1-4)
         self.channel = messenger.channel()
         self.user = messenger.user
 
@@ -542,7 +563,9 @@ class Bot:
             except Exception as e:
                 self.log(f"Slack에 연결하지 못함: {type(e).__name__}: {e}")
                 return
-            self.enqueue(("sweep", None))  # 연결할 때 밀린 답장을 한 번 훑는다 (결정 Q3)
+            self._sweep_later()  # 연결할 때 밀린 답장을 한 번 훑는다 (결정 Q3)
+        elif ok and self.retry:
+            self._sweep_later()  # 연결돼 있는 동안 미룬 답장은 CHECK_INTERVAL 안에 다시 시도한다
         elif not ok and self.client is not None:
             client, self.client = self.client, None
             try:
@@ -570,6 +593,11 @@ class Bot:
     def enqueue(self, job: tuple) -> None:
         self._queue.put(job)
 
+    def _sweep_later(self) -> None:
+        self.retry = False  # 훑기 결과가 다시 정한다
+        if ("sweep", None) not in self.pending():
+            self.enqueue(("sweep", None))
+
     def pending(self) -> List[tuple]:
         return list(self._queue.queue)
 
@@ -577,14 +605,19 @@ class Bot:
         kind, arg = job
         try:
             if kind == "reply":
-                process_reply(self.env(), arg)
+                if process_reply(self.env(), arg) in RETRY_STATES:
+                    self.retry = True
             elif kind == "action":
                 handle_action(self.env(), arg, self.user)
             elif kind == "sweep":
                 done, deferred = sweep(self.env(), self.channel, self.user, self._clock().date().isoformat())
                 self.log(f"훑기: 답장 {done}개 반영, {deferred}개 미룸")
-        except Exception as e:  # 작업 하나의 실패로 봇이 멈추지 않는다. ✅가 없으니 다음 훑기·catch_up이 다시 본다
+                if deferred:
+                    self.retry = True
+        except Exception as e:  # 작업 하나의 실패로 봇이 멈추지 않는다. ✅가 없으니 다음 훑기가 다시 본다
             self.log(f"작업 실패 ({kind}): {type(e).__name__}: {e}")
+            if kind != "action":
+                self.retry = True
 
     def drain(self) -> None:
         """큐에 있는 작업을 지금 스레드에서 차례로 한다 (테스트용)."""

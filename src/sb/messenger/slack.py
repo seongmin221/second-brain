@@ -83,13 +83,15 @@ class SlackApi:
     def __repr__(self) -> str:
         return "SlackApi(<token>)"
 
-    def _send(self, method: str, req: urllib.request.Request) -> Tuple[dict, dict]:
-        """(본문 JSON, 헤더). 429는 Retry-After가 짧으면 한 번만 다시 보낸다."""
+    def _open(self, what: str, req: urllib.request.Request) -> Tuple[bytes, dict]:
+        """요청을 보내고 (본문 바이트, 헤더)를 돌려준다. 본문 형식은 보지 않는다(부르는 쪽이 정함).
+        429는 Retry-After가 짧으면 한 번만 다시 보낸다. 2xx가 아니면 SlackError."""
         for attempt in (1, 2):
             try:
                 with self._opener(req, timeout=self._timeout) as resp:
                     raw = resp.read()
                     headers = {str(k).lower(): v for k, v in dict(resp.headers or {}).items()}
+                return raw, headers
             except urllib.error.HTTPError as e:
                 try:
                     code, retry = e.code, (e.headers or {}).get("Retry-After")
@@ -103,47 +105,46 @@ class SlackApi:
                     if attempt == 1 and wait <= MAX_RETRY_AFTER:
                         self._sleep(wait)
                         continue
-                    raise SlackError(method, "ratelimited", f"Retry-After {retry}") from None
-                raise SlackError(method, f"http-{code}") from None
+                    raise SlackError(what, "ratelimited", f"Retry-After {retry}") from None
+                raise SlackError(what, f"http-{code}") from None
             except (urllib.error.URLError, OSError) as e:  # TimeoutError·socket.timeout 포함
-                raise SlackError(method, "network", type(e).__name__) from None
-            try:
-                body = json.loads(raw.decode("utf-8")) if raw else {}
-            except ValueError:
-                raise SlackError(method, "bad-response") from None
-            return (body if isinstance(body, dict) else {}), headers
-        raise SlackError(method, "ratelimited")  # pragma: no cover - 위 반복에서 끝난다
+                raise SlackError(what, "network", type(e).__name__) from None
+        raise SlackError(what, "ratelimited")  # pragma: no cover - 위 반복에서 끝난다
 
-    def _request(self, method: str, form: bool, params: dict) -> urllib.request.Request:
+    def _api(self, method: str, params: dict) -> Tuple[dict, dict]:
+        """Web API 호출 하나. 보내는 형식은 메서드와 상관없이 form 하나다(리뷰 1-1·2):
+        Slack의 모든 Web API 메서드가 form을 받지만, JSON 본문은 쓰기 메서드 일부만 받고 읽기 메서드
+        (conversations.replies, auth.test 등)와 파일 업로드 메서드는 받지 않는다. 목록·객체 값(blocks, files)은
+        JSON 글로 넣는다. 응답은 늘 JSON이다."""
         params = {k: v for k, v in params.items() if v is not None}
-        headers = {"Authorization": f"Bearer {self._token}"}
-        if form:
-            data = urllib.parse.urlencode({k: _form_value(v) for k, v in params.items()}).encode("utf-8")
-            headers["Content-Type"] = "application/x-www-form-urlencoded"
-        else:
-            data = json.dumps(params, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
-        return urllib.request.Request(API_BASE + method, data=data, headers=headers, method="POST")
-
-    def call(self, method: str, form: bool = False, **params) -> dict:
-        """POST https://slack.com/api/<method>. 기본은 JSON 본문, form=True면 form 인코딩(파일 업로드 API)."""
-        body, _ = self._send(method, self._request(method, form, params))
+        data = urllib.parse.urlencode({k: _form_value(v) for k, v in params.items()}).encode("utf-8")
+        req = urllib.request.Request(API_BASE + method, data=data, method="POST", headers={
+            "Authorization": f"Bearer {self._token}", "Content-Type": "application/x-www-form-urlencoded"})
+        raw, headers = self._open(method, req)
+        try:
+            body = json.loads(raw.decode("utf-8")) if raw else {}
+        except (ValueError, UnicodeDecodeError):
+            raise SlackError(method, "bad-response") from None
+        body = body if isinstance(body, dict) else {}
         if not body.get("ok"):
             raise SlackError(method, str(body.get("error") or "not-ok"))
-        return body
+        return body, headers
+
+    def call(self, method: str, **params) -> dict:
+        """POST https://slack.com/api/<method> (form). ok가 아니면 SlackError."""
+        return self._api(method, params)[0]
 
     def scopes(self) -> set:
         """auth.test 응답 헤더 x-oauth-scopes의 bot scope 집합 (doctor용)."""
-        body, headers = self._send("auth.test", self._request("auth.test", False, {}))
-        if not body.get("ok"):
-            raise SlackError("auth.test", str(body.get("error") or "not-ok"))
+        _, headers = self._api("auth.test", {})
         return {s.strip() for s in str(headers.get("x-oauth-scopes", "")).split(",") if s.strip()}
 
     def upload(self, url: str, data: bytes) -> None:
-        """files.getUploadURLExternal이 준 주소에 바이트를 올린다(토큰 없이)."""
+        """files.getUploadURLExternal이 준 주소에 바이트를 올린다(토큰 없이). 이 주소는 Web API가 아니라
+        JSON이 아닌 글(예: "OK - 812")로 답하므로 HTTP 상태(2xx)로만 성공을 본다 (리뷰 1-1)."""
         req = urllib.request.Request(url, data=data, method="POST",
                                      headers={"Content-Type": "application/octet-stream"})
-        self._send("files.upload", req)
+        self._open("files.upload", req)
 
 
 # ---- Block Kit 질문 ----
@@ -210,12 +211,12 @@ class SlackMessenger:
         except OSError as e:
             raise MessengerError(f"보낼 파일을 읽지 못함: {path.name} ({type(e).__name__})") from e
         channel = self.channel()
-        res = self.api.call("files.getUploadURLExternal", form=True, filename=path.name, length=len(data))
+        res = self.api.call("files.getUploadURLExternal", filename=path.name, length=len(data))
         file_id, url = str(res.get("file_id") or ""), str(res.get("upload_url") or "")
         if not file_id or not url:
             raise SlackError("files.getUploadURLExternal", "no-upload-url")
         self.api.upload(url, data)
-        self.api.call("files.completeUploadExternal", form=True, files=[{"id": file_id, "title": path.name}],
+        self.api.call("files.completeUploadExternal", files=[{"id": file_id, "title": path.name}],
                       channel_id=channel, thread_ts=thread, initial_comment=comment or None)
         return f"file:{file_id}"
 

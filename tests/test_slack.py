@@ -59,25 +59,72 @@ def _cfg(tmp_path, messenger=None):
 
 # ---- SlackApi ----
 
-def test_call_json_and_auth_header():
+def test_call_form_and_auth_header():
     op = Opener(_Resp({"ok": True, "ts": "1.2"}))
     api = SlackApi(TOKEN, opener=op)
     assert api.call("chat.postMessage", channel="C1", text="안녕", thread_ts=None)["ts"] == "1.2"
     req = op.requests[0]
     assert req.full_url == "https://slack.com/api/chat.postMessage"
     assert req.get_header("Authorization") == f"Bearer {TOKEN}"
-    assert req.get_header("Content-type").startswith("application/json")
-    assert json.loads(req.data.decode()) == {"channel": "C1", "text": "안녕"}  # None은 빼고 보낸다
+    assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
+    assert dict(urllib.parse.parse_qsl(req.data.decode())) == {"channel": "C1", "text": "안녕"}  # None은 빼고 보낸다
 
 
-def test_call_form_encoding():
+def test_call_form_json_values():
     op = Opener(_Resp({"ok": True}))
-    SlackApi(TOKEN, opener=op).call("files.completeUploadExternal", form=True,
+    SlackApi(TOKEN, opener=op).call("files.completeUploadExternal",
                                     files=[{"id": "F1", "title": "a.md"}], channel_id="C1")
     req = op.requests[0]
     assert req.get_header("Content-type") == "application/x-www-form-urlencoded"
     form = dict(urllib.parse.parse_qsl(req.data.decode()))
     assert json.loads(form["files"]) == [{"id": "F1", "title": "a.md"}] and form["channel_id"] == "C1"
+
+
+# 리뷰 1-1·2: 쓰는 모든 메서드 × 보내는 형식. 가짜 Slack은 읽기·파일 메서드에 JSON 본문이 오면 실제처럼 실패한다.
+# SlackApi는 모든 메서드를 form으로 보내므로 어느 메서드도 이 규칙에 걸리지 않는다.
+USED_METHODS = [
+    ("auth.test", {}),
+    ("apps.connections.open", {}),
+    ("conversations.open", {"users": "UME"}),
+    ("chat.postMessage", {"channel": DM, "text": "x", "blocks": [{"type": "section"}]}),
+    ("chat.update", {"channel": DM, "ts": "<ts>", "text": "y", "blocks": []}),
+    ("reactions.add", {"channel": DM, "timestamp": "<ts>", "name": "eyes"}),
+    ("reactions.remove", {"channel": DM, "timestamp": "<ts>", "name": "white_check_mark"}),
+    ("conversations.replies", {"channel": DM, "ts": "<ts>", "limit": 200}),
+    ("files.getUploadURLExternal", {"filename": "a.md", "length": 3}),
+    ("files.completeUploadExternal", {"files": [{"id": "F1", "title": "a.md"}], "channel_id": DM}),
+]
+
+
+@pytest.mark.parametrize("method,params", USED_METHODS, ids=[m for m, _ in USED_METHODS])
+def test_every_used_method_is_accepted(method, params):
+    fake = FakeSlack()
+    ts = fake.post(DM, "보고")
+    fake.files["F1"] = {"filename": "a.md", "length": 3}
+    fake.find(DM, ts)["reactions"] = [{"name": "white_check_mark", "users": ["UBOT"], "count": 1}]
+    params = {k: (ts if v == "<ts>" else v) for k, v in params.items()}
+    assert fake.api.call(method, **params)["ok"] is True
+    assert fake.calls[-1] == (method, params)
+
+
+@pytest.mark.parametrize("method", ["auth.test", "conversations.replies", "files.getUploadURLExternal",
+                                    "files.completeUploadExternal"])
+def test_fake_rejects_json_body_like_slack(method):
+    """가짜 Slack이 규칙을 검사하는지: 같은 메서드를 JSON 본문으로 보내면 실패한다."""
+    import urllib.request
+    fake = FakeSlack()
+    req = urllib.request.Request("https://slack.com/api/" + method, data=b"{}", method="POST",
+                                 headers={"Authorization": "Bearer x", "Content-Type": "application/json"})
+    with fake.http(req) as resp:
+        assert json.loads(resp.read())["error"] == "invalid_arguments"
+
+
+def test_fake_requires_token():
+    import urllib.request
+    req = urllib.request.Request("https://slack.com/api/auth.test", data=b"", method="POST",
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    with FakeSlack().http(req) as resp:
+        assert json.loads(resp.read())["error"] == "not_authed"
 
 
 def test_call_slack_error_has_no_token():
@@ -126,11 +173,24 @@ def test_scopes_from_header():
     assert SlackApi(TOKEN, opener=op).scopes() == {"chat:write", "im:history"}
 
 
-def test_upload_posts_bytes_without_token():
-    op = Opener(_Resp({}, status=200))
+class _TextResp(_Resp):
+    def __init__(self, text: str):
+        super().__init__({})
+        self._body = text.encode()
+
+
+def test_upload_accepts_text_reply_without_token():
+    """리뷰 1-1: 업로드 주소는 JSON이 아니라 "OK - 3" 같은 글로 답한다. HTTP 2xx면 성공이다."""
+    op = Opener(_TextResp("OK - 3"))
     SlackApi(TOKEN, opener=op).upload("https://files.example/u", b"abc")
     req = op.requests[0]
     assert req.data == b"abc" and req.get_header("Authorization") is None
+
+
+def test_upload_http_error():
+    with pytest.raises(SlackError) as e:
+        SlackApi(TOKEN, opener=Opener(_http_error(500))).upload("https://files.example/u", b"abc")
+    assert e.value.error == "http-500"
 
 
 # ---- 토큰 ----
@@ -168,12 +228,12 @@ def test_read_token_missing():
 
 def test_messenger_requires_user(tmp_path):
     with pytest.raises(MessengerError):
-        SlackMessenger(_cfg(tmp_path, {"type": "slack"}), api=FakeSlack())
+        SlackMessenger(_cfg(tmp_path, {"type": "slack"}), api=FakeSlack().api)
 
 
 def test_send_text_dm_opens_once(tmp_path):
     fake = FakeSlack()
-    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME", "channel": None}), api=fake)
+    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME", "channel": None}), api=fake.api)
     r1, r2 = m.send_text("하나"), m.send_text("둘")
     assert fake.methods() == ["conversations.open", "chat.postMessage", "chat.postMessage"]
     assert fake.calls[0][1] == {"users": "UME"}
@@ -183,7 +243,7 @@ def test_send_text_dm_opens_once(tmp_path):
 
 def test_send_text_configured_channel_and_thread(tmp_path):
     fake = FakeSlack()
-    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME", "channel": "C9"}), api=fake)
+    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME", "channel": "C9"}), api=fake.api)
     parent = m.send_text("보고")
     m.send_text("답", thread=parent)
     assert "conversations.open" not in fake.methods()
@@ -192,7 +252,7 @@ def test_send_text_configured_channel_and_thread(tmp_path):
 
 def test_send_file_three_steps(tmp_path):
     fake = FakeSlack()
-    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=fake)
+    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=fake.api)
     path = tmp_path / "2026-12-07.md"
     path.write_text("# 보고\n", encoding="utf-8")
     ref = m.send_file(path, thread="1001.000100")
@@ -204,7 +264,7 @@ def test_send_file_three_steps(tmp_path):
 
 
 def test_send_file_missing(tmp_path):
-    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=FakeSlack())
+    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=FakeSlack().api)
     with pytest.raises(MessengerError):
         m.send_file(tmp_path / "없음.md")
 
@@ -215,7 +275,7 @@ def _q():
 
 def test_ask_blocks(tmp_path):
     fake = FakeSlack()
-    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=fake)
+    m = SlackMessenger(_cfg(tmp_path, {"type": "slack", "user": "UME"}), api=fake.api)
     ref = m.ask(_q(), thread="1001.000100")
     params = fake.calls[-1][1]
     assert params["text"] == "X를 내릴까요?" and params["thread_ts"] == "1001.000100"

@@ -75,7 +75,7 @@ def reply_of(w, ts=None):
 
 
 def bot_env(w, llm=None, access=True):
-    return bot.Env(cfg=w.cfg, api=w.fake, holder="bot", llm=llm or FakeLlm(EXCLUDE_1_2), now=lambda: LATER,
+    return bot.Env(cfg=w.cfg, api=w.fake.api, holder="bot", llm=llm or FakeLlm(EXCLUDE_1_2), now=lambda: LATER,
                    log=lambda s: None, device=w.cfg.device, access_ok=lambda: access,
                    acquire=lambda: acquire(w.cfg, "bot", BOT_TTL, LATER, sleep=lambda s: None, sb_home=w.sb_home))
 
@@ -85,7 +85,7 @@ def routine_ctx(w, llm=None, messenger=None, today=DATE, report=None):
     store = NoteStore(w.cfg.brain_root, "20261207T200000-mac-mini-seongmin", LATER)
     store.scan()
     report = report or Report(w.cfg, today, w.cfg.device, "20261207T200000-mac-mini-seongmin")
-    messenger = messenger or SlackMessenger(w.cfg, api=w.fake)
+    messenger = messenger or SlackMessenger(w.cfg, api=w.fake.api)
     logs = []
     ctx = RunContext(w.cfg, LATER, today, "20261207T200000-mac-mini-seongmin", store, report, lock, messenger,
                      llm or FakeLlm(EXCLUDE_1_2), logs.append)
@@ -146,7 +146,7 @@ def test_reply_applied(world):
 
 def test_reply_already_reacted_bot(world):
     w = world
-    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")  # 다른 기기의 봇이 먼저
+    w.fake.api.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")  # 다른 기기의 봇이 먼저
     llm = FakeLlm(EXCLUDE_1_2)
     assert bot.process_reply(bot_env(w, llm), reply_of(w)) == "skipped-other"
     assert llm.calls == 0 and applied_rows(w) == [] and note_paths(w) == ["base/노트1.md", "base/노트2.md"]
@@ -295,14 +295,14 @@ def test_two_bots_one_applies(world):
 def test_two_bots_race_same_eyes(world):
     """두 번째 봇이 👀를 달 때 첫 번째가 아직 👀를 쥐고 있음 → 두 번째는 손을 뗀다."""
     w = world
-    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    w.fake.api.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
     assert bot.process_reply(bot_env(w), reply_of(w)) == "skipped-other"
 
 
 def test_bot_and_routine_overlap(world):
     """봇이 👀만 단 채 죽음 → 루틴 catch_up이 처리, 반영 1번."""
     w = world
-    w.fake.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    w.fake.api.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
     result, _ = run_catch_up(w)
     assert result.counts["applied"] == 1 and len(applied_rows(w)) == 1 and applied_rows(w)[0]["holder"] == "routine"
     assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
@@ -332,8 +332,35 @@ def test_pending_replies_filter():
          "reactions": [{"name": "white_check_mark", "users": [BOT_USER]}]},
         {"ts": "7", "user": ME, "text": "f", "thread_ts": "1",
          "reactions": [{"name": "white_check_mark", "users": [ME]}, {"name": "eyes", "users": [BOT_USER]}]},
+        {"ts": "8", "user": ME, "text": "g", "thread_ts": "1", "subtype": "thread_broadcast"},
+        {"ts": "9", "user": ME, "text": "h", "thread_ts": "1", "subtype": "message_deleted"},
     ]
-    assert [r.ts for r in bot.pending_replies(msgs, DM, ME, BOT_USER)] == ["2", "7"]
+    assert [r.ts for r in bot.pending_replies(msgs, DM, ME, BOT_USER)] == ["2", "7", "8"]
+
+
+@pytest.mark.parametrize("msg", [
+    {"ts": "2", "user": ME, "text": "a", "thread_ts": "1"},
+    {"ts": "2", "user": ME, "text": "a", "thread_ts": "1", "subtype": "thread_broadcast"},
+    {"ts": "2", "user": ME, "text": "a", "thread_ts": "1", "subtype": "message_changed"},
+    {"ts": "2", "user": ME, "text": "a", "thread_ts": "1", "subtype": "message_deleted"},
+    {"ts": "2", "user": ME, "text": "a", "thread_ts": "1", "subtype": "bot_message", "bot_id": "B1"},
+    {"ts": "2", "user": "UOTHER", "text": "a", "thread_ts": "1"},
+    {"ts": "1", "user": ME, "text": "a", "thread_ts": "1"},
+])
+def test_event_and_sweep_agree(msg):
+    """리뷰 1-5: 실시간 이벤트와 훑기가 같은 메시지를 같게 판정한다."""
+    by_event = bot.reply_from_event({"type": "message", "channel": DM, **msg}, DM, ME)
+    by_sweep = bot.pending_replies([msg], DM, ME, BOT_USER)
+    assert (by_event is not None) == bool(by_sweep)
+    assert (by_event is not None) == (msg.get("subtype") in (None, "thread_broadcast")
+                                      and msg["user"] == ME and msg["ts"] != msg["thread_ts"])
+
+
+def test_broadcast_reply_applied_by_catch_up(world):
+    w = world
+    w.fake.find(DM, w.reply_ts)["subtype"] = "thread_broadcast"
+    result, _ = run_catch_up(w)
+    assert result.counts["applied"] == 1 and note_paths(w) == ["archive/노트1.md", "archive/노트2.md"]
 
 
 def test_catch_up_days_window(world):
@@ -413,7 +440,7 @@ def asked(world, monkeypatch):
     monkeypatch.setitem(messenger_mod.ANSWER_HANDLERS, "demote", "fake_bot_handlers:h")
     q = Question(QID, "demote", "X를 내릴까요?", (("yes", "내림"), ("no", "그대로")), {})
     record_question(w.cfg, q)
-    ts = SlackMessenger(w.cfg, api=w.fake).ask(q, thread=w.parent)
+    ts = SlackMessenger(w.cfg, api=w.fake.api).ask(q, thread=w.parent)
     w.q_ts, w.calls = ts, calls
     return w
 
@@ -526,7 +553,7 @@ def make_bot(w, accesses, clock=None, write_probe=None, probe_budget=1.0):
     def close(client):
         client.closed = True
 
-    b = bot.Bot(w.cfg, SlackMessenger(w.cfg, api=w.fake), "xapp-test", connect=connect, close=close,
+    b = bot.Bot(w.cfg, SlackMessenger(w.cfg, api=w.fake.api), "xapp-test", connect=connect, close=close,
                 access=access, write_probe=write_probe or (lambda cfg, now, sb_home: None),
                 llm=FakeLlm(EXCLUDE_1_2), clock=clock or Clock(LATER), sleep=lambda s: None, sb_home=w.sb_home,
                 log=lambda s: None, ack=lambda client, envelope_id: acks.append(envelope_id),
@@ -619,6 +646,8 @@ def _event(**kw):
     (_event(user="UOTHER"), False),
     (_event(bot_id="B1"), False),
     (_event(subtype="message_changed"), False),
+    (_event(subtype="message_deleted"), False),
+    (_event(subtype="thread_broadcast"), True),  # 리뷰 1-5: "DM에도 보내기"로 단 답장
     (_event(thread_ts=None), False),
     (_event(ts="1.0"), False),
     (_event(channel="COTHER"), False),
@@ -757,7 +786,7 @@ def run_doctor(w, scopes=ALL_SCOPES, tokens=None, loaded=True, sdk="3.48.0", acc
         from sb.state import local_set
         local_set(w.cfg, bot.ACCESS_KEY, access_ts.isoformat(), w.sb_home)
     cfg = w.cfg if messenger is None else Config("personal", w.cfg.device, w.cfg.brain_root, messenger)
-    lines = bot.doctor(cfg, token_reader=reader, api_factory=lambda token: fake, is_loaded=lambda label: loaded,
+    lines = bot.doctor(cfg, token_reader=reader, api_factory=lambda token: fake.api, is_loaded=lambda label: loaded,
                        sdk_version=lambda: sdk, sb_home=w.sb_home, now=lambda: LATER)
     return lines, fake
 
@@ -822,3 +851,129 @@ def test_manifest_matches_scopes():
     assert home["messages_tab_enabled"] is True and home["messages_tab_read_only_enabled"] is False
     for service in ("dev.second-brain.personal.slack-bot", "dev.second-brain.personal.slack-app"):
         assert f"-a second-brain -s {service} -w" in doc
+
+
+# ---- 리뷰 1-3: 끝나지 못한 시도는 👀를 남기지 않는다 ----
+
+def _fail_check(w):
+    """✅를 달 때만 Slack 오류."""
+    w.fake.hooks["reactions.add"] = lambda p: (w.fake.fail_next("reactions.add", "internal_error")
+                                               if p["name"] == "white_check_mark" else None)
+
+
+def _raise(exc):
+    def f(*a, **kw):
+        raise exc
+    return f
+
+
+# (지점, 준비) → 첫 시도는 결과 또는 예외로 끝나고, 👀도 ✅도 없다. 다시 하면 반영된다.
+FAILURES = {
+    "llm-failed": lambda w, mp, env: setattr(env, "llm", FakeLlm(error=LlmError("x"))),
+    "skipped-access": lambda w, mp, env: setattr(env, "access_ok", lambda: False),
+    "skipped-busy": lambda w, mp, env: acquire(w.cfg, "routine", ROUTINE_TTL, LATER, sleep=lambda s: None,
+                                               sb_home=w.sb_home),
+    "report-read-error": lambda w, mp, env: mp.setattr(bot, "find_by_message_ref", _raise(OSError("disk"))),
+    "interpret-error": lambda w, mp, env: mp.setattr(bot, "interpret", _raise(RuntimeError("bug"))),
+    "acquire-error": lambda w, mp, env: setattr(env, "acquire", _raise(OSError("disk"))),
+    "lock-lost": lambda w, mp, env: mp.setattr(bot, "exclude_item", _raise(bot_lock_lost())),
+    "applied-write-error": lambda w, mp, env: mp.setattr(bot, "append_jsonl", _raise(OSError("disk"))),
+    "check-slack-error": lambda w, mp, env: _fail_check(w),
+}
+
+
+def bot_lock_lost():
+    from sb.lock import LockLost
+    return LockLost("다른 holder")
+
+
+@pytest.mark.parametrize("point", list(FAILURES))
+def test_failed_attempt_leaves_no_eyes(point, world, monkeypatch):
+    w = world
+    env = bot_env(w)
+    held = FAILURES[point](w, monkeypatch, env)
+    try:
+        result = bot.process_reply(env, reply_of(w))
+    except Exception:
+        result = "raised"
+    assert result in bot.RETRY_STATES or result == "raised"
+    assert w.fake.reactions(DM, w.reply_ts) == {}  # 👀가 남지 않는다
+    monkeypatch.undo()
+    w.fake.hooks.clear()
+    if held is not None:
+        held.release()
+    assert bot.process_reply(bot_env(w), reply_of(w)) in bot.APPLIED_STATES  # 봇 다음 시도가 받는다
+    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
+    assert len(applied_rows(w)) == 1 and note_paths(w) == ["archive/노트1.md", "archive/노트2.md"]
+
+
+# ---- 리뷰 1-4: 연결돼 있으면 미룬 답장은 다음 점검(CHECK_INTERVAL) 안에 다시 시도한다 ----
+
+def _hold_lock(w):
+    return acquire(w.cfg, "routine", ROUTINE_TTL, LATER, sleep=lambda s: None, sb_home=w.sb_home)
+
+
+DEFERRALS = {  # 첫 시도를 미루게 하는 것 → 되돌리는 것
+    "busy": (lambda w, b: _hold_lock(w), lambda w, b, held: held.release()),
+    "llm-failed": (lambda w, b: setattr(b._llm, "error", LlmError("x")),
+                   lambda w, b, held: setattr(b._llm, "error", None)),
+    "slack-error": (lambda w, b: _fail_check(w), lambda w, b, held: w.fake.hooks.clear()),
+    "thread-read-error": (lambda w, b: w.fake.fail_next("conversations.replies", "internal_error"), None),
+}
+
+
+@pytest.mark.parametrize("why,via", [(why, via) for why in DEFERRALS for via in ("sweep", "event")
+                                     if not (why == "thread-read-error" and via == "event")])  # 이벤트는 스레드를 읽지 않음
+def test_deferred_reply_retried_next_tick(why, via, world):
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok")], clock=clock)
+    defer, undo = DEFERRALS[why]
+    held = defer(w, b)
+    b.tick()
+    if via == "event":
+        b._queue.queue.clear()  # 연결 때 훑기 대신 실시간 이벤트로 받는다
+        b.enqueue(("reply", reply_of(w)))
+    b.drain()
+    assert w.fake.reactions(DM, w.reply_ts) == {} and b.retry  # ✅ 없음, 👀도 없음
+    if undo is not None:
+        undo(w, b, held)
+    clock.advance(5)
+    b.tick()
+    assert b.pending() == [("sweep", None)]
+    b.drain()
+    assert len(applied_rows(w)) == 1 and not b.retry
+    assert w.fake.reactions(DM, w.reply_ts) == {"white_check_mark": [BOT_USER]}
+
+
+def test_no_retry_sweep_when_nothing_deferred(world):
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok")], clock=clock)
+    b.tick()
+    b.drain()
+    assert len(applied_rows(w)) == 1 and not b.retry
+    clock.advance(5)
+    b.tick()
+    assert b.pending() == []
+
+
+def test_retry_sweep_not_doubled(world):
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok")], clock=clock)
+    b.tick()
+    b.retry = True
+    clock.advance(5)
+    b.tick()  # 연결 때 넣은 훑기가 아직 큐에 있다
+    assert b.pending() == [("sweep", None)]
+
+
+def test_other_bot_eyes_is_not_retried(world):
+    """다른 봇이 처리 중(👀)인 답장은 미룸이 아니다 → 5분마다 다시 훑지 않는다."""
+    w = world
+    w.fake.api.call("reactions.add", channel=DM, timestamp=w.reply_ts, name="eyes")
+    b = make_bot(w, [Access(OK, "ok")])
+    b.tick()
+    b.drain()
+    assert not b.retry and applied_rows(w) == []

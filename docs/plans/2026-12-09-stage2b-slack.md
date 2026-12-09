@@ -119,7 +119,7 @@ security add-generic-password -U -a second-brain -s dev.second-brain.personal.sl
   - `read_token(service: str, run=subprocess.run) -> str`: 없거나 실패면 `SlackError(error="no-token")`. 값의 앞뒤 공백을 지운다.
   - `class SlackApi`:
     - `__init__(self, token: str, opener=urllib.request.urlopen, sleep=time.sleep, timeout=30.0)`
-    - `call(self, method: str, form: bool = False, **params) -> dict`: `https://slack.com/api/<method>`에 POST. `Authorization: Bearer`. 기본은 JSON 본문, `form=True`면 `application/x-www-form-urlencoded`(파일 업로드 API가 요구). `ok`가 false면 `SlackError(method, error)`. HTTP 429는 `Retry-After`≤30초면 한 번 기다려 다시, 아니면 `SlackError(error="ratelimited")`. `URLError`·시간 초과는 `SlackError(error="network")`.
+    - `call(self, method: str, form: bool = False, **params) -> dict`: `https://slack.com/api/<method>`에 POST. `Authorization: Bearer`. 늘 `application/x-www-form-urlencoded`(리뷰 1-1·2: 모든 메서드가 form을 받는다. 목록·객체 값은 JSON 글). `ok`가 false면 `SlackError(method, error)`. HTTP 429는 `Retry-After`≤30초면 한 번 기다려 다시, 아니면 `SlackError(error="ratelimited")`. `URLError`·시간 초과는 `SlackError(error="network")`.
     - `upload(self, url: str, data: bytes) -> None`: `files.getUploadURLExternal`이 준 주소에 바이트를 POST(토큰 헤더 없음).
   - `class SlackMessenger`:
     - `__init__(self, cfg: Config, api: Optional[SlackApi] = None, token_reader=read_token)`: `cfg.messenger`의 `user`가 없으면 `MessengerError`. api가 없으면 bot 토큰으로 만든다.
@@ -299,7 +299,7 @@ def test_interpret_passes_limits()            # llm이 model="sonnet", max_turns
 **`catch_up(ctx) -> StepResult`** (루틴 3단계, 루틴 lock 안)
 - `ctx.messenger`가 `SlackMessenger`가 아니면 `skipped`("Slack 아님").
 - `state/reports/*.json` 중 날짜가 `CATCH_UP_DAYS` 안이고 `message_refs`가 있는 것마다 `conversations.replies(channel, ts)`를 읽는다(cursor 따라감).
-- 답장 고르기 `pending_replies(messages, user, bot_user_id)`: 부모가 아니고, `user`가 설정 사용자이고, `subtype`·`bot_id`가 없고, 봇 사용자(`auth.test`)의 ✅가 없는 것.
+- 답장 고르기 `pending_replies(messages, user, bot_user_id)`: 부모가 아니고, `user`가 설정 사용자이고, `bot_id`가 없고 `subtype`은 없거나 `thread_broadcast`이고(리뷰 1-5), 봇 사용자(`auth.test`)의 ✅가 없는 것.
 - 하나씩 `process_reply`(루틴 `Env`: `llm = ctx.llm`, `store = ctx.store`, 접근·lock은 이미 됨). 오늘 보고면 `ctx.report`를 넘긴다(Task 2 report 객체 규칙).
 - Slack 오류(`SlackError`)는 그 보고만 건너뛰고 로그. 단계는 실패시키지 않는다(보내기 실패와 같은 원칙).
 - 결과 `StepResult("ok", f"답장 {k}개 반영, {m}개 미룸")`, `counts`.
@@ -393,7 +393,7 @@ def test_action_busy(env)                     # 남의 lock → 안내 글, 질�
 **Socket Mode.**
 - `connect_socket(app_token, on_request)` 안에서만 `from slack_sdk.socket_mode import SocketModeClient`를 import한다. pydeps에 없으면 로그 한 줄 + 종료 코드 1(launchd가 30초 뒤 다시 띄움. 설치기를 다시 돌리면 고쳐짐).
 - 요청마다 바로 ack(`SocketModeResponse(envelope_id)`)하고, 처리는 큐 하나와 작업 스레드 하나로 차례로 한다(LLM이 길어도 ack가 늦지 않게, 저장소 쓰기는 한 번에 하나).
-- 거르기 `reply_from_event(event, channel, user) -> Optional[Reply]`: `events_api`의 `message`이고, 채널이 설정 채널이고, `user`가 설정 사용자이고, `subtype`·`bot_id`가 없고, `thread_ts`가 있고 `ts`와 다른 것만. `interactive`의 `block_actions`는 Task 5로.
+- 거르기 `reply_from_event(event, channel, user) -> Optional[Reply]`: `events_api`의 `message`이고, 채널이 설정 채널이고, `user`가 설정 사용자이고, `bot_id`가 없고 `subtype`은 없거나 `thread_broadcast`이고, `thread_ts`가 있고 `ts`와 다른 것만. `interactive`의 `block_actions`는 Task 5로.
 - 재연결은 `slack_sdk`의 `auto_reconnect_enabled`에 맡긴다. 접근이 안 될 때만 우리가 끊는다.
 
 **종료 코드** (`KeepAlive: {"SuccessfulExit": false}`, 리뷰 1-6):
@@ -476,8 +476,9 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 코드 변경은 없다(고칠 것이 나오면 따로 커밋). 사용자의 Keychain·`config.json`·LaunchAgent·brain에 쓰는 단계라 **시작 전에 무엇을 어디에 쓰는지 보여 주고 승인을 받는다.** 사용자가 `docs/notes/slack-setup.md` 1–4를 끝낸 뒤 한다.
 
 - [ ] **Step 1:** `sb bot doctor` 모두 OK. launchd 아래에서 Keychain을 확인 창 없이 읽는지 `bot-launchd.log`로 본다.
+- [ ] **Step 1b: 보내는 형식(리뷰 1-1·2).** 쓰는 모든 메서드(`auth.test`, `apps.connections.open`, `conversations.open`, `chat.postMessage`(blocks 포함), `chat.update`, `reactions.add`/`remove`, `conversations.replies`, `files.getUploadURLExternal`, 업로드 주소, `files.completeUploadExternal`)가 form으로 성공하는지 `bot-<날짜>.log`와 Slack 화면으로 본다. 특히 파일 업로드(업로드 주소가 `OK - <바이트>` 글로 답함)와 `conversations.replies`(훑기가 답장을 찾음). 가짜 Slack(`tests/fake_slack.py`)의 규칙과 다르면 가짜를 먼저 고치고 코드를 고친다.
 - [ ] **Step 2:** 테스트용 보고 하나를 `state/reports/<date>.json`과 노트로 만들고(`NoteStore`), `SlackMessenger`로 요약·파일·버튼 질문을 보낸다. Slack에서 스레드에 파일과 버튼이 보이는지 본다.
-- [ ] **Step 3:** 그 스레드에 "1번 제외. 테스트" 답장 → 👀 → ✅ → 되짚는 답, 노트가 archive로 감. "되돌려" → 노트가 돌아옴.
+- [ ] **Step 3:** 그 스레드에 "1번 제외. 테스트" 답장 → 👀 → ✅ → 되짚는 답, 노트가 archive로 감. "되돌려" → 노트가 돌아옴. "DM에도 보내기"를 켠 답장(`thread_broadcast`)도 같게 처리됨(리뷰 1-5).
 - [ ] **Step 4:** 봇을 내린 채(`launchctl bootout`) 답장 → `sb routine run --force`의 `catch_up`이 반영.
 - [ ] **Step 5:** 버튼 누름 → 메시지가 답으로 바뀜(2c 전이면 처리기 stub의 "아직 없음").
 - [ ] **Step 6: 정리.** 테스트 노트·보고·`state/slack`·`excluded.jsonl` 줄을 사용자에게 보여 주고 승인 뒤 지운다.
@@ -528,3 +529,16 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 - **Task 6·7 (승인된 `cli.py` 변경):** `cli._bot`이 하위 명령째(`["run"]`, `["doctor"]`) `bot.main`에 넘긴다. 전에는 `args[1:]`(빈 목록)을 넘겨, 새 `main`이 사용법 오류(2)로 끝나 launchd가 30초마다 다시 띄웠을 것이다.
 - **`tests/test_launchd.py::test_bot_plist_restarts_only_on_failure`:** stub 시절 단언 `bot.main([]) == 0`을 "Slack 설정이 없는 봇은 `main(["run"])`이 0으로 끝난다"로 바꿨다. 리뷰 1-6의 뜻(설정 없는 봇이 30초마다 다시 뜨지 않음)은 그대로다. 테스트 안에서 실제 `~/.second-brain/config.json`을 읽지 않게 `SB_CONFIG`를 임시 설정으로 둔다.
 - **`sb bot doctor`의 scope 검사:** 보낼 곳에 따라 필요한 scope가 다르다(`required_scopes`): DM은 `im:history`·`im:write`, 공개 채널은 `channels:history`, 비공개 채널은 `groups:history`.
+
+## 리뷰 1에서 고친 것 (2026-12-09)
+
+- **보내는 형식(리뷰 1-1·2):** `SlackApi.call`은 메서드와 상관없이 form으로만 보낸다(`form=` 인자 없앰). JSON 본문은 읽기 메서드(`conversations.replies`, `auth.test`)와 파일 업로드 메서드가 받지 않는다. 업로드 주소는 JSON이 아닌 글로 답하므로 `upload`는 HTTP 상태만 본다. `tests/fake_slack.py`는 `urlopen` 대역이 되어 진짜 `SlackApi`를 그 위에서 돌리고, 읽기·파일 메서드에 JSON 본문이 오면 실제처럼 실패하고 업로드 주소는 글로 답한다. 실제 확인은 Task 8 Step 1b.
+- **👀(리뷰 1-3):** `process_reply`는 ✅로 끝나지 않은 시도(미룸·예외)에서 한 곳에서 👀를 뗀다. 프로세스가 죽어 남은 👀만 루틴 `catch_up`이 받는다.
+- **미룬 답장(리뷰 1-4):** 미룸 = `RETRY_STATES`(skipped-access, skipped-busy, llm-failed, slack-error)와 읽지 못한 스레드. 봇은 미룸이 있으면 연결돼 있는 동안 다음 점검(`CHECK_INTERVAL`) 때 다시 훑는다. skipped-other(다른 봇이 처리 중)는 미룸이 아니다.
+- **답장 판정(리뷰 1-5):** `user_reply` 하나를 실시간 이벤트(`reply_from_event`)와 훑기(`pending_replies`)가 같이 쓴다. subtype은 `thread_broadcast`만 받는다.
+
+## 리뷰 1에서 넘긴 것 (사용자 결정, 2026-12-09)
+
+- **6. `exclude.find_version`:** 이미 되돌려진 듯 보이는 노트를 제외할 때 관계없는 뒤 op(예: 루틴의 '미사용' 보관)의 버전을 `undo_version`으로 잡을 수 있다. 며칠 지난 항목 제외와 되돌리기가 겹쳐야 생기고 `archive/versions/`로 복구할 수 있다.
+- **7. ✅ 뒤 되짚는 답 실패:** ✅ 뒤 `chat.postMessage`가 실패하면 되짚는 답이 다시 오지 않는다. 반영은 됐고 확인 답장 하나만 잃는다(끊김 표의 after_check와 같음).
+- **8. `SlackMessenger.channel()`:** `conversations.open`이 ok인데 채널 id가 비어 있으면 빈 값을 기억할 수 있다. 사실상 없는 경우다.
