@@ -573,7 +573,6 @@ def test_conflict_invariants_random(tmp_path):
     ("base/Python.md", "Python 3", None),
     ("base/a.md", "a 2", None),
     (None, "Conflict_plan", None),
-    ("projects/iOS.md", None, "iOS 17"),
 ])
 def test_create_never_makes_copy_shaped_name(tmp_path, existing, title, project):
     if existing:
@@ -657,3 +656,31 @@ def test_required_blank_still_rejected(field):
 def test_schema_tells_where_project_goes():
     create = OP_SCHEMA["anyOf"][0]["properties"]["project"]
     assert "project·observation" in create["description"]
+
+
+# ---- 리뷰 6-4 불변식: 작업 일지 경로는 project_log_path 하나가 정하고, 이름을 바꾸지 않는다 ----
+
+@pytest.mark.parametrize("project", ["second-brain", "iOS 17", "Conflict_x", "a:b", "x 2", "  dots..  "])
+def test_project_log_path_same_everywhere(tmp_path, monkeypatch, project):
+    from sb import session_start
+    from sb.config import Config
+    from sb.notes import project_log_path
+    _w(tmp_path / "projects" / "iOS.md", _note("old"))
+    _w(tmp_path / "projects" / "x.md", _note("old2"))
+    expected = project_log_path(tmp_path, project)
+    store = NoteStore(tmp_path, RUN, NOW)
+    a = store.create(CreateOp("project", project, "s", "", {}, "r", project))
+    assert tmp_path / a.path == expected  # 쓰는 쪽
+    seen = []
+    monkeypatch.setattr(session_start, "project_name", lambda cwd: project)
+    monkeypatch.setattr(session_start, "read_sources", lambda root, paths, budget: seen.extend(paths) or {})
+    try:
+        session_start.build_context(Config("personal", "d", tmp_path, None), tmp_path, False,
+                                    sb_home=tmp_path / "sbh")
+    except Exception:
+        pass  # 읽은 경로만 본다
+    assert expected in seen  # 읽는 쪽(SessionStart hook)
+    again = NoteStore(tmp_path, RUN, NOW)
+    again.scan()
+    assert again.ids[a.note_id] == expected  # 사본 모양 이름이어도 고유한 id면 정본
+

@@ -21,6 +21,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from sb import config as _config
 from sb.config import Config
 from sb.fsio import atomic_write_text
+from sb.notes import project_log_path
 from sb.project import project_name
 
 SB_HOME = _config.SB_HOME  # 테스트가 바꾼다
@@ -167,8 +168,9 @@ def cache_dir(sb_home: Path, purpose: str) -> Path:
 def _cache_paths(sb_home: Path, cfg: Config, project: Optional[str]) -> Dict[str, Path]:
     base = cache_dir(sb_home, cfg.purpose)
     out = {"index": base / "important-index.md"}
-    if project:
-        out["project"] = base / "projects" / f"{project}.md"
+    log = project_log_path(base, project) if project else None  # 저장소와 같은 파일 이름 (리뷰 6-4)
+    if log is not None:
+        out["project"] = log
     return out
 
 
@@ -210,8 +212,9 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
     except OSError:  # 상위 폴더 권한 등으로 .git을 못 보면 작업 일지만 건너뛴다
         project = None
     sources = {"index": cfg.brain_root / "important" / "index.md"}
-    if project:
-        sources["project"] = cfg.brain_root / "projects" / f"{project}.md"
+    log = project_log_path(cfg.brain_root, project) if project else None  # NoteStore와 같은 함수 (리뷰 6-4)
+    if log is not None:
+        sources["project"] = log
     caches = _cache_paths(sb_home, cfg, project)
     results = read_sources(cfg.brain_root, list(sources.values()), budget)
     if any(status == NO_BRAIN for status, _ in results.values()):

@@ -1,4 +1,4 @@
-"""작업 폴더 → 프로젝트 이름 (D71). 2단계 추출도 이 함수로 projects/<이름>.md를 정한다."""
+"""작업 폴더 → 프로젝트 이름 (D71). 파일 경로 projects/<이름>.md는 sb.notes.project_log_path가 정한다 (리뷰 6-4)."""
 from __future__ import annotations
 
 from pathlib import Path

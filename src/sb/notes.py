@@ -164,18 +164,6 @@ class NoteStore:
                 return path
             n += 1
 
-    @staticmethod
-    def _project_path(folder: Path, stem: str) -> Path:
-        """작업 일지 파일 이름: project 이름 그대로. 충돌 사본 모양이면 " (2)"…을 붙인다(늘 같은 결과)."""
-        stem = _not_works_copy(stem)
-        siblings = _folder_names(folder)
-        n = 1
-        while True:
-            name = stem if n == 1 else f"{stem} ({n})"
-            if not looks_like_copy(f"{name}.md", siblings):
-                return folder / f"{name}.md"
-            n += 1
-
     def _save_version(self, note_id: str, action: str, path: Path, content: str) -> str:
         folder = self.root / "archive" / "versions" / note_id
         seq = 1
@@ -218,8 +206,8 @@ class NoteStore:
             stem = sanitize_title(str(fields.get("project") or ""))
             if not stem:
                 raise OpError("project 노트에 쓸 이름(project)이 없음")
-            path = self._project_path(self.root / "projects", stem)
-            if stem.lower() in names or path.stem.lower() in names or path.exists():
+            path = project_log_path(self.root, stem)  # 작업 일지는 이름을 바꾸지 않는다 (리뷰 6-4)
+            if stem.lower() in names or path.exists():  # type: ignore[union-attr]
                 raise OpError(f"이미 있는 작업 일지 (update를 써야 함): {self.rel(path)}")
         else:
             stem = sanitize_title(op.title)
@@ -477,6 +465,14 @@ def _folder_names(folder: Path) -> Set[str]:
 def _not_works_copy(stem: str) -> str:
     """WORKS 사본 모양(`Conflict_…`)은 이름 앞을 `Conflict `로 바꾼다. 괄호를 붙여도 사본 모양이 남기 때문이다."""
     return "Conflict " + stem[len("Conflict_"):] if stem.startswith("Conflict_") else stem
+
+
+def project_log_path(brain_root: Path, project: str) -> Optional[Path]:
+    """작업 일지 경로 `projects/<project>.md`를 정하는 유일한 곳 (리뷰 6-4). SessionStart hook(읽기·캐시)과
+    NoteStore.create(쓰기)가 같이 쓴다. 이름은 바꾸지 않는다(충돌 사본 모양이어도. 고유한 id면 정본이고 보고에서
+    "의심"으로만 보인다). 파일 이름으로 쓸 수 없는 글자만 sanitize_title로 고친다. 그러고 남는 이름이 없으면 None."""
+    stem = sanitize_title(project)
+    return Path(brain_root) / "projects" / f"{stem}.md" if stem else None
 
 
 def sanitize_title(title: str) -> str:
