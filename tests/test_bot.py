@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -731,3 +732,93 @@ def test_connect_socket_without_sdk(monkeypatch):
     monkeypatch.setitem(sys.modules, "slack_sdk", None)  # import하면 ImportError
     with pytest.raises(ImportError):
         bot.connect_socket("xapp", lambda c, r: None, lambda s: None)
+
+
+# ---- Task 7: doctor ----
+
+import re  # noqa: E402
+
+from fake_slack import ALL_SCOPES  # noqa: E402
+
+BOT_TOKEN, APP_TOKEN = "xoxb-very-secret", "xapp-very-secret"
+
+
+def run_doctor(w, scopes=ALL_SCOPES, tokens=None, loaded=True, sdk="3.48.0", access_ts=None, messenger=None):
+    from sb.messenger.slack import SlackError
+    tokens = {"dev.second-brain.personal.slack-bot": BOT_TOKEN,
+              "dev.second-brain.personal.slack-app": APP_TOKEN} if tokens is None else tokens
+    fake = FakeSlack(scopes=scopes)
+
+    def reader(service, run=None):
+        if service not in tokens:
+            raise SlackError("keychain", "no-token", f"Keychain에 {service}가 없음")
+        return tokens[service]
+    if access_ts is not None:
+        from sb.state import local_set
+        local_set(w.cfg, bot.ACCESS_KEY, access_ts.isoformat(), w.sb_home)
+    cfg = w.cfg if messenger is None else Config("personal", w.cfg.device, w.cfg.brain_root, messenger)
+    lines = bot.doctor(cfg, token_reader=reader, api_factory=lambda token: fake, is_loaded=lambda label: loaded,
+                       sdk_version=lambda: sdk, sb_home=w.sb_home, now=lambda: LATER)
+    return lines, fake
+
+
+def test_doctor_all_ok(world):
+    lines, _ = run_doctor(world, access_ts=LATER - timedelta(minutes=30))
+    assert lines and all(l.startswith("OK ") for l in lines), lines
+    text = "\n".join(lines)
+    assert BOT_TOKEN not in text and APP_TOKEN not in text
+    assert DM in text and BOT_USER in text and "3.48.0" in text
+
+
+def test_doctor_missing_scope(world):
+    lines, _ = run_doctor(world, scopes=ALL_SCOPES - {"reactions:write"}, access_ts=LATER)
+    [bad] = [l for l in lines if l.startswith("FAIL")]
+    assert "reactions:write" in bad
+
+
+def test_doctor_channel_scopes(world):
+    lines, _ = run_doctor(world, scopes={"chat:write", "files:write", "reactions:read", "reactions:write",
+                                         "channels:history"}, access_ts=LATER,
+                          messenger={"type": "slack", "user": ME, "channel": "C123"})
+    assert all(l.startswith("OK") for l in lines), lines
+
+
+def test_doctor_no_token(world):
+    lines, _ = run_doctor(world, tokens={"dev.second-brain.personal.slack-bot": BOT_TOKEN}, access_ts=LATER)
+    bad = [l for l in lines if l.startswith("FAIL")]
+    assert len(bad) == 1 and "dev.second-brain.personal.slack-app" in bad[0]
+
+
+def test_doctor_not_slack(world):
+    lines, _ = run_doctor(world, messenger={"type": "file", "dir": "/tmp/x"})
+    assert len(lines) == 1 and lines[0].startswith("FAIL") and "slack" in lines[0]
+
+
+def test_doctor_agent_sdk_access(world):
+    lines, _ = run_doctor(world, loaded=False, sdk=None, access_ts=LATER - timedelta(hours=3))
+    bad = [l for l in lines if l.startswith("FAIL")]
+    assert len(bad) == 3
+    assert any("LaunchAgent" in l for l in bad) and any("slack_sdk" in l for l in bad)
+    assert any("접근" in l for l in bad)
+
+
+def test_cli_bot_doctor(monkeypatch):
+    from sb import cli
+    seen = []
+    monkeypatch.setattr(bot, "main", lambda args: seen.append(list(args)) or 0)
+    assert cli.main(["bot", "doctor"]) == 0 and cli.main(["bot", "run"]) == 0
+    assert seen == [["doctor"], ["run"]]
+    assert cli.main(["bot", "nope"]) == 2
+
+
+def test_manifest_matches_scopes():
+    doc = (Path(__file__).parent.parent / "docs" / "notes" / "slack-setup.md").read_text(encoding="utf-8")
+    manifest = json.loads(re.search(r"```json\n(.*?)\n```", doc, re.S).group(1))
+    assert set(manifest["oauth_config"]["scopes"]["bot"]) == bot.required_scopes(None)
+    assert manifest["settings"]["event_subscriptions"]["bot_events"] == ["message.im"]
+    assert manifest["settings"]["socket_mode_enabled"] is True
+    assert manifest["settings"]["interactivity"]["is_enabled"] is True
+    home = manifest["features"]["app_home"]
+    assert home["messages_tab_enabled"] is True and home["messages_tab_read_only_enabled"] is False
+    for service in ("dev.second-brain.personal.slack-bot", "dev.second-brain.personal.slack-app"):
+        assert f"-a second-brain -s {service} -w" in doc

@@ -27,6 +27,7 @@ from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
 from sb.lock import Lock, LockBusy
+from sb.messenger import MessengerError
 from sb.messenger.slack import SlackError, SlackMessenger
 from sb.notes import NoteStore
 from sb.report import Report, find_by_message_ref, reports_dir
@@ -618,7 +619,6 @@ def main(args: List[str]) -> int:
     """sb bot run|doctor. launchd 상주(KeepAlive SuccessfulExit=false): 0으로 끝나면 다시 뜨지 않는다.
     설정·토큰이 없으면 0(고친 뒤 sb install을 다시 돌리면 뜬다), 그 밖의 오류(pydeps 없음 포함)는 1(launchd가 다시 띄움)."""
     from sb.config import ConfigError, load_config
-    from sb.messenger import MessengerError
     from sb.messenger.slack import app_service, read_token
     if not args or args[0] not in ("run", "doctor"):
         sys.stderr.write("사용법: sb bot run|doctor\n")
@@ -656,6 +656,90 @@ def main(args: List[str]) -> int:
     return 1  # pragma: no cover - run_forever는 돌아오지 않는다
 
 
-def doctor(cfg: Config) -> List[str]:
-    """Task 7에서 채운다."""
-    return ["FAIL 아직 없음"]
+# ---- sb bot doctor ----
+
+SDK_VERSION = "3.48.0"  # requirements-bot.txt
+BASE_SCOPES = {"chat:write", "files:write", "reactions:read", "reactions:write"}
+
+
+def required_scopes(channel: Optional[str]) -> set:
+    """보낼 곳에 따라 필요한 bot scope. DM(channel 없음)은 im:*, 공개 채널 C…는 channels:history,
+    비공개 채널 G…는 groups:history."""
+    if not channel:
+        return BASE_SCOPES | {"im:history", "im:write"}
+    return BASE_SCOPES | {"groups:history" if channel.startswith("G") else "channels:history"}
+
+
+def _sdk_version() -> Optional[str]:
+    try:
+        from slack_sdk.version import __version__  # noqa: WPS433 (pydeps)
+    except ImportError:
+        return None
+    return str(__version__)
+
+
+def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory: Optional[Callable] = None,
+           is_loaded: Optional[Callable] = None, sdk_version: Callable[[], Optional[str]] = _sdk_version,
+           sb_home: Optional[Path] = None, now: Callable[[], datetime] = _now) -> List[str]:
+    """사용자가 Slack을 준비한 뒤 확인한다. 한 줄씩 "OK …"/"FAIL …". 토큰 값은 찍지 않는다."""
+    from sb import launchd
+    from sb.config import SB_HOME
+    from sb.messenger.slack import SlackApi, app_service, bot_service, read_token
+    from sb.state import local_get
+    token_reader = token_reader or read_token
+    api_factory = api_factory or SlackApi
+    is_loaded = is_loaded or launchd.is_loaded
+    sb_home = Path(sb_home) if sb_home is not None else SB_HOME
+
+    def ok(good: bool, text: str) -> str:
+        return f"{'OK' if good else 'FAIL'} {text}"
+
+    conf = cfg.messenger if isinstance(cfg.messenger, dict) else {}
+    if conf.get("type") != "slack":
+        return [ok(False, "설정: config.json의 messenger.type이 slack이 아님")]
+    lines = []
+    user = conf.get("user")
+    channel = conf.get("channel") or None
+    lines.append(ok(bool(user), f"설정: 받는 사용자 {user}" if user else "설정: messenger.user(Slack 사용자 ID)가 없음"))
+    tokens = {}
+    for kind, service in (("bot", bot_service(cfg.purpose)), ("app", app_service(cfg.purpose))):
+        try:
+            tokens[kind] = token_reader(service)
+            lines.append(ok(True, f"토큰: Keychain {service}"))
+        except MessengerError as e:
+            lines.append(ok(False, f"토큰: {e}"))
+    if "bot" in tokens:
+        api = api_factory(tokens["bot"])
+        try:
+            info = api.call("auth.test")
+            missing = sorted(required_scopes(channel) - api.scopes())
+            lines.append(ok(not missing, f"bot 토큰: 봇 사용자 {info.get('user_id')} (팀 {info.get('team')})"
+                            + (f", 빠진 scope: {', '.join(missing)}" if missing else ", scope 충분")))
+        except MessengerError as e:
+            lines.append(ok(False, f"bot 토큰: {e}"))
+        if user:
+            try:
+                where = SlackMessenger(cfg, api=api).channel()
+                lines.append(ok(True, f"보낼 곳: {where} ({'DM' if not channel else '채널'})"))
+            except MessengerError as e:
+                lines.append(ok(False, f"보낼 곳: {e}"))
+    if "app" in tokens:
+        try:
+            api_factory(tokens["app"]).call("apps.connections.open")
+            lines.append(ok(True, "app 토큰: Socket Mode 연결 주소를 받음"))
+        except MessengerError as e:
+            lines.append(ok(False, f"app 토큰: {e}"))
+    version = sdk_version()
+    lines.append(ok(version == SDK_VERSION, f"slack_sdk: {version}" if version
+                    else "slack_sdk: ~/.second-brain/pydeps에 없음 (scripts/install-app.sh로 다시 설치)"))
+    label = launchd.bot_label(cfg.purpose)
+    loaded = is_loaded(label)
+    lines.append(ok(loaded, f"LaunchAgent: {label} {'올라가 있음' if loaded else '없음 (sb install을 다시 실행)'}"))
+    seen = local_get(cfg, ACCESS_KEY, sb_home)
+    try:
+        fresh = bool(seen) and (now() - datetime.fromisoformat(seen)).total_seconds() <= ACCESS_WINDOW  # type: ignore[arg-type]
+    except (ValueError, TypeError):
+        fresh = False
+    lines.append(ok(fresh, f"접근: 마지막 드라이브 업로드 확인 {seen or '없음'}"
+                    + ("" if fresh else f" ({ACCESS_WINDOW // 3600}시간 안이 아니라 봇이 연결하지 않음)")))
+    return lines

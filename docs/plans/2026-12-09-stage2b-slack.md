@@ -519,3 +519,12 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 | state 형식 | `state/slack/applied.jsonl`, `state/excluded.jsonl`(exclude·undo 줄) |
 | 봇 연결 | 5분마다 probe 쓰기·판정, 마지막 `ok` 뒤 2시간 안이면 연결 |
 | 제외 해석 LLM | sonnet, `max_turns 3`, 180초, 도구 없이 보고 목록·스레드 기록·답장만 |
+
+## 구현 중 바뀐 것 (2026-12-09)
+
+- **Task 3:** "이미 제외됨"·"제외되지 않음" 검사를 `interpret`에서 lock 안의 `exclude_item`·`undo_item`으로 옮겼다. 끊긴 답장을 다시 해석할 때 그 답장이 이미 반영한 번호를 거부하지 않게 하려는 것이다(Task 3 절에 적음).
+- **Task 4:** ✅를 새로 달았을 때만 되짚는 답을 보낸다. ✅가 이미 있으면(앞에서 끝까지 함) 답을 다시 하지 않는다.
+- **Task 5:** 이미 답한 질문의 버튼을 또 누르면 메시지를 `→ 이미 처리됨`으로 바꾼다(지금 누른 답을 적지 않음).
+- **Task 6·7 (승인된 `cli.py` 변경):** `cli._bot`이 하위 명령째(`["run"]`, `["doctor"]`) `bot.main`에 넘긴다. 전에는 `args[1:]`(빈 목록)을 넘겨, 새 `main`이 사용법 오류(2)로 끝나 launchd가 30초마다 다시 띄웠을 것이다.
+- **`tests/test_launchd.py::test_bot_plist_restarts_only_on_failure`:** stub 시절 단언 `bot.main([]) == 0`을 "Slack 설정이 없는 봇은 `main(["run"])`이 0으로 끝난다"로 바꿨다. 리뷰 1-6의 뜻(설정 없는 봇이 30초마다 다시 뜨지 않음)은 그대로다. 테스트 안에서 실제 `~/.second-brain/config.json`을 읽지 않게 `SB_CONFIG`를 임시 설정으로 둔다.
+- **`sb bot doctor`의 scope 검사:** 보낼 곳에 따라 필요한 scope가 다르다(`required_scopes`): DM은 `im:history`·`im:write`, 공개 채널은 `channels:history`, 비공개 채널은 `groups:history`.

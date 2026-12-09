@@ -135,12 +135,16 @@ def test_routine_label():
     assert routine_label("work") == "dev.second-brain.work.routine"
 
 
-def test_bot_plist_restarts_only_on_failure(tmp_path):
-    """리뷰 1-6: stub 봇(0으로 끝남)이 30초마다 다시 뜨지 않는다. 비정상 종료만 다시 띄운다."""
+def test_bot_plist_restarts_only_on_failure(tmp_path, monkeypatch):
+    """리뷰 1-6: Slack 설정이 없는 봇(0으로 끝남)이 30초마다 다시 뜨지 않는다. 비정상 종료만 다시 띄운다."""
     p = bot_plist(tmp_path, "work")
     assert p["KeepAlive"] == {"SuccessfulExit": False} and p["ThrottleInterval"] == 30
+    from conftest import write_cfg
+
     from sb import bot
-    assert bot.main([]) == 0
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path)))
+    monkeypatch.setattr(bot, "LOG_DIR", tmp_path / "logs")
+    assert bot.main(["run"]) == 0
 
 
 def test_plists_use_given_app(tmp_path):
