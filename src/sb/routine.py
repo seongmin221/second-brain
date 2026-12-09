@@ -138,7 +138,7 @@ def find_conflicts(brain_root: Path) -> List[str]:
 
 def check_conflicts(ctx: RunContext) -> StepResult:
     """iCloud(`a 2.md`)·WORKS(`Conflict_…`) 충돌 사본을 찾아 알리기만 한다. 고치거나 지우지 않는다."""
-    found = find_conflicts(ctx.cfg.brain_root)
+    found = _within(lambda: find_conflicts(ctx.cfg.brain_root), "충돌 사본 찾기", SCAN_BUDGET)
     for rel in found:
         ctx.log(f"충돌 사본: {rel}")
     if not found:
@@ -216,8 +216,8 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
     if messenger is None:
         try:
             messenger = get_messenger(cfg, log_dir)
-        except MessengerError as e:
-            log(f"메신저를 만들지 못함, 로그로 대신함: {e}")
+        except Exception as e:  # 조용히 대체하지 않는다: 로그에 WARN으로 남긴다 (리뷰 2-6)
+            log(f"WARN 메신저를 만들지 못함, 보고·알림은 messenger.log에만 남음: {type(e).__name__}: {e}")
             messenger = NullMessenger(log_dir)
 
     def notify(text: str, thread: Optional[str] = None) -> Optional[str]:
@@ -330,15 +330,15 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         ctx = RunContext(cfg, now, today, run_id, store, report, lock, messenger, llm_call, log)
 
         for name, target in steps:
-            if name == "lint":
-                due, why = _lint_due(cfg, today)
-                if not due:
-                    log(f"단계 {name}: 건너뜀 (lint {why})")
-                    continue
             try:
+                if name == "lint":
+                    due, why = _within(lambda: _lint_due(cfg, today), "last-lint 읽기")  # type: ignore[misc]
+                    if not due:
+                        log(f"단계 {name}: 건너뜀 (lint {why})")
+                        continue
                 _within(lambda: lock.refresh(clock()), "lock 갱신")
                 result = resolve(target)(ctx)
-                if name == "lint":  # 쓰기 실패도 lint 실패다 (리뷰 1-9)
+                if name == "lint" and result.status == "ok":  # 쓰기 실패도 lint 실패다 (리뷰 1-9). skipped면 안 씀 (2-7)
                     _within(lambda: write_json(state_dir(cfg) / "last-lint.json", {"v": 1, "date": today}),
                             "last-lint 쓰기")
             except Exception as e:  # LockLost 포함
@@ -394,8 +394,12 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
     # 12: 보내기
     ref: Optional[str] = None
     if report is not None and path is not None and io.ok:
-        inbox_bytes = io(lambda: _inbox_bytes(cfg.brain_root), "수집함 크기", 0)
-        ref = notify(report.summary_text(inbox_bytes)) if io.ok else None  # type: ignore[arg-type]
+        # 수집함 크기는 덤이다: 시간이 지나도 io.ok를 바꾸지 않고 "알 수 없음"으로 둔다 (리뷰 2-2)
+        try:
+            finished, inbox_bytes = call_within(lambda: _inbox_bytes(cfg.brain_root), IO_BUDGET, name="sb-inbox-size")
+        except Exception:
+            finished, inbox_bytes = False, None
+        ref = notify(report.summary_text(inbox_bytes if finished else None))  # type: ignore[arg-type]
         if ref is not None:
             try:
                 messenger.send_file(path, thread=ref)  # 네트워크: 저장소 멈춤으로 보지 않는다

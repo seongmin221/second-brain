@@ -177,7 +177,7 @@ class Report:
             out.append(f"- 실패: {f.get('step')} ({f.get('reason')})")
         return "\n".join(out) + "\n"
 
-    def summary_text(self, inbox_bytes: int) -> str:
+    def summary_text(self, inbox_bytes: Optional[int]) -> str:
         items = sorted(self.items, key=lambda i: i.n)
         month, day = (int(x) for x in self.date.split("-")[1:3])
         out = [f"📒 Second Brain ({self._label()}) {month}/{day}"]
@@ -201,7 +201,7 @@ class Report:
         if total:
             out.append(f"정리 {total}건 ({' · '.join(f'{label} {c}' for label, c in curate if c)})")
         out += [f"⚠️ {n.get('text', '')}" for n in self.notes]
-        out.append(f"수집함 {inbox_bytes / 1_000_000:.1f}MB")
+        out.append(f"수집함 {inbox_bytes / 1_000_000:.1f}MB" if inbox_bytes is not None else "수집함 알 수 없음")
         out.append(f"📎 {self.date}.md")
         return "\n".join(out)
 

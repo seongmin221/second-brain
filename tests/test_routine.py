@@ -509,3 +509,54 @@ def test_status_stuck_reads(env, monkeypatch, stuck, capsys):
     assert cli._routine_status(env.cfg) == 0
     out = capsys.readouterr().out
     assert "last-run: 0.2초 안에 읽지 못함" in out and "lock: 0.2초 안에 읽지 못함" in out
+
+
+# ---- 리뷰 2 ----
+
+def test_inbox_size_timeout_does_not_fail(env, steps_mod, monkeypatch, stuck):
+    """리뷰 2-2: 수집함 크기를 못 재도 정상 실행은 정상으로 끝난다."""
+    def add(ctx):
+        ctx.report.add("extract", _applied("A"), "r")
+        return StepResult("ok")
+    monkeypatch.setattr(routine, "_inbox_bytes", lambda root: stuck.wait())
+    r = env.run(steps=[steps_mod.make("one", add)])
+    assert r.status == "ran" and read_last_run(env.cfg).status == "ok"
+    texts = [m["text"] for m in env.messages() if m["op"] == "text"]
+    assert len(texts) == 1 and "수집함 알 수 없음" in texts[0]
+    assert local_get(env.cfg, "done", env.home) == TODAY
+
+
+def test_conflict_scan_stuck(env, monkeypatch, stuck):
+    """리뷰 2-5: 충돌 사본 찾기(os.walk)가 막히면 stuck 경로(저장소에 더 쓰지 않음)를 탄다."""
+    monkeypatch.setattr(routine, "SCAN_BUDGET", 0.2)
+    monkeypatch.setattr(routine, "find_conflicts", lambda root: stuck.wait())
+    wrote = []
+    monkeypatch.setattr(routine, "write_last_run", lambda cfg, lr: wrote.append(lr))
+    r = env.run(steps=[("conflicts", "sb.routine:check_conflicts")])
+    assert r.status == "failed" and r.reason.startswith("conflicts:") and wrote == []
+    assert local_get(env.cfg, "failed", env.home) is None
+
+
+def test_lint_due_read_stuck(env, steps_mod, monkeypatch, stuck):
+    """리뷰 2-5: last-lint 읽기가 막혀도 붙잡히지 않는다."""
+    monkeypatch.setattr(routine, "_lint_due", lambda cfg, today: stuck.wait())
+    wrote = []
+    monkeypatch.setattr(routine, "write_last_run", lambda cfg, lr: wrote.append(lr))
+    r = env.run(steps=[steps_mod.make("lint")])
+    assert r.status == "failed" and r.reason.startswith("lint:") and steps_mod.calls == [] and wrote == []
+
+
+def test_lint_skipped_not_recorded(env, steps_mod):
+    """리뷰 2-7: lint가 skipped(stub)면 last-lint를 쓰지 않는다."""
+    lint = steps_mod.make("lint", lambda ctx: StepResult("skipped", "아직 없음"))
+    assert env.run(steps=[lint]).status == "ran"
+    assert not (env.brain / "state" / "last-lint.json").exists()
+
+
+def test_messenger_build_failure_warns(env, steps_mod, monkeypatch):
+    """리뷰 2-6: 메신저를 만들지 못하면 조용히 대체하지 않고 루틴 로그에 WARN을 남긴다."""
+    def broken(cfg, log_dir):
+        raise MessengerError("Slack 메신저를 불러오지 못함: No module named 'slack_sdk'")
+    monkeypatch.setattr(routine, "get_messenger", broken)
+    assert env.run(steps=[steps_mod.make("one")], messenger=None).status == "ran"
+    assert "WARN 메신저를 만들지 못함" in env.log_text() and "slack_sdk" in env.log_text()
