@@ -82,11 +82,16 @@ security add-generic-password -U -a second-brain -s dev.second-brain.personal.sl
 "messenger": {"type": "slack", "user": "U0123ABCD", "channel": null}
 ```
 
-그다음 설치를 다시 실행한다. messenger가 slack이면 봇 LaunchAgent(`dev.second-brain.<purpose>.bot`)가 올라간다.
+`U0123ABCD`는 예시다. 반드시 2-3에서 복사한 내 ID로 바꾼다(틀리면 봇이 내 답장을 남의 글로 보고 무시한다). `channel`은 봇 DM으로 받으면 `null` 그대로 둔다(채널로 받을 때만 아래 "채널로 받을 때" 참고).
+
+그다음 저장소에서 설치 스크립트를 다시 실행한다. 설치본(`~/.second-brain/app`)을 main으로 갱신하고 `slack_sdk`를 pydeps에 받은 뒤 `sb install`을 부른다. messenger가 slack이면 봇 LaunchAgent(`dev.second-brain.<purpose>.bot`)가 올라간다. `sb install`만 따로 돌리면 인자가 필요하고(`--purpose`·`--device`·`--brain-root`), 설치본이 옛 코드면 Slack 모듈이 없어 봇이 동작하지 않는다.
 
 ```bash
-sb install
+cd <second-brain 저장소>
+scripts/install-app.sh -- --purpose personal --device <기기 이름> --brain-root "<brain 경로>"
 ```
+
+`--device`와 `--brain-root`는 `~/.second-brain/config.json`의 `device`·`brain_root`와 같은 값을 쓴다. 이 명령은 2a 추출 등 main의 다른 새 기능도 함께 깐다.
 
 ## 5. 확인
 
