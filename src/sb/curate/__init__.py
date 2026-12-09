@@ -15,7 +15,8 @@ def update_patterns(ctx: RunContext) -> StepResult:
 
 def usage_and_archive(ctx: RunContext) -> StepResult:
     """사용 기록 집계, 단기기억 보관(D73), 강등 후보(D40)."""
-    return StepResult("skipped", "아직 없음")
+    from sb.curate.archive import usage_and_archive as run
+    return run(ctx)
 
 
 def promote(ctx: RunContext) -> StepResult:
