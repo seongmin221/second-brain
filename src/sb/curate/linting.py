@@ -11,7 +11,7 @@ import difflib
 import re
 from datetime import date
 from pathlib import Path
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Set
 
 from sb.conflicts import SUSPECT, original_name
 from sb.curate.facts import exclusion_index, exclusion_times, folder, id_list, load_notes, note_type, to_date

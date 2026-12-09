@@ -9,7 +9,6 @@ from curate_util import NOW, make_cfg, make_ctx, put
 from sb import fsio
 from sb.curate import journal as J
 from sb.messenger import Question, open_questions
-from sb.notes import NoteStore
 from sb.state import StateError
 
 DOS = ["create", "update", "archive", "move_tier"]
