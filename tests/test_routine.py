@@ -275,16 +275,40 @@ def test_conflict_copies_found(tmp_path):
         (brain / rel).parent.mkdir(parents=True, exist_ok=True)
         (brain / rel).write_text("x")
     # 리뷰 1-2: " N"을 뗀 원본이 같은 폴더에 있을 때만 사본 모양이다 ("Python 3.md"는 정상 노트)
-    # 리뷰 6-2·3: id 없는 노트 폴더 .md는 id를 견줄 수 없으므로 "의심", 노트가 아닌 파일은 이름 모양이면 "사본"
-    assert find_conflicts(brain) == [("base/Conflict_b.md", "의심"), ("base/a 2.md", "의심"),
+    # carryover nit 3 (2c): id 없는 노트 폴더 .md(목록 파일·메모)는 노트가 아닌 파일처럼 이름 모양이면 "사본"
+    assert find_conflicts(brain) == [("base/Conflict_b.md", "사본"), ("base/a 2.md", "사본"),
                                      ("inbox/x 2.jsonl", "사본"), ("state/lock 2", "사본")]
+
+
+def _n(note_id):
+    return f"---\nid: {note_id}\ntype: lesson\ntier: base\nsummary: s\n---\n"
+
+
+@pytest.mark.parametrize("files,expected", [
+    ({"base/index.md": "# 단기기억\n", "base/index 2.md": "# 단기기억\n"}, [("base/index 2.md", "사본")]),
+    ({"important/index.md": "# 장기기억\n", "important/index 2.md": "# 장기기억\n"},
+     [("important/index 2.md", "사본")]),
+    ({"base/a.md": _n("X"), "base/a 2.md": _n("X")}, [("base/a 2.md", "사본")]),
+    ({"base/a.md": _n("X"), "base/a 2.md": _n("Y")}, [("base/a 2.md", "의심")]),
+    ({"base/a.md": _n("X"), "base/a 2.md": "메모\n"}, [("base/a 2.md", "사본")]),
+    ({"base/a.md": "---\nid: [\n", "base/a 2.md": _n("X")}, [("base/a 2.md", "의심")]),   # 원본을 읽지 못함
+    ({"base/a.md": _n("X"), "base/a 2.md": "---\nid: [\n"}, [("base/a 2.md", "의심")]),   # 사본을 읽지 못함
+    ({"base/Conflict_a.md": "메모\n"}, [("base/Conflict_a.md", "사본")]),
+])
+def test_find_conflicts_idless_md_table(tmp_path, files, expected):
+    """불변식: id가 없는(읽은) .md의 판정은 노트가 아닌 파일과 같다(이름 모양만). 읽지 못한 것은 노트일 수 있어 의심."""
+    brain = tmp_path / "brain"
+    for rel, text in files.items():
+        (brain / rel).parent.mkdir(parents=True, exist_ok=True)
+        (brain / rel).write_text(text)
+    assert find_conflicts(brain) == expected
 
 
 def test_conflicts_step_notes_report(env):
     (env.brain / "base" / "a 2.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
     (env.brain / "base" / "a.md").write_text("---\nid: n1\ntype: lesson\ntier: base\nsummary: s\n---\n")
-    (env.brain / "base" / "b 2.md").write_text("x")
-    (env.brain / "base" / "b.md").write_text("x")
+    (env.brain / "base" / "b 2.md").write_text("---\nid: n2\ntype: lesson\ntier: base\nsummary: s\n---\n")
+    (env.brain / "base" / "b.md").write_text("---\nid: n3\ntype: lesson\ntier: base\nsummary: s\n---\n")
     lines = []
 
     class Ctx:

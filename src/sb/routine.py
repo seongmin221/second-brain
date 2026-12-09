@@ -17,6 +17,7 @@ from typing import Callable, List, Optional, Tuple
 
 from sb import __version__, drive, fetch, llm, waits
 from sb.conflicts import COPY, looks_like_copy
+from sb.frontmatter import FrontmatterError, parse
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
 from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
@@ -133,15 +134,27 @@ def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]
 
 # ---- 2: 충돌 사본 점검 (D14, D61) ----
 
+def _idless(path: Path) -> bool:
+    """frontmatter를 읽었고 id가 없는 .md인가. 읽지 못하면 노트일 수 있으므로 False (판정은 judge가 "의심")."""
+    try:
+        meta, _ = parse(path.read_text(encoding="utf-8"))
+    except (FrontmatterError, OSError, UnicodeDecodeError):
+        return False
+    return meta.get("id") in (None, "")
+
+
 def find_conflicts(brain_root: Path, store: Optional[NoteStore] = None) -> List[Tuple[str, str]]:
     """CONFLICT_DIRS 아래의 충돌 사본과 의심. (상대 경로, "사본" 또는 "의심") 목록 (리뷰 6-2·3).
-    - 노트 파일: NoteStore.scan의 판정(sb.conflicts.judge)을 그대로 쓴다. 사본 모양 이름이면 늘 남긴다.
-      id가 겹치면 "사본", id가 다르거나 알 수 없으면 "의심"이다.
-    - 노트가 아닌 파일(inbox·state·reports 등, frontmatter 없는 .md 포함): 이름 모양이면 "사본"이다."""
+    - 노트 파일(id가 있거나 frontmatter를 읽지 못한 .md): NoteStore.scan의 판정(sb.conflicts.judge)을 그대로 쓴다.
+      사본 모양 이름이면 늘 남긴다. id가 겹치면 "사본", id가 다르거나 알 수 없으면 "의심"이다.
+    - 노트가 아닌 파일(inbox·state·reports 등, 그리고 노트 폴더의 id 없는 .md — 루틴이 만드는 index.md 같은 목록
+      파일): 견줄 id가 없으므로 이름 모양이면 "사본"이다 (carryover nit 3)."""
     if store is None:
         store = NoteStore(brain_root, "conflicts", datetime.now())
     store._ensure_scanned()  # 읽지 않은 store로 노트를 노트가 아닌 파일처럼 보지 않는다
-    note_files = set(store.files)
+    with_id = set(store.ids.values()) | set(store.conflict_copies)
+    with_id |= {p for paths in store.duplicates.values() for p in paths}
+    note_files = {p for p in store.files if p in with_id or not _idless(p)}
     found: List[Tuple[str, str]] = []
     for top in CONFLICT_DIRS:
         base = Path(brain_root) / top
