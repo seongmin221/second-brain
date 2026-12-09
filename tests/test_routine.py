@@ -381,7 +381,24 @@ def test_launchd_ping_timeout(tmp_path, monkeypatch):
     _fake_launcher(tmp_path)
     line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None, monotonic=lambda: next(clock),
                                  home=tmp_path)
-    assert line.startswith("FAIL launchd") and calls[-1][1] == "remove"
+    assert line.startswith("FAIL launchd") and calls[-1][1] == "remove" and "권한 확인 창" in line
+
+
+def test_launchd_ping_hung_claude_mentions_permission_dialog(tmp_path, monkeypatch):
+    """launchd 아래 claude -p 시간 초과는 대개 떠 있는 권한 확인 창 때문이다. 그 안내를 붙인다."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(routine, "SB_HOME", tmp_path)
+
+    def fake_run(argv, **kw):
+        if argv[1] == "submit":
+            (tmp_path / "logs").mkdir(exist_ok=True)
+            Path(argv[argv.index("--out") + 1]).write_text("FAIL claude -p: claude -p가 120초 안에 끝나지 않음\n")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+    _fake_launcher(tmp_path)
+    line = routine._launchd_ping(Config("personal", "d", tmp_path / "brain", None), run=fake_run,
+                                 sleep=lambda _: None, home=tmp_path)
+    assert line.startswith("FAIL launchd claude -p: claude -p가 120초 안에 끝나지 않음")
+    assert "권한 확인 창(sb-launcher)" in line
 
 
 def _fake_launcher(home):

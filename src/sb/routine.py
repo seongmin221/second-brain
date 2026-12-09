@@ -674,8 +674,10 @@ def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
     finally:
         # submit 작업은 끝나도 다시 띄워지므로 결과를 본 즉시 지운다 (routine-probe.md 2절)
         run(["launchctl", "remove", label], capture_output=True, text=True)
+    # 권한 확인 창이 떠 있으면 파일 열기가 거부되지 않고 멈춘다(routine-probe.md 6절). 시간 초과에는 그 안내를 붙인다.
+    pending_hint = f" — 화면에 macOS 권한 확인 창({launcher.name})이 떠 있으면 허용한 뒤 다시 확인하세요"
     if not out.exists():
-        return _ok(False, f"launchd: {wait:g}초 안에 결과가 없음")
+        return _ok(False, f"launchd: {wait:g}초 안에 결과가 없음") + pending_hint
     text = out.read_text(encoding="utf-8").strip()
     try:
         out.unlink()
@@ -683,6 +685,8 @@ def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
         pass
     ok = text.startswith("OK")
     line = _ok(ok, "launchd " + text.split(" ", 1)[-1] if text else "launchd: 빈 결과")
+    if text.startswith("FAIL") and "끝나지 않음" in text:
+        line += pending_hint
     if text.startswith("FAIL brain 읽기"):
         line += (f" — 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에 {launcher}를 더한 뒤"
                  " 다시 확인하세요")

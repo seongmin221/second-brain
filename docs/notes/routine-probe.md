@@ -97,8 +97,19 @@ function run(argv) {
 - `launchctl submit`과 bootstrap + `kickstart`(설치와 같은 길)가 결과가 같았다.
 - 같은 plist에서 `sb-launcher`만 빼면 다시 실패했다.
 
+**다시 빌드한 뒤 (설치본).**
+- `sb install`이 같은 소스를 다시 빌드하자 서명(cdhash)이 바뀌었다.
+- brain 읽기는 그대로 됐다. 데스크탑 읽기는 거부되지 않고 **멈췄다**. 화면에 macOS 권한 확인 창(데스크탑 폴더 접근)이 떠 있었다.
+- 사용자가 허용하자 `doctor --launchd`가 모두 `OK`였다. 루틴도 launchd에서 끝까지 돌았다(17:53, `last-run` `ok`).
+- 권한 창이 떠 있던 17:40에 Stop hook이 깨운 루틴은 ping이 120초 시간 초과로 실패해, 그날 실패로 표시됐다. 로컬 `failed` 표시를 지우고 다시 깨웠다.
+- 그래서 `doctor --launchd`는 시간 초과에 "권한 확인 창이 떠 있으면 허용하라"는 안내를 붙인다.
+
+**doctor가 남긴 claude.** `doctor --launchd`가 시간 초과로 job을 지우면(SIGTERM), python만 죽고 새 세션의 `claude -p`가 남았다. 지금은 다음과 같이 고쳤다.
+- `sb routine`·`sb bot`은 SIGTERM을 `SystemExit`으로 바꾼다.
+- `llm.run_group`은 기다림이 어떻게 끝나든 claude 그룹을 죽인다.
+
 **해석과 남은 것.**
-- macOS는 파일 접근 권한을 job의 첫 프로그램(responsible process) 기준으로 본다. 그 첫 프로그램이 Apple 서명 `python3`·`sh`이면 막고, `sb-launcher`이면 이 기기에서는 묻지 않고 허용했다.
+- macOS는 파일 접근 권한을 job의 첫 프로그램(responsible process) 기준으로 본다. 그 첫 프로그램이 Apple 서명 `python3`·`sh`이면 묻지도 않고 막는다. `sb-launcher`이면 iCloud Drive는 묻지 않고 허용했고, 데스크탑은 확인 창을 띄웠다. 첫 실험 때 데스크탑이 됐던 것은 그때 뜬 창이 허용됐기 때문으로 보인다.
 - 왜 허용됐는지는 확인하지 못했다. 다른 기기(특히 회사 관리 기기)에서는 권한 창이 뜨거나 막힐 수 있다.
 - 그래서 `doctor --launchd`가 launchd 아래에서 brain을 먼저 읽어 본다. 못 읽으면 "전체 디스크 접근 권한에 `~/.second-brain/bin/sb-launcher`를 더하라"고 안내한다.
 - 실행 파일은 exec로 자식이 되지 않고 부모로 남아야 한다. exec하면 첫 프로그램이 다시 python이 된다.
