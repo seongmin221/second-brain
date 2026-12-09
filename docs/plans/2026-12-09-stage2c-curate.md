@@ -90,11 +90,14 @@ tests/test_curate_patterns.py, test_curate_promote.py, test_curate_lint.py, test
 tests/test_curate_crash.py
 ```
 
-공통 파일 변경(승인 필요, 아래 "공통 파일 변경"):
+공통 파일·2a 파일 변경(승인됨, 아래 "공통 파일 변경"):
 ```
-src/sb/routine.py             # carryover nit 3: id 없는 .md 사본을 "사본"으로 (열린 질문 2)
+src/sb/routine.py             # carryover nit 3: id 없는 .md 사본을 "사본"으로 (결정 2)
 src/sb/messenger/__init__.py  # answered_questions(cfg) 공개 함수 (버튼 답 다시 확인)
-tests/test_routine.py, tests/test_messenger.py
+src/sb/notes.py               # 교정(correction)에 sessions 필드 (결정 4)
+src/sb/prompts/extract.md     # 2a: 교정에도 근거 세션을 밝힘 (결정 4)
+src/sb/extract/prompt.py      # 2a: 교정 sessions 없음 경고, update의 sessions는 기존 값에 더함 (결정 4)
+tests/test_routine.py, tests/test_messenger.py, tests/test_notes.py, tests/test_extract_prompt.py
 ```
 
 ### brain 저장소 안 새 경로 (설계 "폴더와 파일 이름" 중 2c 몫)
@@ -130,7 +133,7 @@ tests/test_routine.py, tests/test_messenger.py
 {"v": 1,
  "applied": {"<qid>": "2026-12-09"},
  "keep": {"<note id>": "2026-12-09"},
- "skip": {"<note id>": "2026-12-09"},
+ "skip": {"<note id>": {"date": "2026-12-09", "sessions": []}},
  "counter_ack": {"<pattern id>": ["<관찰 id>", …]},
  "revise": {"<pattern id>": "2026-12-09"},
  "lines_raised": ["<qid>", …]}
@@ -138,7 +141,7 @@ tests/test_routine.py, tests/test_messenger.py
 
 - `applied`: 효과를 끝까지 적용한 버튼 답. 90일 지난 것은 지운다.
 - `keep`: 강등 질문에 "유지"한 날. `KEEP_DAYS` 동안 그 노트를 다시 묻지 않는다.
-- `skip`: `promote_full`에 "올리지 않음"한 날. 그 뒤의 사용·근거만 승급 점수로 센다.
+- `skip`: `promote_full`에 "올리지 않음"한 날과 그때의 `sessions`(교정). 그 뒤의 사용·근거만 승급 점수로 센다.
 - `counter_ack`: 반증 질문에 "유지"했을 때 그때까지의 반증 관찰. 이것은 다시 세지 않는다.
 - `revise`: 반증 질문에 "고쳐 쓰기"한 패턴. 다음 6단계가 LLM에 다시 쓰게 하고 지운다.
 - `lines_raised`: "상한 늘리기" 답. 줄 상한은 `INDEX_LINES + 20 × 개수`. 글자 상한은 Claude Code 제약이라 늘리지 않는다(D81).
@@ -184,27 +187,28 @@ action마다 "이미 됐는가"를 파일로 판정한다. 처음 적용과 다�
 
 ---
 
-## 공통 파일 변경 (계획 승인 때 함께 승인, 승인되면 이 브랜치에서 고침)
+## 공통 파일 변경 (승인됨, 매니저 경유 사용자 결정 2026-12-09)
 
 | 파일 | 무엇을 | 왜 | 대안 |
 | --- | --- | --- | --- |
 | 1. `messenger/__init__.py` | `answered_questions(cfg, kinds) -> List[Tuple[Question, dict]]` 공개 함수(답 기록 `{"value","by","at"}`과 함께). 기존 `_load_all`을 쓴다(10줄) | 처리기 안에서 끊겨 `answered`로 남은 질문을 2c가 찾아 마저 해야 한다(2b 계약). 질문 파일 형식은 2-0 소유라 2c가 직접 해석하지 않는다 | 2c가 `sb.messenger._load_all`(비공개)을 직접 부름 |
 | 2. (코드 변경 없음, 규칙 예외) | `base/index.md`·`important/index.md`는 `base/`·`important/` 아래 `.md`지만 노트가 아니다(frontmatter 없음, 루틴이 만듦, D22). 2c가 `fsio.atomic_write_text`로 직접 쓴다. 그 자리에 id 있는 노트가 있으면 덮어쓰지 않고 보고에 남긴다 | 2-0 Global Constraints의 "base/·important/ 아래 .md에 직접 쓰지 않는다"의 예외를 분명히 한다. 설치기(`install.py`)도 같은 파일을 직접 만든다 | `NoteStore.write_index(rel, text)`를 notes.py에 더함 |
-| 3. `routine.py` (열린 질문 2) | `find_conflicts`: frontmatter `id`가 없는 노트 폴더 `.md`(목록 파일·사람이 만든 메모)는 노트가 아닌 파일처럼 이름 모양만으로 "사본"으로 본다(5줄) | carryover nit 3. 2c가 `base/index.md`·`important/index.md`를 매일 다시 쓰므로 iCloud 사본(`index 2.md`)이 생기기 쉽고, 지금은 매일 "의심"으로 보고된다 | 받지 않음 |
-| 4. `__init__.py` | (2c에서는 하지 않음) | `state/curate/` 새 형식이라 minor를 올려야 하지만 매니저가 병합 때 main에서 올린다 | – |
+| 3. `routine.py` (결정 2) | `find_conflicts`: frontmatter `id`가 없는 노트 폴더 `.md`(목록 파일·사람이 만든 메모)는 노트가 아닌 파일처럼 이름 모양만으로 "사본"으로 본다(5줄) | carryover nit 3. 2c가 `base/index.md`·`important/index.md`를 매일 다시 쓰므로 iCloud 사본(`index 2.md`)이 생기기 쉽고, 지금은 매일 "의심"으로 보고된다 | 받지 않음 |
+| 4. `notes.py` + 2a `prompts/extract.md`·`extract/prompt.py` (결정 4) | `ALLOWED_FIELDS["correction"]`에 `sessions`. 추출 프롬프트가 교정에도 근거 세션 id를 넣게 하고, `prepare`는 교정 create에 `sessions`가 없으면 관찰처럼 경고(거부 아님)한다. update op의 `meta.sessions`는 대상 노트의 지금 값에 더한다(순서 유지, 중복 없음) | 교정 승급 문턱 "같은 교정이 다른 세션에서 한 번 더"(D74)를 셀 수 있게 한다. update에서 더하는 것은 LLM이 새 세션만 주면 옛 근거 세션을 잃기 때문이다(관찰도 같은 규칙). 스크립트는 세션을 추측해 채우지 않는다 | 교정 문턱을 "다시 고친 사본"으로 어림(고르지 않음) |
+| 5. `__init__.py` | (2c에서는 하지 않음) | `state/curate/` 새 형식이라 minor를 올려야 하지만 매니저가 병합 때 main에서 올린다 | – |
 
 ## carryover·2a·2b에서 받은 것
 
 | 받은 것 | 처리 | 이유 |
 | --- | --- | --- |
-| carryover nit 3 `routine.py:155` | **받음**(열린 질문 2, 공통 파일 변경 3) | 2c의 목록 파일이 이 경우를 매일 만든다. lint(주 1회)에서 받으면 매일 보고의 소음은 그대로라 원인 쪽(`find_conflicts`)을 고친다 |
+| carryover nit 3 `routine.py:155` | **받음**(결정 2, 공통 파일 변경 3) | 2c의 목록 파일이 이 경우를 매일 만든다. lint(주 1회)에서 받으면 매일 보고의 소음은 그대로라 원인 쪽(`find_conflicts`)을 고친다 |
 | carryover nit 4·6·7 | 받지 않음 | 2c 경로가 아니다 |
 | ApplyAborted 계약 | 지킴 | 2c도 action을 하나씩 적용한다. 쓰기 `OSError`면 `CurateAborted(ApplyAborted)`(done 목록 포함)를 내고, 단계가 적용분을 보고에 더해 `report.save()`한 뒤 다시 낸다. pending은 남긴다 |
 | 끊겨도 같은 결과 (D1) | 지킴 | 위 "다시 적용 규칙", Task 10 |
 | 2a: usage 같은 줄은 한 번 | 지킴 | 모든 `usage/*.jsonl`(사본 포함)을 합친 뒤 `(ts, id, event)` 집합으로 센다(Task 2) |
 | 2a: `sessions` 없는 관찰은 서로 다른 세션으로 세지 않음 | 지킴 | 점수에는 넣고 세션 수에는 넣지 않는다(Task 2) |
 | 2a 리뷰 2 important: 지어낸 세션 id | 지킴 | 실제 있는 세션(`inbox/<sid>.jsonl`, `archive/inbox/<sid>[.n].jsonl`)의 id만 센다(Task 2) |
-| 2a 리뷰 1-2: 보관 세션이 inbox에 되살아남 | 열린 질문 3 (추천: 넘김) | 아래 |
+| 2a 리뷰 1-2: 보관 세션이 inbox에 되살아남 | **GitHub issue #9로 넘김**(결정 3) | 고치지 않는다. 드물고, 생긴 중복 노트는 lint 중복 합치기가 받는다 |
 | 2a 리뷰 2 nit `segment_project` | 받지 않음 | 2a 파일이다. 다음 2a 손질 때 |
 | 2b: 처리기는 다시 불려도 같은 결과, 끊김은 2c가 자기 상태로 확인 | 지킴 | 효과마다 목표 상태면 건너뜀, `decisions.applied`, 7단계 다시 확인(Task 9) |
 | 2b: 처리기는 lock 안, LLM 없음 | 지킴 | 처리기는 옮기기·기록·장기 인덱스 쓰기만 |
@@ -216,8 +220,8 @@ action마다 "이미 됐는가"를 파일로 판정한다. 처음 적용과 다�
 ### Task 1: 공통 파일 (승인된 것만)
 
 **Files:**
-- Modify: `src/sb/messenger/__init__.py`, (열린 질문 2가 A면) `src/sb/routine.py`
-- Test: `tests/test_messenger.py`, `tests/test_routine.py`
+- Modify: `src/sb/messenger/__init__.py`, `src/sb/routine.py`, `src/sb/notes.py`, `src/sb/prompts/extract.md`, `src/sb/extract/prompt.py`
+- Test: `tests/test_messenger.py`, `tests/test_routine.py`, `tests/test_notes.py`, `tests/test_extract_prompt.py`
 
 **Interfaces (Produces):**
 - `answered_questions(cfg, kinds: Collection[str]) -> List[Tuple[Question, dict]]`: status가 `answered`이고 kind가 `kinds` 안인 질문과 그 `answer`. 깨진 파일은 건너뛴다(`open_questions`와 같음).
@@ -225,6 +229,12 @@ action마다 "이미 됐는가"를 파일로 판정한다. 처음 적용과 다�
   - 원인: `judge`는 id가 없는 파일을 "id가 다름"으로 보아 SUSPECT로 판정한다. 노트가 아닌 `.md`에는 견줄 id가 없다.
   - 같은 원인의 다른 곳: `NoteStore.scan`(id 없는 파일은 `ids`에 들어가지 않음, 관계없음), `_free_name`(이름만 봄, 관계없음).
   - 불변식: **id가 없는 `.md`의 판정은 노트가 아닌 파일과 같다(이름 모양만).**
+- 교정 `sessions`(결정 4):
+  - `ALLOWED_FIELDS["correction"] = _GENERAL + ("sessions",)`. 필수는 아니다(옛 교정·제외에서 나온 교정).
+  - `extract.md`: 교정도 관찰처럼 `sessions`에 근거 세션 id를 꼭 넣는다. 같은 교정이 다시 나와 기존 노트를 `update`하면 이번 세션 id를 `meta.sessions`에 넣는다.
+  - `prepare`: 교정 create에 `sessions`가 없으면 경고(관찰과 같은 꼴). update op의 `meta.sessions`가 리스트면 대상 노트의 지금 `sessions` 뒤에 새 id를 붙인 합집합으로 바꾼다(접기 `_fold`도 합집합). 대상 노트를 읽지 못하면 그대로 둔다(적용 때 같은 이유로 OpError). pending에 합친 값이 저장되므로 다시 적용해도 같다.
+  - 같은 원인의 다른 곳: 관찰 update도 지금은 `sessions`를 통째로 바꾼다 → 같은 규칙으로 고친다.
+  - 불변식: **추출이 노트의 `sessions`에서 세션 id를 빼지 않는다. 스크립트는 LLM이 밝히지 않은 세션을 넣지 않는다.**
 
 - [ ] **Step 1: 실패하는 테스트**
 
@@ -237,10 +247,16 @@ def test_answered_questions(tmp_path)   # open 1·answered 2(다른 kind 1) → 
     ({"base/a.md": NOTE("X"), "base/a 2.md": "메모\n"}, [("base/a 2.md", "사본")]),
 ])
 def test_find_conflicts_idless_md_table(tmp_path, files, expected)
+def test_correction_accepts_sessions(store)          # create·update 모두 sessions 허용, 다른 일반 type은 여전히 거부
+@pytest.mark.parametrize("type_,current,given,expected", [
+    ("correction", ["s1"], ["s2"], ["s1", "s2"]), ("correction", None, ["s2"], ["s2"]),
+    ("observation", ["s1", "s2"], ["s2"], ["s1", "s2"]), ("correction", ["s1"], None, None)])
+def test_prepare_update_sessions_union(type_, current, given, expected)   # None은 sessions 키 없음
+def test_prepare_warns_correction_without_sessions()
 ```
 
 - [ ] **Step 2–4:** 실패 확인 → 구현 → 전체 통과
-- [ ] **Step 5: Commit** — `feat: 답한 질문 읽기, id 없는 .md 사본 판정 (2-0 carryover nit 3)`
+- [ ] **Step 5: Commit** — `feat: 답한 질문 읽기, id 없는 .md 사본 판정, 교정의 근거 세션`
 
 ---
 
@@ -262,6 +278,8 @@ def test_find_conflicts_idless_md_table(tmp_path, files, expected)
   - `sessions`는 실제 세션 id만, `days`는 실제 세션이 있는 관찰의 `created` 날짜(추출한 날, 세션 날짜와 하루 차이일 수 있어 적게 센다).
 - `activity(note, usage, exclusions) -> datetime`: `created`·`modified`·마지막 사용·그 노트의 제외 `at`(보관·lint 단계) 중 가장 최근. 제외를 넣는 것은 "미사용 보관 제외 → 다음 날 다시 보관"을 막으려는 것이다.
 - `last_tier_move(store, note_id) -> Optional[datetime]`: `archive/versions/<id>/`의 `action == "move_tier"` 사본 중 가장 최근 `saved_at`. 승급 제외(2b가 `move_tier`로 되돌림)·버튼 강등 모두 여기 남는다.
+- `real_note_sessions(note, real) -> Set[str]`: 노트(관찰·교정)의 `sessions` ∩ `real`. 필드가 없으면 빈 집합(옛 교정·제외에서 나온 노트, 결정 4).
+- `sessions_at(store, version) -> Set[str]`: 고치기 전 사본 내용의 frontmatter `sessions`(승급 제외 뒤 "새 근거"를 세는 데 씀).
 - `exclusion_index(cfg) -> Dict[str, List[dict]]`: `active_exclusions(cfg)`를 note_id별로.
 - `journal_last_date(note) -> Optional[str]`: 작업 일지 본문의 `### YYYY-MM-DD` 중 가장 늦은 날(D73 "새 일지"). 없으면 None.
 - 노트 읽기: `store.ids`의 정본만, `store.get`이 실패하면(깨진 frontmatter) 건너뛰고 로그. `archive/` 안 노트는 "보관됨"으로 따로 둔다.
@@ -486,12 +504,12 @@ def test_prompt_lists_unattached_only(ctx)
 - Modify: `src/sb/curate/__init__.py` (`promote`)
 - Test: `tests/test_curate_promote.py`
 
-**후보(스크립트, `base/`의 보관 안 된 노트):** 점수는 `since = max(90일 전, 마지막 계층 이동, skip 날)` 뒤만 센다(승급 제외·버튼 강등·"올리지 않음" 뒤 새 근거만, D76).
+**후보(스크립트, `base/`의 보관 안 된 노트):** 점수는 `since = max(90일 전, 마지막 계층 이동, skip 날)` 뒤만 센다(승급 제외·버튼 강등·"올리지 않음" 뒤 새 근거만, D76). 교정의 세션은 시각이 없으므로, 마지막 계층 이동 사본(또는 skip 때 적어 둔 세션)에 없던 세션만 "새 세션"으로 센다.
 
 | 종류 | 문턱 |
 | --- | --- |
 | 패턴 | 근거 관찰(그중 `since` 뒤에 만든 것) 점수 ≥ 12, 날 ≥ 3, `counter_ack`에 없는 반증 중 최근 `COUNTER_RECENT_DAYS` 안에 만든 것이 없음 |
-| 교정 | 추출이 그 교정을 `since` 뒤에 다시 고친 적이 있음(`archive/versions/<id>/`에 `action: update` 사본) 또는 사용 점수 ≥ 3 (열린 질문 4) |
+| 교정 | 실제로 있는 근거 세션(`sessions` ∩ 실제 세션)이 2개 이상("같은 교정이 다른 세션에서 한 번 더", 결정 4). 승급 제외·강등·skip 뒤에는 그때 없던 세션이 2개 이상. `sessions`가 없는 옛 교정은 세션 0개로 센다: 다시 나와 추출이 고칠 때부터 세션이 쌓인다(그동안은 `marked`로만 후보) |
 | 일반 노트(fact·howto·lesson·principle·reference)·기각 | 사용 점수 ≥ 3 |
 | 어느 종류든 | `since` 뒤에 `marked`가 있으면 문턱 없이 후보("이거 중요해") |
 | 관찰·작업 일지 | 후보 아님 |
@@ -509,10 +527,12 @@ def test_prompt_lists_unattached_only(ctx)
 @pytest.mark.parametrize("case,candidate", [
     ("lesson score 3", True), ("lesson score 2", False), ("lesson marked once", True),
     ("pattern 12점 3일", True), ("pattern 12점 2일", False), ("pattern 최근 반증", False),
-    ("pattern 반증 ack", True), ("correction 다시 고침", True), ("observation", False), ("project", False)])
+    ("pattern 반증 ack", True), ("correction 실제 세션 2", True), ("correction 세션 1", False),
+    ("correction 지어낸 세션 포함 2", False), ("correction sessions 없음", False), ("observation", False), ("project", False)])
 def test_candidate_table(ctx, case, candidate)
 def test_excluded_promotion_counts_after_move(ctx)  # 승급 → 제외(move_tier 되돌림) → 그 전 점수는 안 셈
 def test_skip_counts_after(ctx)
+def test_correction_new_sessions_after_exclusion(ctx)  # 승급 제외 뒤 → 새 세션 1개면 후보 아님, 2개면 후보
 def test_llm_decides_and_reports_reason(ctx)        # promote true만 important/로, 보고 reason == LLM reason
 def test_per_day_cap(ctx)                           # 12건 true → 10건만
 def test_full_asks_question_and_does_not_move(ctx)  # 상한 작게 → 옮기지 않음, promote_full 질문 1, Y는 점수 낮은 것
@@ -591,7 +611,7 @@ def test_suspect_copy_pair_offered(ctx)
 | demote | keep | `decisions.keep[id] = 답한 날` | "X를 유지 (90일 동안 다시 묻지 않음)" |
 | demote | raise | `lines_raised`에 qid(없으면) | "장기기억 줄 상한을 N줄로 늘림" |
 | promote_full | swap | Y가 `important/`면 내림, X가 `base/`이고 보관 안 됐으면 올림, 장기 인덱스 다시 쓰기 | "Y를 내리고 X를 올림" |
-| promote_full | skip | `decisions.skip[x] = 답한 날` | "X는 올리지 않음 (새 근거가 쌓이면 다시 후보)" |
+| promote_full | skip | `decisions.skip[x] = {답한 날, 그때 X의 sessions}` | "X는 올리지 않음 (새 근거가 쌓이면 다시 후보)" |
 | counter_evidence | keep | `counter_ack[p] = 질문 때의 반증 id` | "패턴 P 유지" |
 | counter_evidence | revise | `decisions.revise[p] = 답한 날` | "다음 정리 때 P를 반증을 반영해 고쳐 씀" |
 | counter_evidence | archive | P가 보관 안 됐으면 `archive(p, "모순")` | "P를 보관함(모순)" |
@@ -599,7 +619,7 @@ def test_suspect_copy_pair_offered(ctx)
 - 처리기 `on_*_answer(cfg, q, value, now)`: `NoteStore(cfg.brain_root, f"answer-{q.qid}", now)`를 scan하고 효과를 적용한 뒤, 마지막 쓰기로 `decisions.applied[qid] = 오늘`(90일 지난 것 정리). 되짚는 한 줄을 돌려준다.
 - `run_id`를 `answer-<qid>`로 고정해 같은 답의 고치기 전 사본 이름이 겹치지 않게 한다(`_save_version`의 seq가 이어짐).
 - `apply_effect(cfg, store, q, value, answer_at)`: 처리기와 7단계 다시 확인이 같이 쓴다. "답한 날"은 질문 파일의 `answer.at`이다(다시 적용해도 같은 날).
-- 처리기가 바꾼 것은 보고 항목으로 올리지 않는다(열린 질문 1). 결과는 Slack 메시지(`chat.update`의 되짚는 줄)와 로그에 남는다.
+- 처리기가 바꾼 것은 보고 항목으로 올리지 않는다(결정 1). 결과는 Slack 메시지(`chat.update`의 되짚는 줄)와 로그에 남는다.
 - 버튼 강등·바꾸기의 `move_tier`는 고치기 전 사본을 남기므로, 그 노트의 승급 점수는 그 뒤 사용만 센다(Task 2 `last_tier_move`). 다음 날 바로 다시 올라가지 않는다.
 
 - [ ] **Step 1: 실패하는 테스트**
@@ -660,21 +680,14 @@ def test_handler_does_not_call_llm(brain, monkeypatch)  # llm.run_json을 부르
 
 ---
 
-## 열린 질문 (매니저 경유 사용자 결정)
+## 결정 (계획 승인, 매니저 경유 사용자 결정 2026-12-09)
 
-1. **버튼 답 결과를 보고 항목으로 올릴지.**
-   - **A (추천)** 올리지 않는다. 사용자가 직접 고른 것이고, 결과는 Slack 질문 메시지의 되짚는 줄과 로그에 남는다. 처리기는 lock 안에서 짧게 끝난다.
-   - B 다음 루틴 보고의 "강등"(stage `demote`) 항목으로 올려 제외할 수 있게 한다. 처리기가 `state/curate/`에 기록을 남기고 루틴이 옮겨 적는다. 단계·형식이 하나 늘고, 제외 = "방금 누른 버튼을 되돌림"이라 쓸 일이 적다.
-2. **carryover nit 3 (`routine.py:155`).**
-   - **A (추천)** 받는다. `find_conflicts`에서 id 없는 `.md`를 노트가 아닌 파일처럼 본다(공통 파일, 5줄). 2c가 매일 다시 쓰는 `base/index.md`·`important/index.md`의 iCloud 사본이 지금은 매일 "의심"으로 보고된다.
-   - B 받지 않는다. 사본이 생길 때마다 사용자가 지울 때까지 "의심"이 보고된다.
-3. **2a 리뷰 1-2: 보관한 세션이 다른 기기 동기화로 inbox에 되살아나 처음부터 다시 추출됨.**
-   - **A (추천)** 넘긴다. 세션을 보관하는 순간 다른 기기가 그 세션에 이어 쓰고(완료된 세션의 resume), 그 기기의 iCloud가 옛 파일을 되살려야 생긴다. 생기면 중복 노트가 생기는데, lint의 중복 합치기(주 1회)가 합치고 보고에서 제외할 수도 있다.
-   - B 2a `start_line`이 `archive/inbox/`에 같은 첫 줄 지문 파일이 있으면 그 줄 수부터 읽게 고친다(2a 파일, 10줄 안팎, 매니저 승인 필요). 되살아난 파일의 새 줄만 추출한다.
-4. **교정의 승급 문턱 "같은 교정이 다른 세션에서 한 번 더".** 교정 노트에는 `sessions`가 없어 "다른 세션"을 바로 알 수 없다.
-   - **A (추천)** 추출이 그 교정을 다시 고친 적이 있으면(고치기 전 사본 `action: update`, D34로 같은 교정은 같은 노트를 고침) 또는 사용 점수 3 이상이면 후보로 하고 LLM이 확인한다. 노트 형식을 바꾸지 않는다. 같은 세션 안의 다음 날 추출도 "다시 나옴"으로 셀 수 있다(LLM이 거른다).
-   - B 2a가 교정에도 `sessions`를 적게 한다. `notes.py` `ALLOWED_FIELDS`(공통)와 2a 프롬프트를 고쳐야 한다.
-5. **D1 방식(확인).** 2a 결정 1과 같은 방식(계획을 먼저 저장하고 적용)에 "오늘 끝낸 단계"를 더한다. 고르지 않은 것: 계획을 저장하지 않고 매번 노트 상태에서 다시 계산 — 규칙 단계는 되지만, LLM 단계(패턴·승급·lint)는 다시 부르면 판단이 달라지고, 보관 직후 끊기면 그 보고 항목을 잃는다.
+1. **버튼 답 결과 → A.** 보고 항목으로 올리지 않는다. 결과는 Slack 질문 메시지의 되짚는 줄과 로그에 남는다. 고르지 않은 것: 다음 보고의 "강등" 항목(단계·형식이 늘고, 제외 = 방금 누른 버튼 되돌리기라 쓸 일이 적음).
+2. **carryover nit 3 → A.** 받는다. `routine.find_conflicts`에서 id 없는 `.md`를 노트가 아닌 파일처럼 본다(공통 파일 변경 3).
+3. **2a 리뷰 1-2(보관 세션이 inbox에 되살아남) → GitHub issue #9로 넘김.** 고치지 않는다.
+4. **교정 승급 문턱 → B.** 교정 노트에도 `sessions` 필드를 둔다(공통 `notes.py`, 2a `extract.md`·`extract/prompt.py`, 공통 파일 변경 4). 규칙은 관찰과 같다: LLM이 밝힌 근거 세션, 스크립트는 추측해 채우지 않음, 2c는 실제로 있는 세션만 셈. `sessions`가 없는 옛 교정은 세션 0개로 센다(Task 7). 고르지 않은 것: A("다시 고친 사본"으로 어림 — 같은 세션의 다음 날 추출도 "다시 나옴"으로 셈).
+5. **D1 방식 → A.** 계획을 먼저 저장하고(write-ahead) 적용하며, 오늘 끝낸 단계를 표시한다. 고르지 않은 것: 매번 노트 상태에서 다시 계산(LLM 단계가 다른 판단을 내고, 보관 직후 끊기면 보고 항목을 잃음).
+6. **공통 파일 변경 1–4 승인.** 버전은 올리지 않는다. 계획 밖 공통 변경이 더 필요해지면 DECISION으로 묻는다.
 
 ## 이 계획이 정한 것 (설계 "구현 때 정할 것" 중 2c 몫)
 
@@ -685,7 +698,8 @@ def test_handler_does_not_call_llm(brain, monkeypatch)  # llm.run_json을 부르
 | 미사용 판정 시각 | created·modified·마지막 사용(read 포함)·그 노트의 제외 중 가장 최근 |
 | 작업 일지 보관 | 본문의 마지막 `### YYYY-MM-DD`가 90일 전 |
 | 패턴 점수 | weight × (explicit 2배), 실제 세션이 겹치면 가장 큰 것 하나, 세션 수는 실제 세션만, 날은 관찰 `created` 날짜 |
-| 승급 점수의 시작 | 90일 전, 마지막 계층 이동, "올리지 않음" 중 가장 늦은 때 |
+| 승급 점수의 시작 | 90일 전, 마지막 계층 이동, "올리지 않음" 중 가장 늦은 때. 교정은 그때 없던 실제 세션 |
+| 교정의 근거 세션 | 관찰과 같은 `sessions`(LLM이 밝힘). 추출 update는 기존 값에 더함. 없는 옛 교정은 0개 |
 | 장기 인덱스 상한 | 180줄(현재 상태 몫 20줄), 글자는 SessionStart 상수에서 계산(현재 상태 몫 1,500자). 넘으면 긴 항목부터 한 줄로 |
 | 패턴 본문 | `## 패턴`, `## Claude가 적용할 때`, `## 예외`. 장기 인덱스는 "적용할 때"를 넣는다 |
 | 주제 목록·뷰 | `topics/<태그>.md`, `views/*.base` 6개. 바뀐 파일만 씀 |
