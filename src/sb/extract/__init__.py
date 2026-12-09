@@ -14,7 +14,7 @@ from typing import Dict, List, Optional, Set, Tuple
 from sb.config import usage_file
 from sb.extract.journal import PendingAborted, apply_pending, make_pending
 from sb.extract.prompt import (RESPONSE_SCHEMA, Chunk, build_prompt, exclusions, make_chunks, prepare)
-from sb.extract.sessions import (Marks, archive_target, is_complete, list_sessions, read_marks, read_session,
+from sb.extract.sessions import (Marks, archive_target, archived_paths, is_complete, list_sessions, read_marks, read_session,
                                  start_line, write_marks)
 from sb.fsio import append_jsonl, move
 from sb.notes import Applied
@@ -113,6 +113,11 @@ def extract(ctx: RunContext) -> StepResult:
                             f" · 거부 {stats['rejected']}", stats)
 
 
+def _archived_head(root, sid: str, mark: object) -> bool:
+    head = mark.get("head") if isinstance(mark, dict) else None
+    return head is not None and any(read_session(p).head == head for p in archived_paths(root, sid))
+
+
 def close_sessions(ctx: RunContext) -> StepResult:
     """완료되고 끝까지 추출된 수집함 파일을 archive/inbox/로 옮긴다 (D70)."""
     root = ctx.cfg.brain_root
@@ -128,8 +133,12 @@ def close_sessions(ctx: RunContext) -> StepResult:
         marks.sessions.pop(s.sid, None)
         closed.append(s.sid)
         ctx.log(f"세션 정리: {s.sid} → {dst.relative_to(root).as_posix()}")
-    # 옮긴 뒤 표시를 지우기 전에 끊기면 표시가 남는다. 같은 id로 새 파일이 생겨도 첫 줄 지문이 달라 쓰이지 않으므로
-    # 그대로 둔다(inbox 파일이 잠깐 안 보일 때 표시를 지워 처음부터 다시 추출하는 일을 막는다)
-    if closed:
+    # 옮긴 뒤 표시를 지우기 전에 끊기면 표시가 남는다. 그 표시가 가리키던 파일(첫 줄 지문이 같음)이 archive/inbox/에
+    # 있을 때만 지운다. inbox 파일이 잠깐 안 보인다고 지우면 처음부터 다시 추출하게 되기 때문이다
+    stale = [sid for sid, m in marks.sessions.items()
+             if not (root / "inbox" / f"{sid}.jsonl").exists() and _archived_head(root, sid, m)]
+    for sid in stale:
+        marks.sessions.pop(sid)
+    if closed or stale:
         write_marks(ctx.cfg, marks)
     return StepResult("ok", f"옮긴 세션 {len(closed)}개", {"closed": len(closed)})
