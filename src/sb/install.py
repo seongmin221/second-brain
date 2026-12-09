@@ -189,10 +189,10 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
         done.append(f"hook 그대로: {settings_path}")
     # 중앙 루틴 LaunchAgent (D86). 봇은 메신저가 slack일 때만 두고, 아니면 있던 것을 내린다.
     from sb import launchd
-    done.append(launchd.install_agent(launchd.routine_plist(home, cfg.purpose), home, run=launchctl_run))
+    done.append(launchd.install_agent(launchd.routine_plist(home, cfg.purpose, app), home, run=launchctl_run))
     messenger = new_conf.get("messenger")
     if isinstance(messenger, dict) and messenger.get("type") == "slack":
-        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose), home, run=launchctl_run))
+        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose, app), home, run=launchctl_run))
     else:
         removed = launchd.remove_agent(launchd.bot_label(cfg.purpose), home, run=launchctl_run)
         if removed:

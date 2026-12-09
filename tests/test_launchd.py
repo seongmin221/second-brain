@@ -140,3 +140,28 @@ def test_bot_plist_restarts_only_on_failure(tmp_path):
     assert p["KeepAlive"] == {"SuccessfulExit": False} and p["ThrottleInterval"] == 30
     from sb import bot
     assert bot.main([]) == 0
+
+
+def test_plists_use_given_app(tmp_path):
+    """리뷰 2-3: install이 받은 app 경로의 bin/sb를 쓴다."""
+    app = tmp_path / "elsewhere" / "app"
+    assert routine_plist(tmp_path, "personal", app)["ProgramArguments"][1] == str(app / "bin" / "sb")
+    assert bot_plist(tmp_path, "personal", app)["ProgramArguments"][1] == str(app / "bin" / "sb")
+
+
+def test_install_agent_same_plist_keeps_running_job(tmp_path):
+    """리뷰 2-9: plist가 같고 올라가 있으면 bootout하지 않는다(도는 루틴을 죽이지 않음)."""
+    rec = LaunchctlRecorder()
+    install_agent(routine_plist(tmp_path, "personal"), tmp_path, run=rec)
+    rec.calls.clear()
+    line = install_agent(routine_plist(tmp_path, "personal"), tmp_path, run=rec)
+    assert [c[1] for c in rec.calls] == ["print"] and line.startswith("LaunchAgent 그대로:")
+    rec.calls.clear()
+    not_loaded = LaunchctlRecorder(returncode=113)
+    install_agent(routine_plist(tmp_path, "personal"), tmp_path, run=not_loaded)
+    assert [c[1] for c in not_loaded.calls][:2] == ["print", "bootstrap"]
+    rec.calls.clear()
+    plist = routine_plist(tmp_path, "personal")
+    plist["EnvironmentVariables"]["LANG"] = "ko_KR.UTF-8"
+    install_agent(plist, tmp_path, run=rec)
+    assert [c[1] for c in rec.calls] == ["bootout", "bootstrap"]

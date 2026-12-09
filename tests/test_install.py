@@ -468,3 +468,14 @@ def test_install_app_pip_failure_warns_and_continues(tmp_path, source_repo):
 def test_requirements_pinned():
     text = (REPO / "requirements-bot.txt").read_text()
     assert "slack_sdk==3.48.0" in text and "--hash=sha256:" in text
+
+
+def test_install_agent_uses_app_path(env):
+    """리뷰 2-3: plist의 sb 경로는 install이 받은 app이다."""
+    import plistlib
+
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
+    plist = plistlib.loads((home / "Library/LaunchAgents/dev.second-brain.personal.routine.plist").read_bytes())
+    assert plist["ProgramArguments"][1] == str(app / "bin" / "sb")

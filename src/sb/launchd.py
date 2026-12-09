@@ -42,12 +42,14 @@ def _domain() -> str:
     return f"gui/{os.getuid()}"
 
 
-def _base_plist(home: Path, label: str, args: list, log_name: str) -> dict:
+def _base_plist(home: Path, label: str, args: list, log_name: str, app: Optional[Path] = None) -> dict:
+    """app은 install이 받은 설치본 경로다(기본 ~/.second-brain/app). 그 안의 bin/sb를 부른다 (리뷰 2-3)."""
     home = Path(home)
     sb_home = home / ".second-brain"
+    app = Path(app) if app is not None else sb_home / "app"
     return {
         "Label": label,
-        "ProgramArguments": ["/usr/bin/python3", str(sb_home / "app" / "bin" / "sb"), *args],
+        "ProgramArguments": ["/usr/bin/python3", str(app / "bin" / "sb"), *args],
         "WorkingDirectory": str(sb_home / "run"),
         "EnvironmentVariables": {
             "PATH": f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
@@ -60,13 +62,13 @@ def _base_plist(home: Path, label: str, args: list, log_name: str) -> dict:
     }
 
 
-def routine_plist(home: Path, purpose: str) -> dict:
+def routine_plist(home: Path, purpose: str, app: Optional[Path] = None) -> dict:
     """자동 실행 없음. 깨우는 것은 Stop hook뿐이다 (D86)."""
-    return _base_plist(home, routine_label(purpose), ["routine", "run"], "routine-launchd.log")
+    return _base_plist(home, routine_label(purpose), ["routine", "run"], "routine-launchd.log", app)
 
 
-def bot_plist(home: Path, purpose: str) -> dict:
-    plist = _base_plist(home, bot_label(purpose), ["bot", "run"], "bot-launchd.log")
+def bot_plist(home: Path, purpose: str, app: Optional[Path] = None) -> dict:
+    plist = _base_plist(home, bot_label(purpose), ["bot", "run"], "bot-launchd.log", app)
     # 비정상 종료만 다시 띄운다. 0으로 끝나면(stub, 설정 없음 등) 다시 띄우지 않는다 (리뷰 1-6).
     # SuccessfulExit는 RunAtLoad를 함께 뜻하므로 올릴 때 한 번은 돈다.
     plist["KeepAlive"] = {"SuccessfulExit": False}
@@ -80,14 +82,25 @@ def plist_path(home: Path, label: str) -> Path:
 
 def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
                   sleep: Callable[[float], None] = time.sleep) -> str:
-    """plist를 쓰고 다시 올린다(bootout → bootstrap). bootstrap 실패는 예외가 아니라 "경고: …" 줄이다."""
+    """plist를 쓰고 다시 올린다(bootout → bootstrap). bootstrap 실패는 예외가 아니라 "경고: …" 줄이다.
+    plist 내용이 같고 이미 올라가 있으면 아무것도 하지 않는다. 같은데 내려가 있으면 bootstrap만 한다.
+    설치·갱신이 도는 중인 루틴을 죽이지 않게 한다 (리뷰 2-9)."""
     run = run or RUN
     label = plist["Label"]
     path = plist_path(home, label)
-    atomic_write_text(path, plistlib.dumps(plist).decode("utf-8"))
+    text = plistlib.dumps(plist).decode("utf-8")
+    try:
+        same = path.read_text(encoding="utf-8") == text
+    except (OSError, UnicodeDecodeError):
+        same = False
     (Path(home) / ".second-brain" / "logs").mkdir(parents=True, exist_ok=True)
     (Path(home) / ".second-brain" / "run").mkdir(parents=True, exist_ok=True)
-    run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
+    if same:
+        if is_loaded(label, run=run):
+            return f"LaunchAgent 그대로: {label}"
+    else:
+        atomic_write_text(path, text)
+        run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
     last = None
     for i in range(BOOTSTRAP_TRIES):  # 방금 bootout한 job은 잠시 "Input/output error"(5)로 실패할 수 있다
         last = run(["launchctl", "bootstrap", _domain(), str(path)], capture_output=True, text=True)
