@@ -109,8 +109,9 @@ def _size(line: Line) -> int:
 
 # ---- 묶음 ----
 
-def make_chunks(sessions: List[Tuple[Session, int]], budget: int = CHUNK_CHARS) -> List[Chunk]:
+def make_chunks(sessions: List[Tuple[Session, int]], budget: Optional[int] = None) -> List[Chunk]:
     """(세션, 시작 줄) 목록 → 묶음. 새 줄이 없는 세션은 뺀다. 한 세션이 예산보다 크면 줄 단위로 나눈다."""
+    budget = CHUNK_CHARS if budget is None else budget
     chunks: List[Chunk] = []
     current: List[Segment] = []
     used = 0

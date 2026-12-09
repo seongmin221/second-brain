@@ -140,7 +140,7 @@ tests/test_conflicts.py(새) 또는 test_notes.py, test_report.py, test_hooks.py
 | usage 덧붙이기 뒤 | 같은 줄이 다시 덧붙는다. 2c가 한 번으로 센다 |
 | 보고 저장 뒤 ~ 표시 쓰기 전 | 보고 항목은 이미 있어 더하지 않는다 |
 | 표시 쓰기 뒤 | 그 묶음은 끝났다. 다음 묶음부터 |
-| 세션 정리: 옮긴 뒤 ~ 표시 지우기 전 | 표시는 남지만 `inbox/`에 그 파일이 없으므로 지운다. 같은 id로 새 파일이 생겼으면 첫 줄 지문이 달라 0부터 읽는다 |
+| 세션 정리: 옮긴 뒤 ~ 표시 지우기 전 | 표시가 남지만 쓰이지 않는다. 같은 id로 새 파일이 생기면 첫 줄 지문이 달라 0부터 읽는다 |
 
 받아들이는 한계(드묾, 근거와 함께):
 - 끊긴 실행과 다시 도는 실행이 **자정을 넘으면**, 끊긴 실행이 저장한 보고 항목은 전날 보고 JSON에 남고 보내지지 않는다. 노트는 남아 있고 `archive/versions/`로 되돌릴 수 있다. 다시 도는 실행이 다시 적용한 op는 오늘 보고에 들어간다.
@@ -437,7 +437,7 @@ def test_log_has_no_content(ctx)                        # 로그에 수집함 �
 **흐름:** `inbox/`의 세션마다
 - 옮김 조건: `is_complete`이고, `partial`이 아니고, `start_line == len(lines)`이고, `pending`에 그 sid가 없다.
 - 옮기기: `archive/inbox/<sid>.jsonl`(있으면 `<sid>.<n>.jsonl`)로 `fsio.move` → `marks.sessions`에서 sid를 지움 → `write_marks`. 여러 세션이면 표시 쓰기는 끝에 한 번.
-- 그 뒤 `marks.sessions` 중 `inbox/<sid>.jsonl`이 없는 표시도 지운다(옮긴 뒤 끊긴 경우).
+- 옮긴 뒤 표시를 지우기 전에 끊겨 남은 표시는 지우지 않는다. 같은 id의 새 파일은 첫 줄 지문이 달라 쓰이지 않는다. inbox 파일이 잠깐 안 보일 때 표시를 지워 처음부터 다시 추출하는 일을 막는다.
 - 결과: `StepResult("ok", "옮긴 세션 n개", {"closed": n})`. 로그에 sid와 옮긴 경로.
 
 - [ ] **Step 1: 실패하는 테스트**
@@ -450,7 +450,7 @@ def test_close_table(...)
 def test_close_name_taken_uses_suffix(ctx)       # archive/inbox/<sid>.jsonl 있음 → <sid>.2.jsonl
 def test_resumed_session_new_file_extracts_from_start(ctx)
     # 옮긴 뒤 같은 sid로 새 inbox 파일 → extract가 0부터, 프롬프트에 archive 경로 안내
-def test_stale_mark_removed(ctx)                 # inbox 파일 없는 표시 → 지움
+def test_mark_left_after_move_is_harmless(ctx)   # 옮긴 뒤 끊겨 남은 표시 → 같은 id 새 파일은 0부터
 ```
 
 - [ ] **Step 2–4:** 실패 확인 → 구현 → 통과
