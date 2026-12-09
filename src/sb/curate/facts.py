@@ -68,7 +68,7 @@ _READ_ERRORS = (FrontmatterError, OSError, UnicodeDecodeError)
 def _unreadable(store: NoteStore, note_id: str, e: Exception) -> OpError:
     path = store.ids.get(note_id)
     where = f"{note_id}, {store.rel(path)}" if path is not None else note_id
-    return OpError(f"노트를 읽지 못함 ({where}): {type(e).__name__}")
+    return OpError(f"노트를 읽지 못함 ({where}): {type(e).__name__}: {e}")
 
 
 def read_note(store: NoteStore, note_id: str) -> Note:

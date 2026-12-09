@@ -67,7 +67,7 @@ def writes(monkeypatch):
 # ---- 기준 저장소 ----
 
 ID = {k: f"20261101-{k}" for k in ("o1", "o2", "o3", "o4", "o5", "o6", "c1", "c2", "c3", "old", "p1", "lsn", "unu",
-                                   "wdm", "pa", "pb", "g1", "g2", "t1", "t2", "new", "sup")}
+                                   "wdm", "occ", "pa", "pb", "g1", "g2", "t1", "t2", "new", "sup")}
 QID = "demote-20261208-wwww"
 
 
@@ -92,7 +92,7 @@ def _respond(calls):
 
 @pytest.fixture
 def template(tmp_path_factory, monkeypatch):
-    monkeypatch.setattr(PR, "important_fits", lambda notes, raised: len(notes) <= 2)  # 둘째 승급은 자리 부족
+    monkeypatch.setattr(PR, "important_fits", lambda notes, raised: len(notes) <= 3)  # 둘째 승급은 자리 부족
     cfg = make_cfg(tmp_path_factory.mktemp("template"))
     for sid in ("s1", "s2", "s3", "s4", "s5"):
         session(cfg, sid)
@@ -108,6 +108,8 @@ def template(tmp_path_factory, monkeypatch):
     put(cfg, "base", "옛 교훈", "lesson", note_id=ID["lsn"], age=200)
     put(cfg, "important", "안 쓰는 장기", "lesson", note_id=ID["unu"], age=200)
     put(cfg, "important", "내릴 장기", "lesson", note_id=ID["wdm"], age=5)
+    put(cfg, "important", "가끔 쓰는 장기", "lesson", note_id=ID["occ"], age=30)   # 자리 부족 질문의 Y
+    use(cfg, ID["occ"], "marked", 20)   # 최근에 쓰여 강등 질문 대상은 아님
     for k in ("pa", "pb"):
         put(cfg, "base", f"승급 후보 {k}", "lesson", note_id=ID[k], age=30)
         use(cfg, ID[k], "marked", 1)
@@ -209,6 +211,8 @@ def test_baseline_shape(baseline):
     assert ("lint", "update", "ID<base/타입 힌트.md>") in stages
     assert "base/내릴 장기.md" in state["files"] and "base/승급 후보 pb.md" in state["files"]
     assert sorted(q[0] for q in state["questions"]) == ["counter_evidence", "demote", "demote", "promote_full"]
+    [full] = [q for q in state["questions"] if q[0] == "promote_full"]   # Y는 강등을 물은 노트가 아니다 (리뷰 2)
+    assert '"y": "ID<important/가끔 쓰는 장기.md>"' in full[1]
     assert state["journal"][0] == ["patterns", "usage_archive", "promote", "lint"] and state["journal"][1] is None
 
 

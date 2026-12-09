@@ -15,18 +15,18 @@ from typing import Dict, List, Set, Tuple
 
 from sb.curate.answers import DEMOTE_OPTIONS, RAISE_OPTION, josa, recheck_answers
 from sb.curate.decisions import read_decisions
+from sb.curate.demotion import DownGate
 from sb.curate.facts import (Usage, activity, exclusion_index, exclusion_times, folder, id_list, journal_last_date,
                              load_notes, note_type, protected, read_usage, to_date)
 from sb.curate.indexes import important_notes, lines_cap, measure, render_important
 from sb.curate.journal import Plan, begin, save_and_commit
-from sb.messenger import Question, new_qid, open_questions
+from sb.messenger import Question, new_qid
 from sb.notes import Note
 from sb.routine import RunContext, StepResult
 
 UNUSED_DAYS = 90
 OBSERVATION_DAYS = 365
 PROJECT_DAYS = 90
-KEEP_DAYS = 90
 MAX_DEMOTE_QUESTIONS = 5
 SCORE_DAYS = 90  # 강등 순서에 쓰는 최근 사용 점수 기간
 
@@ -101,11 +101,11 @@ def _archive_rules(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage: U
 def _demote_questions(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage: Usage,
                       excl: Dict[str, List[dict]], decisions: dict) -> int:
     store, tz, today = ctx.store, ctx.now.tzinfo, ctx.now.date()
-    asked = {str(q.payload.get("note_id")) for q in open_questions(ctx.cfg, ctx.log) if q.kind == "demote"}
-    keep_after = (today - timedelta(days=KEEP_DAYS)).isoformat()
-    kept = {nid for nid, d in decisions["keep"].items() if str(d) >= keep_after}
+    gate = DownGate(ctx, plan, decisions)
     imp = [n for n in important_notes(store, notes) if plan.free(n.id)]
-    movable = [n for n in imp if not protected(n) and n.id not in kept]
+    # 자리 계산에는 이미 강등을 물은 노트도 넣는다(답하면 빠질 자리). 그래야 같은 넘침으로 다른 노트를 또 묻지 않는다.
+    # 새로 묻는 것은 gate.ok인 노트뿐이다.
+    movable = [n for n in imp if gate.ok(n) or n.id in gate.going_down]
     last = {n.id: activity(n, usage, excl.get(n.id, []), tz) for n in movable}
     since = ctx.now - timedelta(days=SCORE_DAYS)
     wanted: List[Tuple[Note, str, bool]] = []
@@ -129,14 +129,13 @@ def _demote_questions(ctx: RunContext, plan: Plan, notes: Dict[str, Note], usage
     for n, why, can_raise in wanted:
         if made >= MAX_DEMOTE_QUESTIONS:
             break
-        if n.id in asked or not plan.free(n.id):
+        if not gate.ok(n):
             continue
         options = DEMOTE_OPTIONS + ((RAISE_OPTION,) if can_raise else ())
         text_ = f"장기기억 {josa(n.path.stem, '을를')} 단기기억으로 내릴까요? ({why})"
         plan.add_question(Question(new_qid("demote", ctx.now), "demote", text_, options,
                                    {"note_id": n.id, "title": n.path.stem,
                                     "why": "full" if why.startswith("장기기억") else "unused"}), about=(n.id,))
-        asked.add(n.id)
         made += 1
     return made
 

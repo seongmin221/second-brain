@@ -18,12 +18,13 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from sb.curate.answers import PROMOTE_FULL_OPTIONS, josa
 from sb.curate.decisions import read_decisions
+from sb.curate.demotion import DownGate
 from sb.curate.facts import (Usage, activity, exclusion_index, exclusion_times, folder, id_list, last_tier_move,
-                             load_notes, note_sessions, note_type, observation_score, protected, read_usage,
+                             load_notes, note_sessions, note_type, observation_score, read_usage,
                              real_sessions, sessions_at, to_date)
 from sb.curate.indexes import important_fits, important_notes
 from sb.curate.journal import Plan, begin, save_and_commit
-from sb.messenger import Question, new_qid, open_questions
+from sb.messenger import Question, new_qid
 from sb.notes import Note
 from sb.routine import RunContext, StepResult
 
@@ -127,11 +128,10 @@ def build_prompt(ctx: RunContext, cands: List[Candidate], exclusions: List[dict]
     return text
 
 
-def _pick_down(imp: List[Note], usage: Usage, excl, ctx: RunContext, plan: Plan) -> Optional[Note]:
-    """내릴 후보: 보호되지 않았고 이 계획이 아직 정하지 않은(방금 올리지도, 다른 질문에서 고르지도 않은) 장기 노트 중
-    최근 사용 점수가 낮고 오래 안 쓴 것."""
+def _pick_down(imp: List[Note], usage: Usage, excl, ctx: RunContext, gate: DownGate) -> Optional[Note]:
+    """내릴 후보(demotion.DownGate가 허락한 장기 노트) 중 최근 사용 점수가 낮고 오래 안 쓴 것."""
     since = ctx.now - timedelta(days=SCORE_DAYS)
-    pool = [n for n in imp if not protected(n) and plan.free(n.id)]
+    pool = [n for n in imp if gate.ok(n)]
     pool.sort(key=lambda n: (usage.score(n.id, since), activity(n, usage, excl.get(n.id, []), ctx.now.tzinfo), n.id))
     return pool[0] if pool else None
 
@@ -174,7 +174,7 @@ def promote(ctx: RunContext) -> StepResult:
         plan.notes.append(f"승급: 하루 {PROMOTE_PER_DAY}건을 넘어 {len(order) - room}건은 다음 정리에서")
     imp = important_notes(ctx.store, notes)
     raised = len(decisions["lines_raised"])
-    asked = {str(q.payload.get("x")) for q in open_questions(ctx.cfg, ctx.log) if q.kind == "promote_full"}
+    gate = DownGate(ctx, plan, decisions)
     promoted = questions = 0
     for c in order[:room]:
         n, reason = c.note, chosen[c.note.id]
@@ -183,9 +183,9 @@ def promote(ctx: RunContext) -> StepResult:
             imp.append(n)
             promoted += 1
             continue
-        if n.id in asked or questions >= MAX_FULL_QUESTIONS:
+        if n.id in gate.asked or questions >= MAX_FULL_QUESTIONS:
             continue
-        y = _pick_down(imp, usage, excl, ctx, plan)
+        y = _pick_down(imp, usage, excl, ctx, gate)
         if y is None:
             plan.notes.append(f"승급: {n.path.stem} — 장기기억 자리가 없고 내릴 노트도 없음")
             continue
