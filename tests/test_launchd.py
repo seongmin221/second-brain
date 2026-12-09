@@ -33,7 +33,7 @@ def test_routine_plist(tmp_path):
 
 def test_bot_plist(tmp_path):
     p = bot_plist(tmp_path, "work")
-    assert p["Label"] == "dev.second-brain.work.bot" and p["KeepAlive"] is True and p["ThrottleInterval"] == 30
+    assert p["Label"] == "dev.second-brain.work.bot" and p["ThrottleInterval"] == 30
     assert p["ProgramArguments"][-2:] == ["bot", "run"] and p["StandardErrorPath"].endswith("bot-launchd.log")
 
 
@@ -132,3 +132,11 @@ def test_kick_brain_missing(tmp_path):
 
 def test_routine_label():
     assert routine_label("work") == "dev.second-brain.work.routine"
+
+
+def test_bot_plist_restarts_only_on_failure(tmp_path):
+    """리뷰 1-6: stub 봇(0으로 끝남)이 30초마다 다시 뜨지 않는다. 비정상 종료만 다시 띄운다."""
+    p = bot_plist(tmp_path, "work")
+    assert p["KeepAlive"] == {"SuccessfulExit": False} and p["ThrottleInterval"] == 30
+    from sb import bot
+    assert bot.main([]) == 0

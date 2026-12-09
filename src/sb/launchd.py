@@ -67,7 +67,9 @@ def routine_plist(home: Path, purpose: str) -> dict:
 
 def bot_plist(home: Path, purpose: str) -> dict:
     plist = _base_plist(home, bot_label(purpose), ["bot", "run"], "bot-launchd.log")
-    plist["KeepAlive"] = True
+    # 비정상 종료만 다시 띄운다. 0으로 끝나면(stub, 설정 없음 등) 다시 띄우지 않는다 (리뷰 1-6).
+    # SuccessfulExit는 RunAtLoad를 함께 뜻하므로 올릴 때 한 번은 돈다.
+    plist["KeepAlive"] = {"SuccessfulExit": False}
     plist["ThrottleInterval"] = 30
     return plist
 
