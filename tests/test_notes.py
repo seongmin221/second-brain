@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from datetime import datetime, timedelta, timezone
 
@@ -509,6 +510,11 @@ _BROKEN = "---\na: [x\n---\n"  # 읽지 못하는 노트
     ({"base/a.md": None, "base/a 2.md": None}, set(), set(), {"base/a 2.md": "의심"}),
     ({"base/a.md": "BROKEN", "base/a 2.md": "n1"}, set(), {"n1"}, {"base/a 2.md": "의심"}),  # 6-3: 원본을 못 읽음
     ({"base/Python 3.md": "n1"}, set(), set(), {}),                                      # 원본 이름이 없음
+    # carryover important 1: WORKS 사본은 원본 이름을 모르므로 같은 폴더에 읽지 못한 파일이 있으면 고치지 않는다
+    ({"base/b.md": "BROKEN", "base/Conflict_b.md": "n1"}, set(), {"n1"}, {"base/Conflict_b.md": "의심"}),
+    ({"base/x.md": "BROKEN", "base/Conflict_b.md": "n1"}, set(), {"n1"}, {"base/Conflict_b.md": "의심"}),
+    ({"projects/x.md": "BROKEN", "base/Conflict_b.md": "n1"}, set(), set(), {"base/Conflict_b.md": "의심"}),
+    ({"base/b.md": "n2", "base/Conflict_b.md": "n1"}, set(), set(), {"base/Conflict_b.md": "의심"}),
 ])
 def test_conflict_rules_table(tmp_path, layout, excluded, refused, reported):
     from sb.routine import find_conflicts
@@ -533,7 +539,7 @@ def test_conflict_invariants_random(tmp_path):
     - 사본 모양 이름은 짝 원본이 있으면 늘 보고된다(WORKS 이름은 늘).
     - 정본에서 빠지는 것(conflict_copies, 또는 고치지 않는 id)은 id가 겹치거나 원본 id를 알 수 없을 때뿐이다.
     - 고유한 id는 원본을 못 읽은 사본 모양 파일이 아니면 늘 ids에 있다."""
-    from sb.conflicts import looks_like_copy, original_name
+    from sb.conflicts import looks_like_copy, original_candidates
     from sb.routine import find_conflicts
     rng = random.Random(6)
     for k in range(400):
@@ -555,15 +561,16 @@ def test_conflict_invariants_random(tmp_path):
             folder, name = rel.rsplit("/", 1)
             shaped = looks_like_copy(name, folders[folder])
             assert (rel in reported) == shaped, (layout, rel)
-            orig = original_name(name, folders[folder])
-            orig_unknown = orig is not None and layout[f"{folder}/{orig}"] == "BROKEN"
+            orig_unknown = any(layout[f"{folder}/{c.name}"] == "BROKEN"
+                               for c in original_candidates(Path(rel), folders[folder]))
             if rel in {store.rel(p) for p in store.conflict_copies}:
                 assert note_id not in (None, "BROKEN") and ids.count(note_id) > 1, layout
             if note_id not in (None, "BROKEN") and note_id in store.duplicates:
                 same = [r for r, i in layout.items() if i == note_id]
                 unknown = any(looks_like_copy(r.rsplit("/", 1)[1], folders[r.rsplit("/", 1)[0]])
-                              and (o := original_name(r.rsplit("/", 1)[1], folders[r.rsplit("/", 1)[0]])) is not None
-                              and layout[f"{r.rsplit('/', 1)[0]}/{o}"] == "BROKEN" for r in same)
+                              and any(layout[f"{r.rsplit('/', 1)[0]}/{c.name}"] == "BROKEN"
+                                      for c in original_candidates(Path(r), folders[r.rsplit("/", 1)[0]]))
+                              for r in same)
                 assert len(same) > 1 or unknown, layout
             if note_id not in (None, "BROKEN") and ids.count(note_id) == 1 and not (shaped and orig_unknown):
                 assert note_id in store.ids, (layout, rel)
@@ -728,13 +735,19 @@ def test_special_fields_empty_rejected_on_create_and_update(tmp_path, note_type)
     a = store.create(CreateOp(note_type, "t", "s", "", {}, "r", "proj" if note_type == "project" else None))
     special = list(SCRIPT_FIELDS) + list(REQUIRED_FIELDS[note_type])
     for field in special:
-        for empty in _EMPTY:
+        for k, empty in enumerate(_EMPTY):
             create = {"op": "create", "type": note_type, "title": "u", "summary": "s", "body": "", "reason": "r",
-                      "meta": {field: empty}, "project": "proj2" if note_type == "project" else None}
+                      "meta": {field: empty}, "project": f"proj-{field}-{k}" if note_type == "project" else None}
             if field == "project":  # 작업 일지의 project는 최상위에서 온다: 거기를 비운다
                 create["meta"], create["project"] = {}, empty
-            with pytest.raises(OpError):
-                store.create(parse_op(create))
+            if field in ("type", "summary"):
+                # carryover important 2: meta의 빈 type·summary는 "값 없음"이라 최상위 값(필수)이 그대로 쓰인다
+                made = store.create(parse_op(create))
+                got = parse((store.root / made.path).read_text())[0]
+                assert got["type"] == note_type and got["summary"] == "s"
+            else:
+                with pytest.raises(OpError):
+                    store.create(parse_op(create))
             update = {"op": "update", "id": a.note_id, "meta": {field: empty}, "body": None, "reason": "r"}
             with pytest.raises(OpError):
                 store.update(parse_op(update))
@@ -752,3 +765,47 @@ def test_project_log_keeps_project(tmp_path, value):
         store.update(UpdateOp(a.note_id, {"project": value}, None, "r"))
     with pytest.raises(OpError):
         store.create(CreateOp("project", "q", "s", "", {}, "r", value))
+
+
+# ---- carryover important 2 불변식: create meta의 None은 "값 없음"이라 최상위 값을 덮지 않고 op를 거부하지 않는다 ----
+
+@pytest.mark.parametrize("meta,ok", [
+    ({"summary": None}, True),
+    ({"type": None}, True),
+    ({"summary": None, "type": None, "tags": None}, True),
+    ({"summary": None, "tags": ["a"]}, True),
+    ({"summary": "다른 요약"}, False),
+    ({"type": "fact"}, False),
+])
+def test_create_meta_none_does_not_override(store, brain, meta, ok):
+    op = CreateOp("lesson", "제목", "최상위 요약", "본문\n", meta, "r")
+    if not ok:
+        with pytest.raises(OpError, match="최상위"):
+            store.create(op)
+        return
+    a = store.create(op)
+    got, _ = parse((brain / a.path).read_text())
+    assert got["summary"] == "최상위 요약" and got["type"] == "lesson"
+    raw = {"op": "create", "type": "lesson", "title": "제목2", "summary": "최상위 요약", "body": "",
+           "meta": meta, "reason": "r", "project": None}
+    assert parse_op(raw).summary == "최상위 요약"  # parse_op도 같은 규칙
+
+
+# ---- carryover nit 5 불변식: sanitize_title은 멱등이라 작업 일지 경로가 쓰는 쪽과 읽는 쪽에서 같다 ----
+
+from sb.notes import project_log_path, sanitize_title  # noqa: E402
+
+_NAMES = [". . x", "x .", "  .a. ", "a" * 79 + ". b", "a" * 78 + " .. b", "Conflict_a", "../a/b", "..", "a:b", "ok"]
+
+
+@pytest.mark.parametrize("name", _NAMES)
+def test_sanitize_title_idempotent(name):
+    once = sanitize_title(name)
+    assert sanitize_title(once) == once
+    assert not once.startswith((" ", ".")) and not once.endswith((" ", ".")) and len(once) <= 80
+
+
+@pytest.mark.parametrize("name", [n for n in _NAMES if sanitize_title(n)])
+def test_project_log_path_same_for_create_and_hook(store, brain, name):
+    a = store.create(CreateOp("project", "일지", "s", "", {}, "r", name))
+    assert brain / a.path == project_log_path(brain, name)  # hook은 원래 이름을 넘긴다

@@ -58,7 +58,7 @@
 3. **다른 기기가 수집함에 쓰는 중.** 마지막 줄이 줄바꿈 없이 끝남, JSON이 깨진 줄. → 줄바꿈으로 끝난 줄까지만 읽는다. 깨진 줄은 건너뛰되 줄 수에는 넣어 표시가 막히지 않는다. Task 2가 고정한다.
 4. **완료 세션을 옮긴 뒤 같은 세션 id로 새 파일이 생김(resume).** → 새 파일은 처음부터 추출하고, `archive/inbox/`의 앞부분을 맥락으로 준다. 옛 표시를 새 파일에 쓰지 않는다(첫 줄 지문). Task 2·7이 고정한다.
 5. **디스크·드라이브 쓰기 실패(`ApplyAborted`).** → 이미 적용한 것은 보고에 올리고 단계를 실패로 만든다. 다음 실행이 `pending`에서 이어서 한다. Task 6이 고정한다.
-6. **작업 일지 이름.** 다른 기기의 세션(예: 그 기기의 herdr worktree)에서 온 줄도 hook이 쓰는 작업 일지와 같은 `projects/<이름>.md`로 간다. 열린 질문 2에 따른다.
+6. **작업 일지 이름.** 다른 기기의 세션(예: 그 기기의 herdr worktree)에서 온 줄도 hook이 쓰는 작업 일지와 같은 `projects/<이름>.md`로 간다. 결정 2에 따른다.
 
 ---
 
@@ -79,8 +79,7 @@ tests/test_extract_step.py, test_extract_crash.py
 src/sb/conflicts.py          # important 1: WORKS 사본도 UNKNOWN
 src/sb/notes.py              # important 2, nit 5(sanitize_title 멱등), reserve_id·create(note_id)
 src/sb/report.py             # save(): 번호 없이 저장
-src/sb/__init__.py           # minor 올림 (통합 때 매니저가 한 번 올리면 2a는 안 함)
-src/sb/hooks.py              # (열린 질문 2가 A면) 수집함 항목에 project
+src/sb/hooks.py              # (결정 2) 수집함 항목에 project
 tests/test_conflicts.py(새) 또는 test_notes.py, test_report.py, test_hooks.py
 ```
 
@@ -127,7 +126,7 @@ tests/test_conflicts.py(새) 또는 test_notes.py, test_report.py, test_hooks.py
 | 오류였던 op | 다시 검사하면 같은 `OpError`다 | errors에 남긴다 | – |
 
 - 한 묶음에서 같은 노트를 고치는 update가 여럿이면 저장하기 전에 하나로 접는다(meta는 차례로 합치고, body는 마지막 non-null, reason은 ` / `로 잇는다). 그래야 `before`가 하나로 정해진다.
-- usage 줄은 다시 덧붙여도 내용이 같다. 2c는 usage를 합칠 때 같은 줄(`ts`·`id`·`event`가 같음)을 한 번으로 센다(열린 질문 3, 2c에 넘기는 계약).
+- usage 줄은 다시 덧붙여도 내용이 같다. 2c는 usage를 합칠 때 같은 줄(`ts`·`id`·`event`가 같음)을 한 번으로 센다(결정 3, 2c에 넘기는 계약).
 - 보고 항목은 `(stage, action, note_id, path, version)`이 같은 항목이 `ctx.report.items`에 이미 있으면 더하지 않는다.
 - 표시를 옮기는 쓰기와 `pending`을 지우는 쓰기는 같은 파일 한 번의 원자적 쓰기다. 그래서 "표시는 옮겼는데 판단이 남음"이나 그 반대 상태는 없다.
 
@@ -159,8 +158,8 @@ tests/test_conflicts.py(새) 또는 test_notes.py, test_report.py, test_hooks.py
 | `notes.py` | carryover nit 5: `sanitize_title`을 두 번 적용해도 같게(멱등) | 작업 일지를 만드는 쪽(2a)과 읽는 쪽(hook)의 경로가 갈린다 |
 | `notes.py` | `NoteStore.reserve_id()`, `create(op, note_id=None)` | 새 노트 id를 판단 저장 때 미리 정해 다시 적용을 멱등으로(D1) |
 | `report.py` | `Report.save()`: 번호를 매기지 않고 `state/reports/<date>.json`에 저장 | 끊기면 그 실행의 보고 항목을 잃는다. 묶음마다 저장한다(D1) |
-| `__init__.py` | minor 올림(0.3.0) | `state/extract/` 새 형식. 2a 없는 기기(0.2.0)가 그날 추출 없이 `last-run`을 쓰지 않게(`newer_than_me`). 2b 계획서 열린 질문 5처럼 2a·2b·2c 통합 때 매니저가 한 번 올리는 것에 따른다. 그러면 2a 브랜치에서는 올리지 않는다 |
-| `hooks.py` | (열린 질문 2가 A일 때만) 수집함 항목에 `project`(= `project_name(cwd)`)를 더한다 | 다른 기기의 작업 폴더는 추출하는 기기에 없어 이름을 바르게 계산할 수 없다 |
+| `__init__.py` | (2a에서는 하지 않음) | `state/extract/` 새 형식이라 minor를 올려야 하지만, 매니저가 병합 때 main에서 올린다(결정 5) |
+| `hooks.py` | 수집함 항목에 `project`(= `project_name(cwd)`)를 더한다(결정 2) | 다른 기기의 작업 폴더는 추출하는 기기에 없어 이름을 바르게 계산할 수 없다 |
 
 ## carryover nit 처리
 
@@ -240,15 +239,14 @@ def test_project_log_path_same_for_raw_and_sanitized(tmp_path) # 위 이름들�
 ### Task 2: 2a가 쓰는 공통 인터페이스 (공통 파일)
 
 **Files:**
-- Modify: `src/sb/notes.py`, `src/sb/report.py`, `src/sb/__init__.py`, (열린 질문 2가 A면) `src/sb/hooks.py`
-- Test: `tests/test_notes.py`, `tests/test_report.py`, (A면) `tests/test_hooks.py`
+- Modify: `src/sb/notes.py`, `src/sb/report.py`, `src/sb/hooks.py`(결정 2)
+- Test: `tests/test_notes.py`, `tests/test_report.py`, `tests/test_hooks.py`
 
 **Interfaces (Produces):**
 - `NoteStore.reserve_id(self) -> str`: `_new_id`와 같은 규칙. `ids`·`duplicates`·이미 예약한 id와 겹치지 않는다. 파일을 쓰지 않는다.
 - `NoteStore.create(self, op: CreateOp, note_id: Optional[str] = None) -> Applied`: `note_id`가 있으면 그 id로 만든다. `ids`·`duplicates`에 이미 있으면 `OpError`. 없으면 지금처럼 새로 뽑는다.
 - `Report.save(self) -> None`: 번호를 매기지 않고 저장한다. 다시 읽으면 번호 없는 항목(`n == 0`)으로 돌아오고, `finalize`가 그때 번호를 매긴다(기존 동작).
-- (매니저가 2a 브랜치에서 올리라고 하면) `sb.__version__ = "0.3.0"`
-- (A일 때) 수집함 항목에 `"project": project_name(cwd)`(None이면 키 없음). `make_entry`를 부르는 hook·`sb-note` 모두.
+- 수집함 항목에 `"project": project_name(cwd)`(None이면 키 없음). `make_entry`를 부르는 hook·`sb-note` 모두.
 
 - [ ] **Step 1: 실패하는 테스트**
 
@@ -259,11 +257,11 @@ def test_create_with_existing_id_rejected(store)  # 있는 id → OpError, 파�
 def test_report_save_keeps_unnumbered(tmp_path)   # add → save → 새 Report로 읽음 → n == 0, finalize 뒤 번호
 def test_report_save_then_other_stage_numbers_in_order(tmp_path)
     # 추출 항목 save → 같은 날 승급 항목 add → finalize: 승급이 앞 번호 (STAGES 순서 유지)
-def test_entry_has_project(...)                # (A) cwd가 git worktree면 저장소 이름, 홈이면 키 없음
+def test_entry_has_project(...)                # cwd가 git worktree면 저장소 이름, 홈이면 키 없음
 ```
 
 - [ ] **Step 2–4:** 실패 확인 → 구현 → 전체 통과
-- [ ] **Step 5: Commit** — `feat: 추출이 쓰는 노트 id 예약, 보고 중간 저장, 0.3.0`
+- [ ] **Step 5: Commit** — `feat: 추출이 쓰는 노트 id 예약, 보고 중간 저장, 수집함 항목에 project`
 
 ---
 
@@ -319,7 +317,7 @@ def test_archived_paths_order(tmp_path)          # <sid>.jsonl, <sid>.2.jsonl, <
 - 규칙: 설계 "추출 기준" 표, D34(같은 내용의 노트가 있으면 update), 작업 일지 규칙("현재 상태"는 고쳐 쓰고, 일지는 날짜 아래 3–5줄 덧붙이며, update의 body는 **전체 본문**이므로 먼저 Read), 관찰의 weight 기준, 다른 에이전트(`kind: agent`) 글은 사용자 결정이 아님, 같은 sb-note 메모가 여러 번이면 한 노트로.
 - 찾는 법: brain 경로, `base/index.md`·`important/index.md`, `projects/<이름>.md`, Grep으로 keywords. 노트 id는 frontmatter의 `id`.
 - 사용자가 뺀 것: `exclusions(cfg)`(아래 "2b 의존")의 최근 `EXCLUDED_EXAMPLES`개에서 `stage`·`action`·`title`·`type`·`reason`만 보여 준다.
-- 세션마다: 세션 번호·sid·기기·프로젝트 이름(열린 질문 2), 맥락(앞부분 끝 `CONTEXT_CHARS`자, `archive/inbox/` 같은 세션 경로는 Read로 볼 수 있다고 알림), 새 줄. 새 줄은 `[<세션 번호>.<줄 번호>] <ts> <종류>: <글>`이다. qa는 질문 → 답.
+- 세션마다: 세션 번호·sid·기기·프로젝트 이름(결정 2, 항목의 `project`, 없으면 `project_name(cwd)`), 맥락(앞부분 끝 `CONTEXT_CHARS`자, `archive/inbox/` 같은 세션 경로는 Read로 볼 수 있다고 알림), 새 줄. 새 줄은 `[<세션 번호>.<줄 번호>] <ts> <종류>: <글>`이다. qa는 질문 → 답.
 - 판단 기준 문구는 초안이다. 데이터가 쌓인 뒤 맞춘다.
 
 **응답 스키마:**
@@ -489,14 +487,14 @@ def test_stale_mark_removed(ctx)                 # inbox 파일 없는 표시 �
 
 **Files:**
 - Test: `tests/test_extract_step.py` (통합 1개)
-- Modify: `docs/notes/stage2-base-carryover.md`(처리 결과 한 줄씩), 이 계획서의 열린 질문 결과
+- Modify: `docs/notes/stage2-base-carryover.md`(처리 결과 한 줄씩)
 
 - [ ] **Step 1: 통합 테스트** — `SB_CLAUDE_BIN`을 `tests/fake_claude.py`로, `FAKE_CLAUDE_OUT`에 고정 응답(`structured_output`에 ops·applied). `routine.run(steps=(("extract", "sb.extract:extract"), ("sessions", "sb.extract:close_sessions")))`, FileMessenger. 확인: 노트 생김, 보고 노트의 "단기기억" 절, 메시지 요약의 건수, `last-run` ok, 가짜 claude가 받은 argv에 `--json-schema`와 읽기 도구만, stdin에 줄 번호.
 - [ ] **Step 2: 전체 테스트** — `.venv/bin/python -m pytest -q -W error::ResourceWarning` / Expected: all passed
 - [ ] **Step 3: 문서** — carryover 문서에 important 1·2, nit 5 처리와 나머지 nit의 받지 않은 이유. 2c에 넘기는 계약(아래) 기록.
 - [ ] **Step 4: Commit** — `docs: 2a 처리 결과와 2c에 넘기는 계약`
 
-### Task 10 (조건부: 열린 질문 4를 받을 때만): 제외 기록 → 관찰 판단
+### Task 10: 제외 기록 → 관찰 판단 (결정 4)
 
 **Files:**
 - Modify: `src/sb/extract/prompt.py`, `src/sb/extract/__init__.py`, `src/sb/prompts/extract.md`
@@ -537,25 +535,16 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
 - 2a가 만드는 관찰 노트에는 `sessions`(세션 id 목록)가 늘 있다.
 - `state/extract/marks.json`은 2a만 쓴다(Task 10을 하면 `exclusions_seen` 키가 더해진다).
 
-## 열린 질문
+## 결정 (계획 승인, 매니저 경유 사용자 결정 2026-12-09)
 
-1. **끊겨도 같은 결과(D1)를 지키는 방식.**
-   - A) **판단을 먼저 저장하고 다시 적용(추천).** LLM 응답과 미리 정한 노트 id를 `marks.json`의 `pending`에 적고 적용한다. 끊기면 LLM을 다시 부르지 않고 저장된 판단을 다시 적용한다. 만든 노트는 id로, 고친 노트는 파일 해시로 "이미 됐는지" 판정한다.
-     - 장점: 같은 판단이 끝까지 적용되어 결과가 정말 같다. 다시 부르는 LLM 비용이 없다. 표 테스트로 모든 쓰기 지점을 고정할 수 있다.
-     - 단점: `NoteStore.reserve_id`·`create(note_id)`·`Report.save` 공통 변경이 든다. 다시 적용 코드가 조금 있다.
-   - B) **노트에 출처(세션 id·줄 범위)를 적고 같은 출처면 건너뜀.** 끊기면 LLM을 다시 부르고, 출처가 같은 노트가 있으면 그 묶음을 건너뛴다.
-     - 단점: LLM 응답이 매번 달라 일부만 적용된 묶음의 나머지 op를 잃는다. 노트 frontmatter에 스크립트 필드가 하나 는다(노트 형식 변경). 고친 노트의 중복은 막지 못한다.
-   - C) **표시를 먼저 옮기고 적용.** 중복은 생기지 않지만 끊기면 그 묶음의 판단을 잃는다(최대 한 묶음).
-     - 장점: 가장 단순하다. 단점: D1의 "같은 결과"가 아니다.
-2. **작업 일지 이름을 어디서 정하나.** 추출하는 기기는 다른 기기의 작업 폴더를 볼 수 없다. 예: Mac mini의 `~/.herdr/worktrees/second-brain/feature-x`는 MacBook Air에 없어서 `project_name`이 `feature-x`를 돌려준다. hook은 같은 세션에서 `second-brain`을 쓴다. 그러면 작업 일지가 둘로 갈린다.
-   - A) **hook이 수집함 항목에 `project`를 적는다(추천).** 그 기기에서 계산하므로 hook의 작업 일지 이름과 늘 같다. `hooks.py`(공통, 1단계 모듈) 몇 줄과 테스트. 이미 쌓인 항목에는 없으므로 추출은 `project`가 없으면 `project_name(cwd)`로 대신한다.
-   - B) 추출하는 기기에서 `project_name(cwd)`로 계산한다. 공통 변경은 없지만 위 예처럼 다른 기기 세션의 일지 이름이 틀릴 수 있다.
-   - 2b는 `hooks.py`를 건드리지 않는 것으로 안다(2b 담당 파일에 없음). 매니저가 확인한다.
-3. **usage 중복 줄.** 끊긴 뒤 다시 적용하면 같은 이벤트 줄이 다시 붙는다.
-   - A) **2c가 같은 줄을 한 번으로 센다(추천, 위 계약).** 2a는 줄을 같게 만들기만 한다.
-   - B) 2a가 표시를 옮긴 뒤에 이벤트를 쓴다. 중복은 없지만 끊기면 그 묶음의 이벤트를 잃는다(승급 점수가 조금 덜 오름).
-4. **(사용자 결정 대기, 2b 제안) 제외 기록을 관찰 노트로 쌓는 일(D76).** 2b는 이 일을 2a 추출이 맡자고 제안했다. 받으면 조건부 Task 10을 한다. 받지 않으면 Task 10을 빼고 나머지는 그대로다.
-5. **(참고, 결정 아님) 단계 안 저장소 I/O의 시간 제한.** 2-0 뼈대는 단계 함수 호출을 `_within`으로 감싸지 않는다. 2a도 더하지 않는다. 사전 점검을 지난 뒤 단계 중간에 드라이브가 멈추는 일은 드물고, 멈추면 lock TTL(30분) 뒤 다른 기기가 넘겨받는다. 필요해지면 2-0 뼈대(공통)에서 단계마다 감싼다.
+1. **D1 방식 → A.** 판단을 `marks.json`의 `pending`에 먼저 저장하고(새 노트 id를 미리 정하고 update 대상 해시를 적음) 적용한다. 끊기면 LLM을 다시 부르지 않고 저장된 판단을 다시 적용한다. 고르지 않은 것:
+   - B(노트에 출처를 적고 같은 출처면 건너뜀): LLM 응답이 매번 달라 일부만 적용된 묶음의 나머지를 잃고, 노트 형식이 바뀐다.
+   - C(표시를 먼저 옮김): 끊기면 한 묶음을 잃어 D1의 "같은 결과"가 아니다.
+2. **작업 일지 이름 → A.** hook이 수집함 항목에 `project`(그 기기에서 계산한 `project_name(cwd)`)를 적는다. 추출은 `project`가 없는 옛 항목만 `project_name(cwd)`로 대신한다. B(추출 기기에서 계산)는 다른 기기의 worktree 세션에서 일지가 갈려 고르지 않았다.
+3. **usage 중복 줄 → A.** 2c가 같은 줄(`ts`·`id`·`event`)을 한 번으로 센다("2c에 넘기는 계약"). B(표시 뒤에 이벤트를 씀)는 끊기면 승급 점수를 잃어 고르지 않았다.
+4. **제외 기록 → 관찰은 2a가 맡는다.** Task 10을 한다(2b 제안을 사용자가 받음).
+5. **공통 파일 변경은 전부 승인.** 단, 버전(`__version__`)은 트랙 병합 때마다 매니저가 main에서 올린다. 2a 브랜치에서는 올리지 않는다.
+6. **(참고) 단계 안 저장소 I/O의 시간 제한.** 2-0 뼈대는 단계 함수 호출을 `_within`으로 감싸지 않는다. 2a도 더하지 않는다. 사전 점검을 지난 뒤 단계 중간에 드라이브가 멈추는 일은 드물고, 멈추면 lock TTL(30분) 뒤 다른 기기가 넘겨받는다. 필요해지면 2-0 뼈대(공통)에서 단계마다 감싼다.
 
 ## 이 계획이 정한 것 (설계 "구현 때 정할 것" 중 2a 몫)
 
