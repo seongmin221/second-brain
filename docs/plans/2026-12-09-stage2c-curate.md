@@ -743,9 +743,9 @@ def test_handler_does_not_call_llm(brain, monkeypatch)  # llm.run_json을 부르
 
 ## 리뷰에서 넘긴 것 / 리뷰 3
 
-매니저 리뷰 3의 nit 4건. 위치만 전달받아 위치로 적는다. 내용은 매니저 리뷰 3 기록에 있다.
+매니저 리뷰 3의 nit 4건(내용은 매니저가 병합 뒤 채움).
 
-- `curate/archive.py:121` (강등 질문의 상한 넘침 계산 순서)
-- `curate/archive.py:108` (강등 질문 자리 계산에 넣는 노트 `movable`)
-- `curate/patterns.py:186` (사용자가 뺀 패턴과 근거가 겹칠 때의 새 관찰 판정)
-- `curate/facts.py:71` (`_unreadable` 문구)
+- `curate/archive.py:121`: 상한 넘침 루프가 사용 점수 순으로 `movable`을 돌아, 강등 질문이 열린 노트(going_down)의 점수가 그 사이 올랐으면 점수가 낮은 다른 노트에 먼저 새 질문을 만든다 → 넘침 하나에 강등 질문 둘. 고친다면 going_down 노트를 루프 전에 빼고 나머지만 돈다.
+- `curate/archive.py:108`: going_down 노트를 빠질 자리로 셀 때, 질문 뒤 사용자가 pinned로 바꿨거나 유지 결정이 생긴 노트도 센다 → 그 노트가 안 빠지는 동안 다른 노트를 묻지 않아 상한 넘침이 이어진다. 고친다면 `going_down and not protected and not kept`.
+- `curate/patterns.py:186`: D76 "사용자가 뺀 패턴" 검사가 종류를 보지 않아, 다른 종류의 새 패턴이 뺀 패턴과 근거가 겹치면 거부된다(관찰 종류별 공유 결정 뒤 생김). 고친다면 같은 종류의 뺀 패턴과만 비교.
+- `curate/facts.py:71`: `_unreadable` 문구에 OSError의 `{e}`가 절대 경로를 다시 넣어 경로가 두 번 나온다(보고·Slack 답에 기기 경로가 보임). 고친다면 OSError는 `e.strerror`.
