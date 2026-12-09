@@ -877,3 +877,26 @@ def test_outcome_follows_work_not_recording(env, steps_mod, monkeypatch, work, f
         assert r.status == "no-access" and failed_mark is None  # 저장소 때문: 다음 깨우기에 다시 본다
     else:
         assert r.status == "ran" and failed_mark is None and local_get(env.cfg, "done", env.home) == TODAY
+
+
+# ---- 리뷰 6-1 불변식: 진짜 실패 알림은 꼭 한 번이고, 남기지 못한 것만 말한다 ----
+
+@pytest.mark.parametrize("finish,missing", [
+    ("ok", []), ("report", ["보고 노트", "last-run"]), ("last-run", ["last-run"]), ("report-error", ["보고 노트"]),
+])
+def test_failure_alert_once_and_accurate(env, steps_mod, monkeypatch, finish, missing):
+    def body(ctx):
+        ctx.report.add("extract", _applied("A"), "r")
+        raise ValueError("LLM 응답이 깨짐")
+    if finish == "report-error":
+        def broken(self):
+            raise OSError("쓰기 거부")
+        monkeypatch.setattr(routine.Report, "write", broken)
+    else:
+        _finish_stuck_at(monkeypatch, finish)
+    r = env.run(steps=[steps_mod.make("one", body)])
+    assert r.status == "failed"
+    alerts = [m["text"] for m in env.messages() if "one에서 멈춤" in m.get("text", "")]
+    assert len(alerts) == 1, alerts
+    for name in ("보고 노트", "last-run"):
+        assert (name in alerts[0].split("깨짐)")[1]) == (name in missing), alerts[0]

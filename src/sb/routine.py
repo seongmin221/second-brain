@@ -472,24 +472,33 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
                 log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
     _send_questions(cfg, today, ctx, messenger, ref, log, io)
     real_failure = failed is not None and not failed.stuck
-    if real_failure and io.ok:
-        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})")  # type: ignore[union-attr]
 
+    last_run_written = False
     try:
         io(lambda: write_last_run(cfg, LastRun(today, cfg.device, __version__, run_id, now.isoformat(),
                                                _now().isoformat(), "failed" if failed else "ok",
                                                failed.step if failed else None)), "last-run 쓰기")
+        last_run_written = io.ok
     except Exception as e:
         log(f"last-run을 쓰지 못함: {type(e).__name__}: {e}")
-    if not io.ok and real_failure:
-        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})."  # type: ignore[union-attr]
-               " 저장소도 응답하지 않아 보고·기록을 남기지 못함")
+    if real_failure:  # 실패 알림은 여기 한 곳에서 한 번만, 실제로 남긴 것을 보고 말한다 (리뷰 6-1)
+        notify(_failure_text(failed, report_written=path is not None,  # type: ignore[arg-type]
+                             last_run_written=last_run_written))
     if io.ok or real_failure:
         try:
             local_set(cfg, "failed" if failed else "done", today, sb_home)
         except OSError as e:
             log(f"로컬 표시를 쓰지 못함: {e}")
     return io.ok
+
+
+def _failure_text(failed: _Failed, *, report_written: bool, last_run_written: bool) -> str:
+    """진짜 실패 알림 문구. 남기지 못한 것만 정확히 말한다(글만 보내므로 저장소가 멈춰도 보낼 수 있다)."""
+    text = f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})"
+    missing = [name for name, done in (("보고 노트", report_written), ("last-run", last_run_written)) if not done]
+    if missing:
+        text += f". 저장소가 응답하지 않거나 쓰지 못해 {'·'.join(missing)}을(를) 남기지 못함"
+    return text
 
 
 def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenger: Messenger,
