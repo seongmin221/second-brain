@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from sb.config import Config
 from sb.curate.decisions import apply_changes
@@ -72,7 +72,8 @@ class Plan:
 
     claimed는 이 계획이 이미 정한 노트(바꾸기로 했거나, 근거로 붙였거나, 질문으로 물은 것)다 (리뷰 1 #4·#6).
     후보 풀은 계획 전 스냅샷에서 계산되므로, 뒤 선택은 반드시 free()로 앞 선택을 본다. 그래서 한 계획 안에서
-    노트 하나는 많아야 한 번 쓰인다(옮김·보관·고침·근거·질문 대상 중 하나).
+    노트 하나는 많아야 한 번 쓰인다(옮김·보관·고침·질문 대상 중 하나). 관찰을 패턴 근거로 쓰는 것만은 (관찰, 패턴 종류)
+    단위다: 종류가 다르면 한 관찰이 여러 패턴의 근거가 될 수 있다(사용자 결정 2026-12-09).
     group이 같은 action은 앞 것이 실패하면 뒤 것을 하지 않는다(합치기: keep을 못 고치면 drop을 보관하지 않음, #3)."""
 
     def __init__(self, store: NoteStore):
@@ -83,12 +84,19 @@ class Plan:
         self.errors: List[str] = []
         self.notes: List[str] = []
         self.claimed: Dict[str, str] = {}  # 노트 id → 무엇으로 정했나
+        self.claimed_kinds: Set[Tuple[str, str]] = set()  # (관찰 id, 패턴 종류): 그 종류의 패턴 근거로 씀
 
-    def claim(self, note_id: str, role: str) -> None:
-        self.claimed.setdefault(note_id, role)
+    def claim(self, note_id: str, role: str, kind: Optional[str] = None) -> None:
+        """kind가 있으면 그 종류의 패턴 근거로만 정한다(관찰). 없으면 노트 자체를 정한다."""
+        if kind is None:
+            self.claimed.setdefault(note_id, role)
+        else:
+            self.claimed_kinds.add((note_id, kind))
 
-    def free(self, note_id: str) -> bool:
-        return note_id not in self.claimed
+    def free(self, note_id: str, kind: Optional[str] = None) -> bool:
+        if note_id in self.claimed:
+            return False
+        return kind is None or (note_id, kind) not in self.claimed_kinds
 
     def _before(self, note_id: str) -> Optional[str]:
         try:

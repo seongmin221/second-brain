@@ -178,15 +178,18 @@ def test_no_llm_again_without_new_observations(env):
     assert len(llm.prompts) == 2   # 그날 정리가 이미 본 것
 
 
-def test_prompt_lists_unattached_only(env):
+def test_prompt_lists_observations_with_used_kinds(env):
     cfg, ids = env
     put(cfg, "base", "패턴", "pattern", kind="작업 방식", evidence=[ids["o1"]], counter_evidence=[ids["o2"]],
         body=BODY)
     llm = _llm()
     PT.update_patterns(make_ctx(cfg, llm))
     prompt = llm.prompts[0]
-    obs_part = prompt.split("## 근거로 아직 쓰이지 않은 관찰")[1].split("## 지금 있는 패턴")[0]
-    assert ids["o3"] in obs_part and ids["o1"] not in obs_part and ids["o2"] not in obs_part
+    obs_part = prompt.split("## 아직 근거로 쓸 수 있는 관찰")[1].split("## 지금 있는 패턴")[0]
+    lines = {i: next((l for l in obs_part.splitlines() if i in l), "") for i in ("o1", "o2", "o3") for i in [ids[i]]}
+    assert "이미 근거" not in lines[ids["o3"]]
+    # 다른 종류의 패턴에는 아직 쓸 수 있으므로 보이되, 이미 쓰인 종류를 적는다
+    assert "| 이미 근거: 작업 방식 |" in lines[ids["o1"]] and "| 이미 근거: 작업 방식 |" in lines[ids["o2"]]
     assert "| 세션 1 | 새 |" in obs_part and "| 세션 0 | 새 |" in obs_part   # 지어낸 세션은 0
     assert "근거 1개·2점 | 반증 1개" in prompt
 

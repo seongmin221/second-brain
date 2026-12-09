@@ -25,6 +25,8 @@ PATTERN_SESSIONS = 2
 COUNTER_ASK = 3
 PROMPT_CHARS = 80_000
 TEMPLATE = Path(__file__).resolve().parent.parent / "prompts" / "curate_patterns.md"
+# 패턴 종류(설계 "나에 대한 지식"). 관찰 하나는 종류마다 패턴 하나의 근거·반증만 된다(사용자 결정 2026-12-09).
+KINDS = ("작업 방식", "성향", "의사결정 방식")
 
 STR = {"type": "string"}
 IDS = {"type": "array", "items": STR}
@@ -32,7 +34,8 @@ NULLABLE_STR = {"type": ["string", "null"]}
 RESPONSE_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["new", "updates"], "properties": {
     "new": {"type": "array", "items": {"type": "object", "additionalProperties": False,
                                        "required": ["title", "summary", "kind", "body", "evidence", "reason"],
-                                       "properties": {"title": STR, "summary": STR, "kind": STR, "body": STR,
+                                       "properties": {"title": STR, "summary": STR,
+                                                      "kind": {"type": "string", "enum": list(KINDS)}, "body": STR,
                                                       "evidence": IDS, "tags": IDS, "keywords": IDS,
                                                       "reason": STR}}},
     "updates": {"type": "array", "items": {"type": "object", "additionalProperties": False,
@@ -57,6 +60,13 @@ def _one(text: object) -> str:
     return " ".join(str(text or "").split())
 
 
+def pattern_kinds(meta: dict) -> Tuple[str, ...]:
+    """패턴이 차지하는 종류. 종류를 알 수 없는(없거나 KINDS 밖인) 옛 패턴은 모든 종류를 차지하는 것으로 본다:
+    어느 종류인지 모르므로 그 근거를 다른 패턴에 다시 쓰면 같은 종류의 중복 패턴이 될 수 있다(보수적으로 막음)."""
+    kind = _one(meta.get("kind"))
+    return (kind,) if kind in KINDS else KINDS
+
+
 class _View:
     """이 실행이 보는 노트 상태."""
 
@@ -68,12 +78,16 @@ class _View:
         live = {i: n for i, n in self.notes.items() if folder(ctx.store, n) != "archive"}
         self.obs = {i: n for i, n in live.items() if note_type(n) == "observation"}
         self.patterns = {i: n for i, n in live.items() if note_type(n) == "pattern"}
-        attached: Set[str] = set()
+        self.used: Dict[str, Set[str]] = {}  # 관찰 id → 이미 근거·반증으로 쓰인 패턴 종류
         for p in self.patterns.values():
-            attached |= set(id_list(p.meta.get("evidence"))) | set(id_list(p.meta.get("counter_evidence")))
-        self.unattached = sorted((n for i, n in self.obs.items() if i not in attached),
+            for o in id_list(p.meta.get("evidence")) + id_list(p.meta.get("counter_evidence")):
+                self.used.setdefault(o, set()).update(pattern_kinds(p.meta))
+        # 아직 어느 종류에든 붙일 수 있는 관찰(프롬프트에 보이는 것), 최근 것부터
+        self.unattached = sorted((n for i, n in self.obs.items() if len(self.used.get(i, ())) < len(KINDS)),
                                  key=lambda n: (str(n.meta.get("created", "")), n.id), reverse=True)
-        self.pool = {n.id for n in self.unattached}  # 새 근거·반증으로 붙일 수 있는 관찰
+
+    def available(self, obs_id: str, kinds: Tuple[str, ...]) -> bool:
+        return obs_id in self.obs and not (self.used.get(obs_id, set()) & set(kinds))
 
     def score(self, ids: List[str]):
         return observation_score([self.notes[o].meta for o in ids if o in self.notes], self.real)
@@ -86,7 +100,12 @@ def _obs_line(v: _View, n: Note, new_since: Optional[str]) -> str:
     new = new_since is None or str(m.get("modified", "")) > new_since  # 같은 날 것은 그날 정리(추출 뒤)가 이미 봤다
     return (f"- {n.id} | {m.get('created', '?')} | {_one(m.get('kind')) or '?'} | weight {observation_points({'weight': m.get('weight')})}"
             f" | {'직접 말함' if m.get('explicit') is True else '-'} | 세션 {len(note_sessions(m, v.real))}"
-            f"{' | 새' if new else ''} | {n.path.stem} — {_one(m.get('summary'))}")
+            f"{' | 새' if new else ''}{_used(v, n.id)} | {n.path.stem} — {_one(m.get('summary'))}")
+
+
+def _used(v: _View, obs_id: str) -> str:
+    kinds = [k for k in KINDS if k in v.used.get(obs_id, ())]
+    return f" | 이미 근거: {'·'.join(kinds)}" if kinds else ""
 
 
 def _pattern_line(v: _View, p: Note) -> str:
@@ -133,18 +152,20 @@ def _excluded_patterns(v: _View, exclusions: List[dict]) -> List[tuple]:
     return out
 
 
-def _take(v: _View, plan: Plan, ids: object, errors: List[str], where: str, own: Set[str]) -> List[str]:
-    """판단이 붙이려는 관찰 중 붙일 수 있는 것. 관찰 하나는 많아야 패턴 하나의 근거·반증이다 (리뷰 1 #6, 관찰의
-    supports가 패턴 하나를 가리키는 설계와 같음). 그래서 풀은 근거로 아직 쓰이지 않은 관찰이고, 이 계획이 이미
-    다른 판단에 쓴 관찰(plan.claimed)은 뺀다. own(이 패턴에 이미 있는 것)은 바뀌는 것이 없으므로 조용히 건너뛴다."""
+def _take(v: _View, plan: Plan, ids: object, errors: List[str], where: str, own: Set[str],
+          kinds: Tuple[str, ...]) -> List[str]:
+    """판단이 붙이려는 관찰 중 붙일 수 있는 것. 관찰 하나는 같은 종류 안에서 패턴 하나의 근거·반증만 된다
+    (리뷰 1 #6, 사용자 결정 2026-12-09: 종류가 다르면 여러 패턴의 근거가 될 수 있다). 그래서 kinds의 패턴에 이미
+    쓰인 관찰과, 이 계획이 kinds로 이미 쓴 관찰(plan.free(o, kind))은 뺀다. own(이 패턴에 이미 있는 것)은
+    바뀌는 것이 없으므로 조용히 건너뛴다."""
     out: List[str] = []
     for o in id_list(ids):
         if o in own or o in out:
             continue
         if o not in v.obs:
             errors.append(f"{where}: 없는 관찰 id ({o})")
-        elif o not in v.pool or not plan.free(o):
-            errors.append(f"{where}: 이미 다른 패턴의 근거인 관찰 ({o})")
+        elif not v.available(o, kinds) or not all(plan.free(o, k) for k in kinds):
+            errors.append(f"{where}: 이미 같은 종류({'·'.join(kinds)}) 패턴의 근거인 관찰 ({o})")
         else:
             out.append(o)
     return out
@@ -153,7 +174,11 @@ def _take(v: _View, plan: Plan, ids: object, errors: List[str], where: str, own:
 def check_new(v: _View, plan: Plan, item: dict, excluded: List[tuple], errors: List[str]) -> Optional[dict]:
     title = _one(item.get("title"))
     where = f"새 패턴 '{title}'"
-    evidence = _take(v, plan, item.get("evidence"), errors, where, set())
+    kind = _one(item.get("kind"))
+    if kind not in KINDS:
+        errors.append(f"{where}: 모르는 패턴 종류 ({kind or '없음'})")
+        return None
+    evidence = _take(v, plan, item.get("evidence"), errors, where, set(), (kind,))
     s = v.score(evidence)
     if s.score < PATTERN_SCORE or len(s.sessions) < PATTERN_SESSIONS:
         errors.append(f"{where}: 문턱 미달 {s.score}점·{len(s.sessions)}세션")
@@ -163,7 +188,7 @@ def check_new(v: _View, plan: Plan, item: dict, excluded: List[tuple], errors: L
                                            for o in evidence):
             errors.append(f"{where}: 사용자가 뺀 패턴과 근거가 겹치고 그 뒤 새 관찰이 없음")
             return None
-    meta = {"kind": _one(item.get("kind")) or "작업 방식", "evidence": evidence, "confidence": s.score}
+    meta = {"kind": kind, "evidence": evidence, "confidence": s.score}
     for key in ("tags", "keywords"):
         if id_list(item.get(key)):
             meta[key] = id_list(item.get(key))
@@ -180,8 +205,9 @@ def check_update(v: _View, plan: Plan, item: dict, errors: List[str]) -> Optiona
     where = f"패턴 '{p.path.stem}'"
     old_ev, old_counter = id_list(p.meta.get("evidence")), id_list(p.meta.get("counter_evidence"))
     own = set(old_ev) | set(old_counter)
-    add_ev = _take(v, plan, item.get("add_evidence"), errors, where, own)
-    add_counter = _take(v, plan, item.get("add_counter"), errors, where, own | set(add_ev))
+    kinds = pattern_kinds(p.meta)
+    add_ev = _take(v, plan, item.get("add_evidence"), errors, where, own, kinds)
+    add_counter = _take(v, plan, item.get("add_counter"), errors, where, own | set(add_ev), kinds)
     evidence, counter = _union(old_ev, add_ev), _union(old_counter, add_counter)
     meta: dict = {}
     if evidence != old_ev:
@@ -200,9 +226,10 @@ def check_update(v: _View, plan: Plan, item: dict, errors: List[str]) -> Optiona
     return {"op": "update", "id": pid, "meta": meta, "body": body, "reason": _one(item.get("reason"))}
 
 
-def _claim_obs(plan: Plan, ids: List[str]) -> None:
+def _claim_obs(plan: Plan, ids: List[str], kinds: Tuple[str, ...]) -> None:
     for o in ids:
-        plan.claim(o, "evidence")
+        for k in kinds:
+            plan.claim(o, "evidence", kind=k)
 
 
 def _counter_questions(v: _View, plan: Plan, after: Dict[str, List[str]]) -> int:
@@ -263,7 +290,7 @@ def update_patterns(ctx: RunContext) -> StepResult:
                     plan.errors.append(f"새 패턴 '{op['title']}': {e}")
                     continue
                 plan.add_create(op, op["reason"])
-                _claim_obs(plan, op["meta"]["evidence"])
+                _claim_obs(plan, op["meta"]["evidence"], (op["meta"]["kind"],))
         for item in data["updates"]:
             if not isinstance(item, dict):
                 continue
@@ -281,7 +308,8 @@ def update_patterns(ctx: RunContext) -> StepResult:
                 plan.errors.append(f"패턴 고침 {pid}: {e}")
                 continue
             plan.add_update(op, op["reason"])
-            _claim_obs(plan, op["meta"].get("evidence", []) + op["meta"].get("counter_evidence", []))
+            _claim_obs(plan, op["meta"].get("evidence", []) + op["meta"].get("counter_evidence", []),
+                       pattern_kinds(v.patterns[pid].meta))
             if "counter_evidence" in op["meta"]:
                 after[pid] = op["meta"]["counter_evidence"]
             if pid in v.decisions["revise"] and op["body"] is not None:

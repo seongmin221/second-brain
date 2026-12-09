@@ -200,8 +200,8 @@ def test_full_question_never_picks_note_promoted_in_same_plan(tmp_path, monkeypa
 BODY = "## 패턴\n- a\n## Claude가 적용할 때\n- b\n## 예외\n- 아직 없음\n"
 
 
-def _new(title, ev):
-    return {"title": title, "summary": "s", "kind": "작업 방식", "body": BODY, "evidence": ev, "reason": "r"}
+def _new(title, ev, kind="작업 방식"):
+    return {"title": title, "summary": "s", "kind": kind, "body": BODY, "evidence": ev, "reason": "r"}
 
 
 @pytest.fixture
@@ -245,6 +245,53 @@ def test_update_cannot_take_evidence_of_new_pattern(five_obs):
     r = PT.update_patterns(make_ctx(cfg, llm))
     assert _patterns(cfg)["있는 패턴"]["evidence"] == [o[4]] and "counter_evidence" not in _patterns(cfg)["있는 패턴"]
     assert r.counts["rejected"] >= 2
+
+
+# 관찰 하나는 같은 종류 안에서만 패턴 하나의 근거 (사용자 결정 2026-12-09). 종류를 모르는 옛 패턴은 모든 종류를 차지한다.
+# (기존 패턴 종류, 새 패턴 종류, 새 패턴이 그 관찰을 근거로 가질 수 있나)
+@pytest.mark.parametrize("old_kind,new_kind,allowed", [
+    ("작업 방식", "작업 방식", False),
+    ("작업 방식", "성향", True),
+    ("성향", "의사결정 방식", True),
+    (None, "성향", False),          # 종류 없는 옛 패턴
+    ("옛 분류", "성향", False),      # 모르는 종류의 옛 패턴
+])
+def test_existing_pattern_kind_decides_evidence_sharing(five_obs, old_kind, new_kind, allowed):
+    import sb.curate.patterns as PT
+    cfg, o = five_obs
+    extra = {"kind": old_kind} if old_kind else {}
+    put(cfg, "base", "있는 패턴", "pattern", evidence=[o[0]], body=BODY, **extra)
+    llm = FakeLlm(lambda p, s: {"new": [_new("새 패턴", o[:4], new_kind)], "updates": []})
+    PT.update_patterns(make_ctx(cfg, llm))
+    assert (o[0] in _patterns(cfg)["새 패턴"]["evidence"]) == allowed
+
+
+@pytest.mark.parametrize("kind_a,kind_b,both", [("작업 방식", "작업 방식", False), ("작업 방식", "의사결정 방식", True)])
+def test_new_patterns_in_same_response_share_evidence_only_across_kinds(five_obs, kind_a, kind_b, both):
+    import sb.curate.patterns as PT
+    cfg, o = five_obs
+    llm = FakeLlm(lambda p, s: {"new": [_new("첫째", o[:3], kind_a), _new("둘째", o[:3], kind_b)], "updates": []})
+    PT.update_patterns(make_ctx(cfg, llm))
+    assert sorted(_patterns(cfg)) == (["둘째", "첫째"] if both else ["첫째"])
+
+
+@pytest.mark.parametrize("new_kind,allowed", [("작업 방식", False), ("성향", True)])
+def test_update_and_new_pattern_share_evidence_only_across_kinds(five_obs, new_kind, allowed):
+    import sb.curate.patterns as PT
+    cfg, o = five_obs
+    pid = put(cfg, "base", "있는 패턴", "pattern", kind="작업 방식", evidence=[o[4]], body=BODY)
+    llm = FakeLlm(lambda p, s: {"new": [_new("새 패턴", o[:3], new_kind)], "updates": [
+        {"id": pid, "add_evidence": [o[0]], "add_counter": [], "summary": None, "body": None, "reason": "r"}]})
+    PT.update_patterns(make_ctx(cfg, llm))
+    assert (o[0] in _patterns(cfg)["있는 패턴"]["evidence"]) == allowed
+
+
+def test_unknown_kind_for_new_pattern_is_rejected(five_obs):
+    import sb.curate.patterns as PT
+    cfg, o = five_obs
+    llm = FakeLlm(lambda p, s: {"new": [_new("새 패턴", o[:3], "기타")], "updates": []})
+    r = PT.update_patterns(make_ctx(cfg, llm))
+    assert _patterns(cfg) == {} and r.counts["rejected"] == 1
 
 
 # ---- #5: 보호된 노트는 어느 자동 경로도 보관하거나 내리지 않는다 ----
