@@ -76,7 +76,10 @@ def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: floa
             for f in (proc.stdin, proc.stdout, proc.stderr):
                 if f is not None:
                     f.close()
-            proc.wait()
+            try:  # 권한 확인 창에 걸린 claude는 SIGKILL도 창이 닫힐 때까지 듣지 않는다. 기다리지 않고 넘어간다
+                proc.wait(timeout=KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass
         raise
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
