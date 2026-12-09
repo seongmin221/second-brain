@@ -17,6 +17,7 @@ from typing import Callable, Optional
 from sb import drive
 from sb.config import SB_HOME, Config
 from sb.fsio import atomic_write_text
+from sb.lock import LockBusy, local_lock
 from sb.session_start import call_within
 from sb.state import local_get, local_set
 
@@ -80,12 +81,38 @@ def plist_path(home: Path, label: str) -> Path:
     return Path(home) / "Library" / "LaunchAgents" / f"{label}.plist"
 
 
+def _purpose_of(label: str) -> str:
+    """`dev.second-brain.<purpose>.<kind>` → purpose."""
+    return label[len(LABEL_PREFIX) + 1:].rsplit(".", 1)[0]
+
+
+def _busy_line(label: str, action: str) -> str:
+    return (f"경고: 같은 기기의 루틴·봇이 저장소를 바꾸는 중이라 {label}의 {action}을(를) 미룸."
+            " 끝난 뒤 sb install을 다시 실행하세요")
+
+
+def _stop_job(label: str, home: Path, work: Callable[[], None]) -> bool:
+    """job을 멈추는 명령(bootout, kickstart -k)은 모두 이 안에서 보낸다 (리뷰 4-5).
+    같은 기기 flock(루틴·봇이 저장소를 바꾸는 동안 쥠)을 잡은 동안에만 work를 한다. 그래서 저장소를 바꾸는 중인
+    루틴·봇을 죽이지 않는다. 못 잡으면 work를 하지 않고 False. work는 그 뒤의 bootstrap까지 flock 안에서 한다."""
+    try:
+        guard = local_lock(_purpose_of(label), Path(home) / ".second-brain")
+    except LockBusy:
+        return False
+    try:
+        work()
+    finally:
+        guard.close()
+    return True
+
+
 def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
                   sleep: Callable[[float], None] = time.sleep, restart: bool = False) -> str:
-    """plist를 쓰고 다시 올린다(bootout → bootstrap). bootstrap 실패는 예외가 아니라 "경고: …" 줄이다.
-    plist 내용이 같고 이미 올라가 있으면 아무것도 하지 않는다. 같은데 내려가 있으면 bootstrap만 한다.
-    설치·갱신이 도는 중인 루틴을 죽이지 않게 한다 (리뷰 2-9).
-    restart(봇처럼 오래 도는 agent)면 plist가 같아도 `kickstart -k`로 다시 띄워 새 코드를 쓰게 한다 (리뷰 3-1)."""
+    """plist를 쓰고 올린다. bootstrap 실패는 예외가 아니라 "경고: …" 줄이다.
+    - plist가 같고 올라가 있으면 아무것도 하지 않는다. restart(봇)면 `kickstart -k`로 새 코드로 다시 띄운다 (리뷰 3-1).
+    - plist가 같은데 내려가 있으면 bootstrap만 한다(멈출 job이 없음).
+    - plist가 다르면 bootout → bootstrap. job을 멈추는 명령은 모두 _stop_job을 거친다: 같은 기기의 루틴·봇이
+      저장소를 바꾸는 중이면 아무것도 바꾸지 않고(plist 파일도) 경고 줄을 돌려준다 (리뷰 2-9, 4-5)."""
     run = run or RUN
     label = plist["Label"]
     path = plist_path(home, label)
@@ -96,26 +123,44 @@ def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
         same = False
     (Path(home) / ".second-brain" / "logs").mkdir(parents=True, exist_ok=True)
     (Path(home) / ".second-brain" / "run").mkdir(parents=True, exist_ok=True)
+    result: dict = {}
+
+    def bootstrap() -> None:
+        last = None
+        for i in range(BOOTSTRAP_TRIES):  # 방금 bootout한 job은 잠시 "Input/output error"(5)로 실패할 수 있다
+            last = run(["launchctl", "bootstrap", _domain(), str(path)], capture_output=True, text=True)
+            if last.returncode == 0:
+                result["line"] = f"LaunchAgent 등록: {label} ({path})"
+                return
+            if i + 1 < BOOTSTRAP_TRIES:
+                sleep(0.5)
+        err = ((last.stderr or "") if last is not None else "").strip()
+        result["line"] = (f"경고: LaunchAgent를 올리지 못함 ({label}, 종료 코드 "
+                          f"{last.returncode if last else '?'}): {err}")
+
     if same:
-        if is_loaded(label, run=run):
-            if not restart:
-                return f"LaunchAgent 그대로: {label}"
+        if not is_loaded(label, run=run):
+            bootstrap()
+            return result["line"]
+        if not restart:
+            return f"LaunchAgent 그대로: {label}"
+
+        def relaunch() -> None:
             r = run(["launchctl", "kickstart", "-k", f"{_domain()}/{label}"], capture_output=True, text=True)
-            if r.returncode != 0:
-                return f"경고: LaunchAgent를 다시 띄우지 못함 ({label}, 종료 코드 {r.returncode}): {(r.stderr or '').strip()}"
-            return f"LaunchAgent 다시 띄움: {label}"
-    else:
+            result["line"] = (f"LaunchAgent 다시 띄움: {label}" if r.returncode == 0 else
+                              f"경고: LaunchAgent를 다시 띄우지 못함 ({label}, 종료 코드 {r.returncode}):"
+                              f" {(r.stderr or '').strip()}")
+        if not _stop_job(label, home, relaunch):
+            return _busy_line(label, "다시 띄우기")
+        return result["line"]
+
+    def replace() -> None:
         atomic_write_text(path, text)
         run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
-    last = None
-    for i in range(BOOTSTRAP_TRIES):  # 방금 bootout한 job은 잠시 "Input/output error"(5)로 실패할 수 있다
-        last = run(["launchctl", "bootstrap", _domain(), str(path)], capture_output=True, text=True)
-        if last.returncode == 0:
-            return f"LaunchAgent 등록: {label} ({path})"
-        if i + 1 < BOOTSTRAP_TRIES:
-            sleep(0.5)
-    err = ((last.stderr or "") if last is not None else "").strip()
-    return f"경고: LaunchAgent를 올리지 못함 ({label}, 종료 코드 {last.returncode if last else '?'}): {err}"
+        bootstrap()
+    if not _stop_job(label, home, replace):
+        return _busy_line(label, "갱신")
+    return result["line"]
 
 
 def remove_agent(label: str, home: Path, run: Optional[Callable] = None) -> Optional[str]:
@@ -123,8 +168,12 @@ def remove_agent(label: str, home: Path, run: Optional[Callable] = None) -> Opti
     path = plist_path(home, label)
     if not path.exists():
         return None
-    run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
-    path.unlink()
+
+    def remove() -> None:
+        run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
+        path.unlink()
+    if not _stop_job(label, home, remove):
+        return _busy_line(label, "지우기")
     return f"LaunchAgent 지움: {label}"
 
 

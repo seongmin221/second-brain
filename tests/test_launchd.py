@@ -10,8 +10,8 @@ import pytest
 from conftest import LaunchctlRecorder
 from sb import launchd
 from sb.config import Config
-from sb.launchd import (bot_plist, install_agent, is_loaded, kick_if_due, remove_agent, routine_label,
-                        routine_plist)
+from sb.launchd import (bot_label, bot_plist, install_agent, is_loaded, kick_if_due, plist_path, remove_agent,
+                        routine_label, routine_plist)
 from sb.state import local_get, local_set
 
 KST = timezone(timedelta(hours=9))
@@ -191,3 +191,72 @@ def test_kick_skipped_when_failed_or_old_version_today(kenv):
     assert kick_if_due(cfg, NOW, home, popen=rec) is False and rec.calls == []
     local_set(cfg, "old-version", "2026-12-07 0.0.1", home)  # 그 뒤 sb를 갱신했으면 깨운다
     assert kick_if_due(cfg, NOW, home, popen=rec) is True
+
+
+# ---- 리뷰 4-5 불변식: job을 멈추는 명령(bootout, kickstart -k)은 같은 기기 flock을 쥔 동안에만 나간다 ----
+
+from sb.lock import LockBusy, local_lock  # noqa: E402
+
+_KILLS = (("bootout",), ("kickstart", "-k"))
+
+
+class GuardChecker(LaunchctlRecorder):
+    """멈추는 명령이 올 때마다 flock이 쥐어져 있는지(우리가 못 잡는지) 본다."""
+
+    def __init__(self, home, returncode=0, loaded=True):
+        super().__init__(returncode)
+        self.home = home
+        self.loaded = loaded
+        self.kills = 0
+
+    def __call__(self, argv, **kw):
+        r = super().__call__(argv, **kw)
+        if any(tuple(argv[1:1 + len(k)]) == k for k in _KILLS):
+            self.kills += 1
+            with pytest.raises(LockBusy):
+                local_lock("personal", self.home / ".second-brain").close()
+        if argv[1] == "print" and not self.loaded:
+            r.returncode = 113
+        return r
+
+
+def _scenarios(home):
+    changed = routine_plist(home, "personal")
+    changed["EnvironmentVariables"]["LANG"] = "C"
+    return {
+        "routine-new": lambda run: install_agent(routine_plist(home, "personal"), home, run=run),
+        "routine-changed": lambda run: install_agent(changed, home, run=run),
+        "bot-restart": lambda run: install_agent(bot_plist(home, "personal"), home, run=run, restart=True),
+        "bot-remove": lambda run: remove_agent(bot_label("personal"), home, run=run),
+    }
+
+
+@pytest.mark.parametrize("name", ["routine-new", "routine-changed", "bot-restart", "bot-remove"])
+def test_every_stop_is_guarded(tmp_path, name):
+    install_agent(routine_plist(tmp_path, "personal"), tmp_path, run=LaunchctlRecorder())
+    install_agent(bot_plist(tmp_path, "personal"), tmp_path, run=LaunchctlRecorder())
+    if name == "routine-new":
+        plist_path(tmp_path, routine_label("personal")).unlink()
+    checker = GuardChecker(tmp_path)
+    _scenarios(tmp_path)[name](checker)
+    assert checker.kills >= 1
+
+
+@pytest.mark.parametrize("name", ["routine-new", "routine-changed", "bot-restart", "bot-remove"])
+def test_no_stop_while_routine_changes_storage(tmp_path, name):
+    """루틴·봇이 flock을 쥔 동안에는 멈추는 명령을 보내지 않고, plist 파일도 그대로 두며, 경고 줄을 돌려준다."""
+    install_agent(routine_plist(tmp_path, "personal"), tmp_path, run=LaunchctlRecorder())
+    install_agent(bot_plist(tmp_path, "personal"), tmp_path, run=LaunchctlRecorder())
+    if name == "routine-new":
+        plist_path(tmp_path, routine_label("personal")).unlink()
+    agents = tmp_path / "Library" / "LaunchAgents"
+    before = {p.name: p.read_bytes() for p in agents.iterdir()}
+    held = local_lock("personal", tmp_path / ".second-brain")  # 도는 루틴
+    try:
+        rec = LaunchctlRecorder()
+        line = _scenarios(tmp_path)[name](rec)
+    finally:
+        held.close()
+    assert not any(tuple(c[1:1 + len(k)]) == k for c in rec.calls for k in _KILLS)
+    assert line.startswith("경고:") and "sb install을 다시" in line
+    assert {p.name: p.read_bytes() for p in agents.iterdir()} == before

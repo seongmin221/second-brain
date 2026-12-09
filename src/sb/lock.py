@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 
 from sb.config import SB_HOME, Config
-from sb.state import StateError, local_dir, read_json, state_dir, write_json
+from sb.state import StateError, read_json, state_dir, write_json
 
 ROUTINE_TTL = 1800
 BOT_TTL = 300
@@ -82,15 +82,18 @@ class _LocalLock:
                 self._fd = None
 
 
-def _local_lock(cfg: Config, sb_home: Path) -> _LocalLock:
-    path = local_dir(cfg, sb_home) / "lock.flock"
+def local_lock(purpose: str, sb_home: Optional[Path] = None) -> _LocalLock:
+    """같은 기기 안의 배타(용도별 하나). 루틴·봇은 저장소를 바꾸는 동안, 설치기는 job을 멈추는 동안 쥔다.
+    못 잡으면 LockBusy. 쥔 쪽은 close()로 푼다."""
+    sb_home = Path(sb_home) if sb_home is not None else SB_HOME
+    path = Path(sb_home) / "state" / purpose / "lock.flock"
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         os.close(fd)
-        raise LockBusy({"holder": "같은 기기의 다른 프로세스", "device": cfg.device, "expires_at": "-"})
+        raise LockBusy({"holder": "같은 기기의 다른 프로세스", "device": "이 기기", "expires_at": "-"})
     return _LocalLock(fd)
 
 
@@ -133,7 +136,7 @@ class Lock:
 def acquire(cfg: Config, holder: str, ttl: int, now: datetime, pid: Optional[int] = None,
             sleep: Callable[[float], None] = time.sleep, sb_home: Optional[Path] = None) -> Lock:
     """같은 기기 flock을 먼저 잡고(못 잡으면 LockBusy), 그다음 클라우드 lock을 본다."""
-    local = _local_lock(cfg, Path(sb_home) if sb_home is not None else SB_HOME)
+    local = local_lock(cfg.purpose, sb_home)
     try:
         path = lock_path(cfg)
         current = _read(path)
