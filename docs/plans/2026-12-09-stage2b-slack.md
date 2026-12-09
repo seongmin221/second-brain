@@ -23,7 +23,7 @@
 - **공통 파일은 고치지 않는다.** 바꿔야 하는 것은 아래 "공통 파일 변경 요청"에 모았고, 승인된 것만 고친다.
 - 숫자 시작값(운영하며 조정, D9):
   - 봇 점검 주기 `CHECK_INTERVAL = 300`초 (Stop hook 깨우기 간격과 같음)
-  - 봇 접근 창 `ACCESS_WINDOW = 2시간` (열린 질문 2)
+  - 봇 접근 창 `ACCESS_WINDOW = 2시간` (결정 Q2)
   - `catch_up`이 다시 읽는 보고 `CATCH_UP_DAYS = 14`일
   - 제외 해석 LLM: `sonnet`, `max_turns=3`, `timeout=180`초
   - HTTP 한 번 30초. 429는 `Retry-After`가 30초 이하일 때 한 번만 다시 보낸다.
@@ -42,8 +42,8 @@
 
 | 파일 | 바꿀 것 | 왜 | 대안 |
 | --- | --- | --- | --- |
-| `src/sb/cli.py` `_bot` | `run`만 받던 것을 `run`·`doctor`로 넓히고 `bot.main(args)`에 하위 명령째 넘긴다(3줄) | 사용자가 Slack을 준비한 뒤 토큰·scope·채널·접근 상태를 한 번에 확인하는 `sb bot doctor`가 필요하다 | 고치지 않고 `sb bot run --doctor`로 둔다(어색하지만 공통 파일 무변경) |
-| `src/sb/__init__.py` | `__version__` minor 올림 | 새 state 형식(`state/slack/`, `state/excluded.jsonl`)을 더한다 | 2a·2b·2c 통합 때 매니저가 한 번 올린다(추천, 열린 질문 5) |
+| `src/sb/cli.py` `_bot` (**승인**) | `run`만 받던 것을 `run`·`doctor`로 넓히고 `bot.main(args)`에 하위 명령째 넘긴다(3줄) | 사용자가 Slack을 준비한 뒤 토큰·scope·채널·접근 상태를 한 번에 확인하는 `sb bot doctor`가 필요하다 | 고치지 않고 `sb bot run --doctor`로 둔다(어색하지만 공통 파일 무변경) |
+| `src/sb/__init__.py` | `__version__` minor 올림 | 새 state 형식(`state/slack/`, `state/excluded.jsonl`)을 더한다 | **결정: 2b 브랜치에서 올리지 않는다.** 매니저가 병합 때 main에서 올린다 |
 
 고치지 않는 것:
 - `config.py`: messenger 모양 검사는 지금도 `type`만 본다. Slack 키(`user`, `channel`)는 `SlackMessenger`와 `sb bot doctor`가 검사한다.
@@ -101,7 +101,7 @@ security add-generic-password -U -a second-brain -s dev.second-brain.personal.sl
 ```
 
 - `user`(필수): 답장·버튼을 받아들일 Slack 사용자 ID. 보고를 받는 사람이다.
-- `channel`(선택): `null`이면 봇과 `user`의 DM을 `conversations.open`으로 열어 쓴다(추천, 열린 질문 1). 채널 ID(`C…`/`G…`)를 주면 그 채널에 보낸다.
+- `channel`(선택): `null`이면 봇과 `user`의 DM을 `conversations.open`으로 열어 쓴다(결정 Q1). 채널 ID(`C…`/`G…`)를 주면 그 채널에 보낸다.
 
 ---
 
@@ -386,7 +386,7 @@ def test_action_busy(env)                     # 남의 lock → 안내 글, 질�
 - 반영 직전의 "업로드 다시 확인"(D86)도 같은 "접근됨"을 쓴다. 반영 직전에 `check_access`를 한 번 더 불러 결과를 반영한 뒤 창을 본다.
 - WORKS가 로그아웃되면 probe가 올라가지 않아 길어야 `ACCESS_WINDOW` 뒤에 끊긴다. 그 사이 이 기기가 받은 답장은 반영되고, 쓴 파일은 다시 로그인한 뒤 올라간다(D86에서 확인한 동작). 충돌은 충돌 사본 점검이 잡는다.
 
-**연결했을 때 한 번 훑기.** 연결할 때마다 `catch_up`과 같은 훑기(`CATCH_UP_DAYS` 안 보고 스레드의 ✅ 없는 답장)를 봇 `Env`로 한다. 기기가 모두 잠든 사이 온 답장을 다음 날 루틴까지 미루지 않으려는 것이다(열린 질문 3).
+**연결했을 때 한 번 훑기.** 연결할 때마다 `catch_up`과 같은 훑기(`CATCH_UP_DAYS` 안 보고 스레드의 ✅ 없는 답장)를 봇 `Env`로 한다. 기기가 모두 잠든 사이 온 답장을 다음 날 루틴까지 미루지 않으려는 것이다(결정 Q3).
 
 **Socket Mode.**
 - `connect_socket(app_token, on_request)` 안에서만 `from slack_sdk.socket_mode import SocketModeClient`를 import한다. pydeps에 없으면 로그 한 줄 + 종료 코드 1(launchd가 30초 뒤 다시 띄움. 설치기를 다시 돌리면 고쳐짐).
@@ -405,7 +405,7 @@ def test_action_busy(env)                     # 남의 lock → 안내 글, 질�
   - `CHECK_INTERVAL = 300`, `ACCESS_WINDOW = 7200`, `CATCH_UP_DAYS = 14`
   - `reply_from_event(event: dict, channel: str, user: str) -> Optional[Reply]`
   - `class Bot`: `__init__(cfg, api, app_token, *, connect=connect_socket, access=drive.check_access, write_probe=drive.write_probe, llm=…, clock, sleep, sb_home)`, `tick() -> None`(점검 한 번), `accessible() -> bool`, `on_request(client, req)`, `sweep() -> int`, `run_forever()`
-  - `main(args: list[str]) -> int`: `args[0]`이 `run`이면 상주, `doctor`면 Task 7 (공통 파일 변경 승인 시). 승인되지 않으면 `run [--doctor]`.
+  - `main(args: list[str]) -> int`: `args[0]`이 `run`이면 상주, `doctor`면 Task 7.
 
 - [ ] **Step 1: 실패하는 테스트 작성** (가짜 소켓: `connect`/`disconnect`/`is_connected` 기록, 요청을 손으로 넣음)
 
@@ -449,7 +449,7 @@ def test_main_no_slack_sdk_exits_1(tmp_path, monkeypatch)  # import 실패 → 1
 5. `sb bot doctor`가 모두 `OK`인지 본다.
 6. 회사 워크스페이스는 관리자 승인이 필요할 수 있다.
 
-**Files:** Modify `src/sb/bot.py`, (승인 시) `src/sb/cli.py` / Create `docs/notes/slack-setup.md` / Test `tests/test_bot.py`
+**Files:** Modify `src/sb/bot.py`, `src/sb/cli.py` / Create `docs/notes/slack-setup.md` / Test `tests/test_bot.py`
 
 - [ ] **Step 1: 실패하는 테스트 작성**
 
@@ -457,7 +457,7 @@ def test_main_no_slack_sdk_exits_1(tmp_path, monkeypatch)  # import 실패 → 1
 def test_doctor_all_ok(fake)                  # 모든 줄 OK, 토큰 값이 어떤 줄에도 없음
 def test_doctor_missing_scope(fake)           # x-oauth-scopes에 reactions:write 없음 → FAIL 줄에 이름
 def test_doctor_no_token(tmp_path)            # app 토큰 없음 → FAIL, 서비스 이름
-def test_cli_bot_doctor(monkeypatch)          # (승인 시) sb bot doctor → bot.main(["doctor"])
+def test_cli_bot_doctor(monkeypatch)          # sb bot doctor → bot.main(["doctor"])
 def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON을 읽어 REQUIRED_SCOPES와 같음
 ```
 
@@ -469,7 +469,7 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 
 ---
 
-### Task 8: 실제 Slack 확인 (사용자 준비 뒤, 따로 승인)
+### Task 8: 실제 Slack 확인 (사용자 준비 뒤, 따로 승인 — 이 브랜치에서 하지 않음)
 
 코드 변경은 없다(고칠 것이 나오면 따로 커밋). 사용자의 Keychain·`config.json`·LaunchAgent·brain에 쓰는 단계라 **시작 전에 무엇을 어디에 쓰는지 보여 주고 승인을 받는다.** 사용자가 `docs/notes/slack-setup.md` 1–4를 끝낸 뒤 한다.
 
@@ -482,25 +482,19 @@ def test_manifest_matches_scopes()            # slack-setup.md의 manifest JSON�
 
 ---
 
-## 열린 질문 (매니저가 사용자에게)
+## 결정 (매니저 경유 사용자 결정, 2026-12-09)
 
-1. **보고를 받을 곳.**
-   - A) 봇 DM(추천): 설정에 사용자 ID만 넣으면 된다. 개인 공간이라 다른 사람이 답장할 일이 없고, scope가 `im:*`로 좁다. App Home의 Messages 탭을 켜야 답장할 수 있다(manifest에 넣음).
-   - B) 개인 채널: 채널 ID를 따로 구해야 하고 봇을 채널에 초대해야 한다. 나중에 다른 알림도 한곳에 모으고 싶을 때 낫다.
-   - 코드는 둘 다 받는다(`channel`이 `null`이면 DM). 질문은 manifest·안내 문서의 기본값을 무엇으로 할지다.
-2. **봇 접근 창과 점검 주기.** iCloud 업로드가 15분–1시간 걸려 `check_access`가 `ok`인 때가 띄엄띄엄이다. 봇은 "마지막 `ok` 뒤 2시간"까지 접근된다고 보고 연결을 유지한다(Task 6). 점검은 5분마다.
-   - A) 창 2시간, 점검 5분(추천): 보통 업로드 지연을 넘는 여유. 로그아웃된 기기가 길어야 2시간 답장을 받을 수 있지만, 그 사이 쓴 파일은 로그인 뒤 올라간다.
-   - B) 창 1시간: 로그아웃 기기가 받는 시간이 줄지만, 업로드가 1시간 가까이 걸리는 날 봇이 자주 끊겼다 붙는다.
-   - C) 창 `FRESH_FOR`(3시간)와 같게: 2-0의 "오래된 probe" 기준과 맞춘다.
-3. **봇이 연결할 때 밀린 답장도 처리할지.**
-   - A) 연결할 때마다 한 번 훑는다(추천): 모든 기기가 잠든 사이 온 답장이 기기가 깨어나면 곧 반영된다. `catch_up`과 같은 함수라 코드가 거의 늘지 않는다.
-   - B) 설계대로 루틴 3단계에서만: 그날 루틴이 이미 돌았으면 다음 날까지 기다린다.
-4. **"되돌려" 지원 범위.** 설계 "제외 처리"는 잘못 알아들었으면 "되돌려"라고 답한다고 했다.
-   - A) 번호 있는 되돌리기와, 번호 없는 "되돌려"는 같은 스레드에서 바로 앞에 반영한 답장의 제외를 되돌린다(추천, LLM에 스레드 기록을 줌).
-   - B) 번호 있는 되돌리기만.
-5. **제외 기록을 관찰 노트로도 쌓는 일과 버전 올림의 담당.**
-   - 설계 D76의 "제외 기록은 관찰 노트로도 쌓는다"는 2b가 노트를 만들지 않고, 2a 추출이 `state/excluded.jsonl`(`active_exclusions`)을 읽어 판단하게 넘긴다(추천). 2b가 직접 만들면 LLM 판단 없이 관찰 노트를 만들게 된다(D79·D80과 어긋남).
-   - `sb.__version__` minor 올림은 2a·2b·2c 통합 때 매니저가 한 번 한다(추천). 트랙마다 올리면 병합 때마다 충돌한다.
+계획 승인 때 열린 질문을 아래로 정했다.
+
+- **공통 파일 A (승인):** `cli.py` `_bot`이 `run`·`doctor`를 받아 `bot.main(args)`에 하위 명령째 넘긴다. Task 7에서 고친다.
+- **Q1 보고 받을 곳 → A 봇 DM이 기본.** `channel`이 `null`이면 `conversations.open`으로 DM을 연다. manifest·안내 문서의 기본값은 DM이고, 채널로 바꾸는 줄을 함께 적는다.
+- **Q2 봇 접근 창 → A.** `ACCESS_WINDOW = 2시간`, `CHECK_INTERVAL = 5분`.
+- **Q3 → A.** 봇이 연결할 때마다 `CATCH_UP_DAYS` 안 보고 스레드의 ✅ 없는 답장을 한 번 훑는다(Task 6).
+- **Q4 "되돌려" → A.** 번호가 있으면 그 번호를 되돌린다. 번호가 없으면 같은 스레드에서 바로 앞에 반영한 답장의 제외를 되돌린다(LLM에 스레드 기록을 줌, Task 3).
+- **Q5 → 추천대로.**
+  - 제외 기록을 관찰 노트로 쌓는 일은 2a Task 10이 맡는다. 2b는 노트를 만들지 않는다.
+  - `sb.__version__`은 트랙을 병합할 때마다 매니저가 main에서 올린다. 2b 브랜치에서는 올리지 않는다.
+- **범위:** 이 브랜치는 Task 1–7까지다. Task 8(실제 Slack 확인)은 하지 않는다.
 
 ## 2a·2c로 넘기는 계약
 
