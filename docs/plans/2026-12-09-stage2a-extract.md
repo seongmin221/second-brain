@@ -569,3 +569,19 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
 | 5 `extract/__init__.py:74` | 결과의 세션 수가 묶음마다 더해져 많게 나온다(표시만) | 넘김 |
 | 7 `extract/__init__.py:116` | `archive/` 아래를 내려받지 않고 읽는다(끊긴 뒤 복구 경로만) | 넘김 |
 | 8 `extract/prompt.py:186` | `exclusions()`가 `sb.exclude` 안의 ImportError도 삼킨다 | 2b 병합 때 매니저가 정리 |
+
+## 리뷰 2(수정분 5773547..8b850f3)에서 넘긴 것
+
+사용자 결정(2026-12-09): important가 2c 집계에서만 피해를 내므로 고치지 않고 병합했다. 아래는 2c 계획이 받는다(매니저 기록).
+
+| 지적 | 내용 | 넘기는 곳 |
+| --- | --- | --- |
+| important `extract/prompt.py:286` | 관찰의 `sessions`를 LLM 값 그대로 저장한다. 묶음에 없던 id(지어낸 id 등)도 들어간다 | 2c: 패턴 집계는 실제로 있는 세션(inbox·archive/inbox 파일)의 id만 센다 |
+| nit `extract/prompt.py:181` | `segment_project`는 OSError·ValueError만 잡는다(hook은 모든 예외). project 없는 옛 줄에서 다른 예외가 나면 추출이 매일 실패 | 2c 또는 다음 2a 손질 때 hook과 같은 안전 함수로 |
+| nit `extract/prompt.py:289` | 제외 묶음의 관찰(근거가 세션이 아님)에도 "sessions가 없음" 경고가 남는다(로그 소음) | 넘김 |
+| nit `extract/prompt.py:286` | 세션 하나짜리 묶음의 자동 채움을 다시 넣자는 제안 | 받지 않음. 리뷰 1에서 뺀 것을 되돌리는 지적이다. "스크립트는 추측하지 않는다"를 유지한다 |
+| nit `extract/prompt.py:243` | `build_prompt`가 자리표시를 차례로 바꿔, 제외 사유에 `{{sessions}}` 글자가 있으면 블록이 두 번 들어간다 | 넘김 |
+| nit `extract/prompt.py:154` | 구간 머리 필드(device·경로·sid·project)에는 조각 상한이 없다 | 넘김 |
+| nit `hooks.py:63` | `_project`가 모든 예외를 기록 없이 삼킨다 | 넘김 |
+| nit `extract/__init__.py:104` | 남은 제외 묶음이 보고의 "남은 일"에 세어지지 않는다 | 넘김 |
+| nit `hooks.py:235` | cwd가 글이 아니면 끄기 판정이 env 표지만으로 된다 | 넘김(env 표지가 1차 방어) |

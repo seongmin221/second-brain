@@ -9,6 +9,8 @@ from types import ModuleType
 
 import pytest
 
+import sb
+
 from sb import routine
 from sb.config import Config
 from sb.drive import Access
@@ -139,7 +141,7 @@ def test_stub_run_writes_last_run(env):
     r = env.run(steps=routine.STEPS)
     assert r.status == "ran"
     lr = read_last_run(env.cfg)
-    assert lr.status == "ok" and lr.device == "mac-mini-seongmin" and lr.sb_version == "0.2.0" and lr.date == TODAY
+    assert lr.status == "ok" and lr.device == "mac-mini-seongmin" and lr.sb_version == sb.__version__ and lr.date == TODAY
     assert lr.failed_step is None and lr.run_id == "20261207T100000-mac-mini-seongmin"
     assert local_get(env.cfg, "done", env.home) == TODAY and not env.lock_exists()
     assert not (env.brain / "reports" / f"{TODAY}.md").exists() and env.messages() == []
