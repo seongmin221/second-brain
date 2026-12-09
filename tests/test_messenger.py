@@ -106,3 +106,34 @@ def test_dispatch_calls_handler(tmp_path, monkeypatch):
     assert dispatch_answer(cfg, _q().qid, "yes", "U1", NOW) == "이미 처리됨"
     assert calls == [(_q().qid, "yes")]
     assert dispatch_answer(cfg, "demote-20990101-zzzz", "yes", "U1", NOW) == "없는 질문"
+
+
+def _handlers(monkeypatch, fn):
+    mod = type(sys)("fake_handlers2")
+    mod.h = fn
+    monkeypatch.setitem(sys.modules, "fake_handlers2", mod)
+    monkeypatch.setitem(m.ANSWER_HANDLERS, "demote", "fake_handlers2:h")
+
+
+def test_dispatch_handler_error_reopens(tmp_path, monkeypatch):
+    """리뷰 2-4: 처리기가 실패하면 질문을 open으로 되돌려 다시 답할 수 있다."""
+    cfg = _cfg(tmp_path)
+    save_question(cfg, _q(), "2026-12-07")
+
+    def boom(cfg_, q, value, now):
+        raise RuntimeError("처리 실패")
+    _handlers(monkeypatch, boom)
+    with pytest.raises(RuntimeError):
+        dispatch_answer(cfg, _q().qid, "yes", "U1", NOW)
+    assert [q.qid for q in open_questions(cfg)] == [_q().qid]
+    _handlers(monkeypatch, lambda cfg_, q, value, now: "됨")
+    assert dispatch_answer(cfg, _q().qid, "yes", "U1", NOW) == "됨"
+
+
+def test_dispatch_no_handler_keeps_open(tmp_path, monkeypatch):
+    cfg = _cfg(tmp_path)
+    save_question(cfg, _q(), "2026-12-07")
+    monkeypatch.delitem(m.ANSWER_HANDLERS, "demote")
+    with pytest.raises(MessengerError):
+        dispatch_answer(cfg, _q().qid, "yes", "U1", NOW)
+    assert [q.qid for q in open_questions(cfg)] == [_q().qid]

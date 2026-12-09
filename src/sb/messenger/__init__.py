@@ -4,6 +4,8 @@
 - null → NullMessenger: 보낼 글을 ~/.second-brain/logs/messenger.log에 적기만 한다.
 - {"type": "file", "dir": "~/.second-brain/outbox"} → FileMessenger (가짜 메신저, 2b 개발과 Slack 전 운영용)
 - {"type": "slack", …} → sb.messenger.slack.SlackMessenger(cfg) (2b가 만든다)
+  D89: SlackMessenger의 send_text·send_file·ask는 표준 라이브러리 urllib로 Web API를 부른다(루틴은 pydeps를 쓰지 않음).
+  slack_sdk는 봇(sb bot run)의 Socket Mode에만 쓴다.
 
 👀·✅ 반응과 스레드 다시 읽기는 Slack에만 있는 동작이라 여기에 두지 않는다(2b 안에 둔다).
 """
@@ -179,6 +181,17 @@ def mark_answered(cfg: Config, qid: str, value: str, by: str, now: datetime) -> 
     return True
 
 
+def reopen_question(cfg: Config, qid: str) -> None:
+    """answered를 open으로 되돌린다(처리기 실패). 답 기록은 지운다."""
+    path = _question_path(cfg, qid)
+    data = read_json(path)
+    if not data or data.get("status") != "answered":
+        return
+    data["status"] = "open"
+    data.pop("answer", None)
+    write_json(path, data)
+
+
 ANSWER_HANDLERS = {
     "demote": "sb.curate:on_demote_answer",
     "counter_evidence": "sb.curate:on_counter_evidence_answer",
@@ -198,9 +211,14 @@ def dispatch_answer(cfg: Config, qid: str, value: str, by: str, now: datetime) -
         return "없는 질문"
     if q.options and value not in [v for v, _ in q.options]:
         return f"모르는 답: {value}"
-    if not mark_answered(cfg, qid, value, by, now):
-        return "이미 처리됨"
-    target = ANSWER_HANDLERS.get(q.kind)
+    target = ANSWER_HANDLERS.get(q.kind)  # 처리기를 먼저 확인한다: 없으면 질문을 open으로 둔다 (리뷰 2-4)
     if target is None:
         raise MessengerError(f"처리기가 없는 질문 종류: {q.kind}")
-    return str(_resolve(target)(cfg, q, value, now))
+    handler = _resolve(target)
+    if not mark_answered(cfg, qid, value, by, now):  # 먼저 표시해 두 봇이 겹쳐 처리하지 않게 한다
+        return "이미 처리됨"
+    try:
+        return str(handler(cfg, q, value, now))
+    except BaseException:
+        reopen_question(cfg, qid)  # 처리기가 실패하면 다시 답할 수 있게 되돌린다
+        raise
