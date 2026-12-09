@@ -527,6 +527,7 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
   - `sb.extract.prompt.exclusions(cfg) -> List[dict]`: `sb.exclude`를 그때 import해 `active_exclusions(cfg)`를 부른다. `sb.exclude`가 없으면(2b 병합 전, `ImportError`) 빈 목록이다. `excluded.jsonl`을 대신 해석하지 않는다.
   - 테스트는 이 함수를 monkeypatch로 바꿔 예시가 프롬프트에 들어가는지 본다. 2b 병합 뒤에는 코드 변경 없이 이어진다.
   - 2b 병합 뒤 통합 테스트 하나(2b 계획서의 줄 형식으로 `excluded.jsonl`을 만들고 extract 프롬프트에 예시가 들어감)를 더한다. 병합 순서에 따라 나중 브랜치가 더한다.
+  - (2b에서 함, 2026-12-09) 2b가 병합되며 `exclusions(cfg)`의 `ImportError` 대체를 없애고 `sb.exclude.active_exclusions`를 바로 쓴다(2a 리뷰 1-8). 통합 테스트는 `tests/test_exclude.py::test_extract_prompt_reads_2b_exclusions`.
 - 프롬프트에 쓰는 키는 `stage`·`action`·`title`·`type`·`reason`뿐이다. 다른 키가 바뀌어도 2a는 영향이 없다.
 
 ## 2c에 넘기는 계약

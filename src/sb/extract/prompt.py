@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from sb.config import Config
+from sb.exclude import active_exclusions
 from sb.extract.sessions import Line, Session, archived_paths
 from sb.notes import OP_SCHEMA, NoteStore, OpError, UpdateOp, parse_op
 from sb.project import project_name
@@ -213,12 +214,8 @@ def _render_segment(seg: Segment, brain_root: Path) -> str:
 
 
 def exclusions(cfg: Config) -> List[dict]:
-    """사용자가 보고에서 뺀 항목(2b의 sb.exclude.active_exclusions). 2b가 없으면 빈 목록.
+    """사용자가 보고에서 뺀 항목(2b의 sb.exclude.active_exclusions).
     state/excluded.jsonl을 직접 해석하지 않는다 (2b 계약)."""
-    try:
-        from sb.exclude import active_exclusions  # type: ignore[import-not-found]
-    except ImportError:
-        return []
     return list(active_exclusions(cfg))
 
 

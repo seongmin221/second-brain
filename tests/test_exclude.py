@@ -316,3 +316,34 @@ def test_interpret_passes_limits(tmp_path):
     assert plan.unclear == "질문임"
     prompt, schema, kw = llm.calls[0]
     assert schema == INTERPRET_SCHEMA and kw == {"model": "sonnet", "max_turns": 3, "timeout": 180}
+
+
+def test_extract_prompt_reads_2b_exclusions(tmp_path):
+    """2a 계획서 "2b 의존": 2b가 쓴 excluded.jsonl 줄이 extract 프롬프트의 제외 예시와 새 제외에 들어간다.
+    되돌린 항목은 들어가지 않는다."""
+    from sb.extract import exclusion_key
+    from sb.extract import prompt as P
+    cfg = _cfg(tmp_path)
+    root = cfg.brain_root
+    (root / "state").mkdir(parents=True)
+    store = NoteStore(root, RUN, NOW)
+    store.scan()
+    report = Report(cfg, DATE, cfg.device, RUN)
+    report.add("extract", store.create(CreateOp("lesson", "빼는 노트", "s", "b\n", {}, "r")), "이유")
+    report.add("extract", store.create(CreateOp("pattern", "되돌린 노트", "s", "b\n", {}, "r")), "이유")
+    report.write()
+    store, report = fresh(cfg)
+    assert exclude_item(cfg, store, report, 1, "이미 아는 내용", reply_ts="2000.1", device="d", now=LATER).ok
+    assert exclude_item(cfg, store, report, 2, "틀림", reply_ts="2000.1", device="d", now=LATER).ok
+    assert undo_item(cfg, store, report, 2, reply_ts="2000.2", device="d", now=LATER).ok
+
+    examples = P.exclusions(cfg)
+    assert [x["title"] for x in examples] == ["빼는 노트"]
+    assert len({exclusion_key(x) for x in examples}) == 1  # 2a가 쓰는 키(date·n·at)가 있다
+    chunk = P.Chunk([])
+    chunk.new_exclusions = examples
+    text = P.build_prompt(chunk, cfg, DATE, examples)
+    line = "- [extract/create] 빼는 노트 (lesson): 이미 아는 내용"
+    assert text.count(line) == 2  # 제외 예시와 "새로 제외된 것"
+    assert "되돌린 노트" not in text
+
