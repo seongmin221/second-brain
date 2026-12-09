@@ -110,44 +110,47 @@ def test_ping(tmp_path, fake):
 
 # ---- D91 진단에서 찾음: launchd가 job을 지우면(SIGTERM) claude가 남았다 ----
 
-@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP", "SIGINT"])
-def test_stop_signal_kills_claude_group(tmp_path, sig):
-    """멈춤 신호(sb.stop)는 돌고 있는 claude 그룹을 바로 죽인다. 기다리던 run_group은 곧 돌아온다.
-    전에는 python만 죽고 새 그룹의 claude(여기서는 sh)가 남았다."""
+@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
+def test_exit_signal_kills_claude_group(tmp_path, sig):
+    """끝내는 신호에 python은 예전처럼 바로 끝나고, 새 그룹에서 띄운 claude(여기서는 sh)도 함께 죽는다."""
     import os
     import signal
     import subprocess
-    pidfile, done = tmp_path / "child.pid", tmp_path / "done"
+    pidfile = tmp_path / "child.pid"
     src = Path(__file__).resolve().parent.parent / "src"
     code = (
         "import os, sys\n"
         f"sys.path.insert(0, {str(src)!r})\n"
-        "from sb import llm, stop\n"
-        "stop.install()\n"
-        f"r = llm.run_group(['/bin/sh', '-c', 'echo $$ > {pidfile}; sleep 60'], input='', cwd='.',"
+        "from sb import llm\n"
+        "llm.kill_claude_on_exit_signals()\n"
+        f"llm.run_group(['/bin/sh', '-c', 'echo $$ > {pidfile}; sleep 60'], input='', cwd='.',"
         " env=dict(os.environ), timeout=100)\n"
-        f"open({str(done)!r}, 'w').write(str(r.returncode) + ' ' + str(stop.requested()))\n"
     )
     proc = subprocess.Popen([sys.executable, "-c", code])
     deadline = time.monotonic() + 10
     while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
         time.sleep(0.05)
     child = int(pidfile.read_text())
-    proc.send_signal(getattr(signal, sig))
-    assert proc.wait(timeout=10) == 0  # 예외 없이 정상 경로로 끝난다
-    assert done.read_text() == f"{-signal.SIGKILL} True"
-    try:
-        os.kill(child, 0)
-    except ProcessLookupError:
-        pass
+    signum = getattr(signal, sig)
+    proc.send_signal(signum)
+    assert proc.wait(timeout=10) == -signum  # 기본 동작으로 끝남 (finally·예외 없음)
+    for _ in range(100):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
     else:
         os.kill(child, signal.SIGKILL)
-        pytest.fail("멈춤 신호 뒤에도 claude 그룹이 남음")
+        pytest.fail("끝내는 신호 뒤에도 claude 그룹이 남음")
 
 
-def test_run_group_refuses_after_stop(tmp_path):
-    from sb import stop
-    stop.request()
-    with pytest.raises(LlmError, match="멈춤 신호"):
-        llm.run_group(["/bin/sh", "-c", f"touch {tmp_path / 'ran'}"], input="", cwd=".", env={}, timeout=5)
-    assert not (tmp_path / "ran").exists()
+def test_kill_running_skips_reaped(monkeypatch):
+    """거둔 프로세스의 pid는 재사용됐을 수 있으므로 죽이지 않는다."""
+    import os
+    from types import SimpleNamespace
+    killed = []
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(llm, "_RUNNING", {11: SimpleNamespace(returncode=0), 12: SimpleNamespace(returncode=None)})
+    llm.kill_running()
+    assert killed == [12]

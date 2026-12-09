@@ -105,8 +105,11 @@ function run(argv) {
 - 그래서 `doctor --launchd`는 시간 초과에 "권한 확인 창이 떠 있으면 허용하라"는 안내를 붙인다.
 
 **doctor가 남긴 claude.** `doctor --launchd`가 시간 초과로 job을 지우면(SIGTERM), python만 죽고 새 세션의 `claude -p`가 남았다. 지금은 다음과 같이 고쳤다.
-- `sb routine`·`sb bot`은 SIGTERM을 `SystemExit`으로 바꾼다.
-- `llm.run_group`은 기다림이 어떻게 끝나든 claude 그룹을 죽인다.
+- `sb routine`·`sb bot`은 SIGTERM·SIGHUP을 받으면 돌고 있는 claude 그룹을 죽이고, 기본 동작대로 바로 끝난다.
+- `llm.run_group`은 시간 초과나 예외(Ctrl-C 포함)로 기다림이 끝나도 claude 그룹을 죽인다.
+- 신호 때 lock까지 풀려고 예외(SystemExit)를 던지는 방식은 리뷰 두 번 만에 버렸다. lock을 잡거나 갱신하거나 푸는 도중에 끊기면 lock이 남거나 되살아났다.
+  - 루틴이 lock을 쥔 동안에는 같은 기기 flock 때문에 `sb install`이 루틴을 내리지 않는다. 그 사이의 SIGTERM은 로그아웃·종료뿐이다.
+  - 그때 남은 lock은 죽은 실행처럼 TTL 뒤에 넘겨받는다.
 
 **해석과 남은 것.**
 - macOS는 파일 접근 권한을 job의 첫 프로그램(responsible process) 기준으로 본다. 그 첫 프로그램이 Apple 서명 `python3`·`sh`이면 묻지도 않고 막는다. `sb-launcher`이면 iCloud Drive는 묻지 않고 허용했고, 데스크탑은 확인 창을 띄웠다. 첫 실험 때 데스크탑이 됐던 것은 그때 뜬 창이 허용됐기 때문으로 보인다.

@@ -238,14 +238,14 @@ def main(argv: List[str]) -> int:
         _exit_if_reads_pending(code)  # 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다
         return code
     if cmd == "routine":
-        from sb import stop
-        stop.install()  # launchd가 내리면 claude를 죽이고 단계 사이에서 멈춘다
+        from sb import llm
+        llm.kill_claude_on_exit_signals()  # launchd가 내리거나 지우면 claude도 함께 끝낸다
         code = _routine(args)
         _exit_if_reads_pending(code)  # 멈춘 마운트에 막힌 읽기 스레드를 기다리지 않는다
         return code
     if cmd == "bot":
-        from sb import stop
-        stop.install()  # 봇(2b)은 stop.requested()를 보고 연결을 닫고 끝낸다
+        from sb import llm
+        llm.kill_claude_on_exit_signals()
         return _bot(args)
     sys.stderr.write(USAGE)
     return 2

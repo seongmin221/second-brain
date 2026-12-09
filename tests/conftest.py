@@ -82,11 +82,3 @@ def _no_real_launchctl(tmp_path, monkeypatch):
     monkeypatch.setattr(sb.lock, "SB_HOME", tmp_path / "sbhome")  # 같은 기기 lock(flock) 파일
     return run, popen
 
-
-@pytest.fixture(autouse=True)
-def _reset_stop():
-    """멈춤 표시(sb.stop)는 프로세스 전역이므로 테스트마다 지운다."""
-    import sb.stop
-    sb.stop.reset()
-    yield
-    sb.stop.reset()
