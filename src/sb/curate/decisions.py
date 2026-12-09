@@ -42,13 +42,19 @@ def write_decisions(cfg: Config, data: dict, today: str) -> None:
 
 
 def apply_changes(cfg: Config, changes: List[list], today: str) -> None:
-    """루틴 계획이 남긴 decisions 변경. 지금은 고쳐 쓴 패턴의 revise 지우기뿐이다."""
+    """루틴 계획이 남긴 decisions 변경. 지금은 고쳐 쓴 패턴의 revise 지우기뿐이다:
+    ["revise_done", 패턴 id, 반영한 반증 관찰 id…] → revise에서 지우고 그 반증은 확인한 것(counter_ack)으로 둔다."""
     if not changes:
         return
     data = read_decisions(cfg)
     before = repr(data)
     for change in changes:
-        if len(change) == 2 and change[0] == "revise_done":
-            data["revise"].pop(str(change[1]), None)
+        if len(change) >= 2 and change[0] == "revise_done":
+            pattern = str(change[1])
+            data["revise"].pop(pattern, None)
+            ack = list(data["counter_ack"].get(pattern) or [])
+            ack += [str(o) for o in change[2:] if str(o) not in ack]
+            if ack:
+                data["counter_ack"][pattern] = ack
     if repr(data) != before:
         write_decisions(cfg, data, today)

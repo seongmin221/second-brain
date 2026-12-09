@@ -10,7 +10,8 @@ from sb.routine import RunContext, StepResult
 
 def update_patterns(ctx: RunContext) -> StepResult:
     """관찰 → 패턴 (D19, D60)."""
-    return StepResult("skipped", "아직 없음")
+    from sb.curate.patterns import update_patterns as run
+    return run(ctx)
 
 
 def usage_and_archive(ctx: RunContext) -> StepResult:

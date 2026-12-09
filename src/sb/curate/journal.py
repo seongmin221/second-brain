@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from sb.config import Config
 from sb.curate.decisions import apply_changes
@@ -36,6 +36,7 @@ class Journal:
     date: str
     done: List[str] = field(default_factory=list)
     pending: Optional[dict] = None
+    last: Dict[str, str] = field(default_factory=dict)  # 단계 → 마지막으로 끝낸 날 (패턴 갱신이 "새 관찰"을 가린다)
 
 
 def read_journal(cfg: Config, today: str) -> Journal:
@@ -45,11 +46,12 @@ def read_journal(cfg: Config, today: str) -> Journal:
         return Journal(today)
     done = [str(s) for s in data.get("done") or []] if data.get("date") == today else []
     pending = data.get("pending") if isinstance(data.get("pending"), dict) else None
-    return Journal(today, done, pending)
+    last = {str(k): str(v) for k, v in data.get("last").items()} if isinstance(data.get("last"), dict) else {}
+    return Journal(today, done, pending, last)
 
 
 def write_journal(cfg: Config, j: Journal) -> None:
-    write_json(journal_path(cfg), {"v": 1, "date": j.date, "done": j.done, "pending": j.pending})
+    write_json(journal_path(cfg), {"v": 1, "date": j.date, "done": j.done, "pending": j.pending, "last": j.last})
 
 
 class CurateAborted(ApplyAborted):
@@ -234,6 +236,8 @@ def commit(ctx: RunContext, journal: Journal, pending: dict) -> Committed:
     journal.pending = None
     if pending.get("date") == ctx.today and step not in journal.done:
         journal.done.append(step)
+    day = str(pending.get("date") or ctx.today)
+    journal.last[step] = max(journal.last.get(step, ""), day)
     write_journal(ctx.cfg, journal)  # pending 지우기와 오늘 끝남 표시는 한 번의 쓰기다
     for a, _ in done:
         ctx.log(f"정리 {step} {a.action}: {a.note_id} {a.path}")
