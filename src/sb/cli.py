@@ -142,7 +142,7 @@ def _routine(args: List[str]) -> int:
     if ns.cmd == "doctor":
         from sb import routine
         if ns.ping_only:
-            line = routine._ping_line(cfg)
+            line = routine._ping_only_line(cfg)
             if ns.out:
                 from sb.fsio import atomic_write_text
                 atomic_write_text(Path(ns.out), line + "\n")

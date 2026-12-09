@@ -621,24 +621,47 @@ def _ping_line(cfg: Config, ping=llm.ping) -> str:
         return _ok(False, f"claude -p: {e}")
 
 
+def _brain_read_line(cfg: Config) -> str:
+    """이 프로세스가 brain 파일을 읽는지. launchd 아래에서는 macOS TCC가 막을 수 있다 (D91)."""
+    path = cfg.brain_root / "important" / "index.md"
+    try:
+        finished, _ = call_within(lambda: path.read_bytes()[:64], IO_BUDGET, name="sb-doctor")
+    except OSError as e:
+        return _ok(False, f"brain 읽기: {type(e).__name__}: {e}")
+    return _ok(bool(finished), "brain 읽기" if finished else f"brain 읽기: {IO_BUDGET:g}초 안에 끝나지 않음")
+
+
+def _ping_only_line(cfg: Config, ping=llm.ping) -> str:
+    """launchd 아래 doctor(--ping-only)의 한 줄. brain을 못 읽으면 ping은 하지 않는다: 같은 까닭으로
+    claude -p도 막혀 시간 제한까지 멈춘다(routine-probe.md 6절)."""
+    read = _brain_read_line(cfg)
+    return read if not read.startswith("OK") else _ping_line(cfg, ping)
+
+
 LAUNCHD_WAIT = 180
 
 
 def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
-                  sleep=time.sleep, monotonic=time.monotonic) -> str:
-    """launchctl submit으로 `sb routine doctor --ping-only --out <파일>`을 launchd 아래에서 돌린다."""
+                  sleep=time.sleep, monotonic=time.monotonic, home: Optional[Path] = None) -> str:
+    """launchctl submit으로 sb-launcher를 거쳐 `sb routine doctor --ping-only --out <파일>`을 launchd 아래에서
+    돌린다. LaunchAgent와 같은 길이라, 루틴이 brain을 읽고 claude -p를 부를 수 있는지 그대로 본다 (D91)."""
+    from sb import launchd
+    home = Path(home) if home is not None else Path.home()
+    launcher = launchd.launcher_path(home)
+    if not os.access(str(launcher), os.X_OK):
+        return _ok(False, f"launchd: 실행 파일이 없음 ({launcher}). sb install을 다시 실행하세요")
     label = f"dev.second-brain.{cfg.purpose}.doctor"
     out = SB_HOME / "logs" / f"doctor-launchd-{os.getpid()}.txt"
     sb_bin = Path(__file__).resolve().parents[2] / "bin" / "sb"
-    home = str(Path.home())
     env_path = f"{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
     try:
         out.unlink()
     except FileNotFoundError:
         pass
-    argv = ["launchctl", "submit", "-l", label, "--", "/usr/bin/env", f"PATH={env_path}", "SB_DISABLE_HOOKS=1",
-            "/usr/bin/python3", str(sb_bin), "routine", "doctor",
-            "--ping-only", "--out", str(out)]
+    argv = ["launchctl", "submit", "-l", label, "--",
+            *launchd.launched(home, ["/usr/bin/env", f"PATH={env_path}", "SB_DISABLE_HOOKS=1",
+                                     launchd.PYTHON, str(sb_bin), "routine", "doctor",
+                                     "--ping-only", "--out", str(out)])]
     proc = run(argv, capture_output=True, text=True)
     if proc.returncode != 0:
         return _ok(False, f"launchd: launchctl submit 실패 ({proc.returncode}): {(proc.stderr or '').strip()}")
@@ -659,4 +682,8 @@ def _launchd_ping(cfg: Config, run=subprocess.run, wait: float = LAUNCHD_WAIT,
     except OSError:
         pass
     ok = text.startswith("OK")
-    return _ok(ok, "launchd " + text.split(" ", 1)[-1] if text else "launchd: 빈 결과")
+    line = _ok(ok, "launchd " + text.split(" ", 1)[-1] if text else "launchd: 빈 결과")
+    if text.startswith("FAIL brain 읽기"):
+        line += (f" — 시스템 설정 > 개인정보 보호 및 보안 > 전체 디스크 접근 권한에 {launcher}를 더한 뒤"
+                 " 다시 확인하세요")
+    return line

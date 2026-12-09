@@ -139,6 +139,21 @@ def _read_settings(path: Path) -> dict:
     return data
 
 
+def _install_agents(app: Path, cfg: Config, home: Path, messenger: object,
+                    launchctl_run: Optional[Callable]) -> List[str]:
+    """루틴 LaunchAgent를 올리고, 봇은 메신저가 slack일 때만 두고 아니면 있던 것을 내린다."""
+    from sb import launchd
+    done = [launchd.install_agent(launchd.routine_plist(home, cfg.purpose, app), home, run=launchctl_run)]
+    if isinstance(messenger, dict) and messenger.get("type") == "slack":
+        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose, app), home, run=launchctl_run,
+                                          restart=True))  # 봇은 새 코드로 다시 띄운다 (리뷰 3-1)
+    else:
+        removed = launchd.remove_agent(launchd.bot_label(cfg.purpose), home, run=launchctl_run)
+        if removed:
+            done.append(removed)
+    return done
+
+
 def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: bool = False,
             launchctl_run: Optional[Callable] = None) -> List[str]:
     sb_home = home / ".second-brain"
@@ -187,17 +202,16 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
         done.append(f"hook 등록: {settings_path}")
     else:
         done.append(f"hook 그대로: {settings_path}")
-    # 중앙 루틴 LaunchAgent (D86). 봇은 메신저가 slack일 때만 두고, 아니면 있던 것을 내린다.
+    # 중앙 루틴·봇 LaunchAgent (D86)는 sb-launcher를 거쳐 뜬다 (D91). 그것을 만들지 못하면(cc 없음 등)
+    # LaunchAgent를 바꾸지 않는다: python을 바로 띄우는 LaunchAgent는 brain을 읽지 못해 돌아도 소용없다.
     from sb import launchd
-    done.append(launchd.install_agent(launchd.routine_plist(home, cfg.purpose, app), home, run=launchctl_run))
-    messenger = new_conf.get("messenger")
-    if isinstance(messenger, dict) and messenger.get("type") == "slack":
-        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose, app), home, run=launchctl_run,
-                                          restart=True))  # 봇은 새 코드로 다시 띄운다 (리뷰 3-1)
+    launcher_ok, launcher_line = launchd.build_launcher(app, home)
+    done.append(launcher_line)
+    if launcher_ok:
+        done += _install_agents(app, cfg, home, new_conf.get("messenger"), launchctl_run)
     else:
-        removed = launchd.remove_agent(launchd.bot_label(cfg.purpose), home, run=launchctl_run)
-        if removed:
-            done.append(removed)
+        done.append("경고: launchd 실행 파일이 없어 LaunchAgent를 바꾸지 않음."
+                    " Xcode Command Line Tools(xcode-select --install)를 설치한 뒤 sb install을 다시 실행하세요")
     # 설정은 마지막에 쓴다: 중간에 OSError(권한 등)로 멈추면 config.json이 남지 않아 "설치됨"으로 보이지 않는다.
     if write_config:
         atomic_write_text(config_path, json.dumps(new_conf, ensure_ascii=False, indent=2) + "\n")

@@ -48,6 +48,27 @@ class LaunchctlRecorder:
         return SimpleNamespace(returncode=self.returncode, stdout="", stderr="")
 
 
+class FakeBuildTools:
+    """진짜 cc·codesign을 부르지 않는 대역. cc는 -o 파일을 실행 파일로 만든다. fail에 든 도구는 실패한다."""
+
+    def __init__(self, fail=()):
+        self.calls = []
+        self.fail = set(fail)
+
+    def __call__(self, argv, **kw):
+        import os
+        from types import SimpleNamespace
+        self.calls.append(list(argv))
+        if argv[0] in self.fail:
+            return SimpleNamespace(returncode=1, stdout="", stderr=f"{argv[0]} 실패")
+        if argv[0] == "cc":
+            out = argv[argv.index("-o") + 1]
+            with open(out, "w") as f:
+                f.write("#!/bin/sh\nexec \"$@\"\n")
+            os.chmod(out, 0o755)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
 @pytest.fixture(autouse=True)
 def _no_real_launchctl(tmp_path, monkeypatch):
     """hook·설치 테스트가 진짜 launchctl과 ~/.second-brain/state에 닿지 않게 한다."""
@@ -55,6 +76,7 @@ def _no_real_launchctl(tmp_path, monkeypatch):
     run, popen = LaunchctlRecorder(), LaunchctlRecorder()
     monkeypatch.setattr(sb.launchd, "RUN", run)
     monkeypatch.setattr(sb.launchd, "POPEN", popen)
+    monkeypatch.setattr(sb.launchd, "TOOL_RUN", FakeBuildTools())
     monkeypatch.setattr(sb.launchd, "SB_HOME", tmp_path / "sbhome")
     import sb.lock
     monkeypatch.setattr(sb.lock, "SB_HOME", tmp_path / "sbhome")  # 같은 기기 lock(flock) 파일

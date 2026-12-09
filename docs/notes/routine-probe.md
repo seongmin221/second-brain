@@ -32,6 +32,8 @@ brain: `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/second-brain`.
 
 임시 `probe.sh`와 작업은 지웠다.
 
+> **2026-12-09 정정 (6절):** 같은 기기에서 다시 해 보니 launchd가 `/bin/sh`나 `/usr/bin/python3`를 바로 띄우면 brain(iCloud Drive)과 데스크탑을 읽지 못하고(`Operation not permitted`), `claude -p`는 시작하다 멈췄다. 12-07에 왜 됐는지는 확인하지 못했다. 지금은 모든 launchd 실행이 `sb-launcher`를 거친다(D91).
+
 ## 3. Claude Code가 띄운 프로세스의 `launchctl kickstart` (Task 11)
 
 - `RunAtLoad` 없는 임시 plist(`/usr/bin/touch …/probe-kick`)를 `launchctl bootstrap gui/$(id -u)`로 올렸다. 파일이 생기지 않았다(자동 실행 없음).
@@ -72,6 +74,35 @@ function run(argv) {
 같은 플래그로 "`~/.second-brain/run/x.txt`에 hi를 Write로 써라"를 보냈다.
 - `x.txt`가 생기지 않았다. 응답은 `structured_output: {"done": false}`.
 - `permission_denials`가 비어 있다. `--disallowedTools`로 Write 도구 자체가 빠져, 시도조차 하지 못한 것이다.
+
+## 6. launchd 아래의 파일 접근(TCC)과 `sb-launcher` (Task 12, D91)
+
+2026-12-09, Mac mini · seongmin, Claude Code 2.1.340. 설치 뒤 `sb routine doctor --launchd`가 `launchd claude -p: 120초 안에 끝나지 않음`으로 실패했다.
+
+**증상.** 다음은 모두 `launchctl submit`이나 bootstrap한 plist + `kickstart`로 띄운 job에서 본 것이다.
+- 루틴(`/usr/bin/python3 …/sb routine run`)은 앞 probe를 **썼지만**, 5분 뒤 다시 **읽을 때** `PermissionError: [Errno 1] Operation not permitted`였다.
+- `/bin/sh`의 `head`로 brain 파일과 데스크탑 파일을 읽으면 둘 다 `Operation not permitted`였다. `~/.second-brain` 아래 파일은 읽혔다.
+- 그냥 `claude -p "hi"`도 90초 넘게 끝나지 않았다. stdout·stderr는 비어 있었다.
+  - `--debug` 로그는 `[STARTUP] Loading commands and agents...` 뒤에서 멈췄다. 같은 명령을 터미널에서 돌리면 다음 줄이 `Found N plugins`다.
+  - `sample`로 보면 스레드 둘이 `openat`에서 멈춰 있었다.
+  - 시작할 때 여는 `~/.claude/skills/spawn-staff`가 `~/Desktop/…`을 가리킨다.
+
+**실험.** 같은 job을 작은 C 실행 파일(`launcher/sb-launcher.c`: 자식을 `posix_spawn`으로 띄우고 기다림, ad-hoc 서명)을 거쳐 띄웠다. 시스템 설정에서 권한은 주지 않았다.
+
+| launchd job의 첫 프로그램 | brain 읽기 | 데스크탑 읽기 | `claude -p` ping |
+| --- | --- | --- | --- |
+| `/usr/bin/python3` (바로) | `Operation not permitted` | `Operation not permitted` | 120초 시간 초과 |
+| `sb-launcher` → `/usr/bin/python3` | 됨 | 됨 | 3 turn, 약 6초 |
+
+- `launchctl submit`과 bootstrap + `kickstart`(설치와 같은 길)가 결과가 같았다.
+- 같은 plist에서 `sb-launcher`만 빼면 다시 실패했다.
+
+**해석과 남은 것.**
+- macOS는 파일 접근 권한을 job의 첫 프로그램(responsible process) 기준으로 본다. 그 첫 프로그램이 Apple 서명 `python3`·`sh`이면 막고, `sb-launcher`이면 이 기기에서는 묻지 않고 허용했다.
+- 왜 허용됐는지는 확인하지 못했다. 다른 기기(특히 회사 관리 기기)에서는 권한 창이 뜨거나 막힐 수 있다.
+- 그래서 `doctor --launchd`가 launchd 아래에서 brain을 먼저 읽어 본다. 못 읽으면 "전체 디스크 접근 권한에 `~/.second-brain/bin/sb-launcher`를 더하라"고 안내한다.
+- 실행 파일은 exec로 자식이 되지 않고 부모로 남아야 한다. exec하면 첫 프로그램이 다시 python이 된다.
+- 빌드할 때마다 서명(cdhash)이 바뀌므로, `sb install`은 소스가 바뀔 때만 다시 빌드한다(`sb-launcher.sha256`).
 
 ## 테스트 환경 메모
 
