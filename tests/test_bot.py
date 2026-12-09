@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -485,3 +484,250 @@ def test_action_handler_error(asked, monkeypatch):
     from sb.messenger import open_questions
     assert [q.qid for q in open_questions(w.cfg)] == [QID]  # 다시 누를 수 있다
     assert not (state_dir(w.cfg) / "lock").exists()
+
+
+# ---- Task 6: 상주 봇 ----
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+from sb.drive import OK, PENDING, Access  # noqa: E402
+from sb.state import local_get  # noqa: E402
+
+
+class FakeSocket:
+    def __init__(self):
+        self.closed = False
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+    def advance(self, minutes):
+        self.t += timedelta(minutes=minutes)
+
+
+def make_bot(w, accesses, clock=None, write_probe=None, probe_budget=1.0):
+    seq = list(accesses)
+    connects, acks = [], []
+
+    def access(cfg, now, sb_home):
+        return seq.pop(0) if len(seq) > 1 else seq[0]
+
+    def connect(app_token, on_request, log):
+        connects.append(app_token)
+        return FakeSocket()
+
+    def close(client):
+        client.closed = True
+
+    b = bot.Bot(w.cfg, SlackMessenger(w.cfg, api=w.fake), "xapp-test", connect=connect, close=close,
+                access=access, write_probe=write_probe or (lambda cfg, now, sb_home: None),
+                llm=FakeLlm(EXCLUDE_1_2), clock=clock or Clock(LATER), sleep=lambda s: None, sb_home=w.sb_home,
+                log=lambda s: None, ack=lambda client, envelope_id: acks.append(envelope_id),
+                probe_budget=probe_budget)
+    b.connects, b.acks = connects, acks
+    return b
+
+
+def test_tick_connects_when_ok(world):
+    w = world
+    b = make_bot(w, [Access(OK, "업로드됨")])
+    b.tick()
+    assert b.connects == ["xapp-test"] and b.client is not None
+    assert local_get(w.cfg, "bot-access-ok", w.sb_home) == LATER.isoformat()
+    assert b.pending() == [("sweep", None)]  # 연결할 때 한 번 훑는다 (결정 Q3)
+    b.drain()
+    assert len(applied_rows(w)) == 1  # 밀린 답장을 반영했다
+
+
+def test_tick_keeps_within_window(world):
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok"), Access(PENDING, "업로드되지 않음")], clock=clock)
+    b.tick()
+    for _ in range(3):
+        clock.advance(5)
+        b.tick()
+    assert b.connects == ["xapp-test"] and not b.client.closed
+
+
+def test_tick_disconnects_after_window(world):
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok"), Access(PENDING, "업로드되지 않음")], clock=clock)
+    b.tick()
+    client = b.client
+    clock.advance(119)
+    b.tick()
+    assert b.client is client
+    clock.advance(2)
+    b.tick()
+    assert b.client is None and client.closed
+    # 다시 ok가 오면 다시 연결한다
+    b._access = lambda cfg, now, sb_home: Access(OK, "ok")
+    b.tick()
+    assert len(b.connects) == 2
+
+
+def test_tick_never_ok_stays_disconnected(world):
+    w = world
+    b = make_bot(w, [Access(PENDING, "앞 probe 없음")])
+    b.tick()
+    assert b.connects == [] and b.client is None
+
+
+def test_tick_writes_probe_even_if_stuck(world):
+    w = world
+    release = threading.Event()
+    calls = []
+
+    def stuck(cfg, now, sb_home):
+        calls.append(now)
+        release.wait(5)
+    b = make_bot(w, [Access(OK, "ok")], write_probe=stuck, probe_budget=0.2)
+    t0 = time.monotonic()
+    b.tick()
+    release.set()
+    assert time.monotonic() - t0 < 2 and calls and b.client is not None
+
+
+def test_access_error_is_logged_not_raised(world):
+    w = world
+    b = make_bot(w, [Access(OK, "ok")])
+
+    def boom(cfg, now, sb_home):
+        raise OSError("디스크")
+    b._access = boom
+    b.tick()  # 예외 없이 지나간다
+    assert b.client is None
+
+
+def _event(**kw):
+    e = {"type": "message", "channel": DM, "user": ME, "text": "1번 제외", "ts": "2.0", "thread_ts": "1.0"}
+    e.update(kw)
+    return {k: v for k, v in e.items() if v is not None}
+
+
+@pytest.mark.parametrize("event,ok", [
+    (_event(), True),
+    (_event(user="UOTHER"), False),
+    (_event(bot_id="B1"), False),
+    (_event(subtype="message_changed"), False),
+    (_event(thread_ts=None), False),
+    (_event(ts="1.0"), False),
+    (_event(channel="COTHER"), False),
+    (_event(type="reaction_added"), False),
+])
+def test_reply_from_event(event, ok):
+    r = bot.reply_from_event(event, DM, ME)
+    if ok:
+        assert r == bot.Reply(DM, "1.0", "2.0", ME, "1번 제외")
+    else:
+        assert r is None
+
+
+def test_on_request_acks_first(world):
+    w = world
+    b = make_bot(w, [Access(OK, "ok")])
+    b.tick()
+    b.drain()
+    ts = w.fake.reply(DM, w.parent, "1번 제외")
+    req = SimpleNamespace(type="events_api", envelope_id="E1",
+                          payload={"event": _event(ts=ts, thread_ts=w.parent, text="1번 제외")})
+    b.on_request(b.client, req)
+    assert b.acks == ["E1"] and len(b.pending()) == 1  # 처리는 작업 스레드(drain)에서
+    other = SimpleNamespace(type="events_api", envelope_id="E2", payload={"event": _event(user="UOTHER")})
+    b.on_request(b.client, other)
+    assert b.acks == ["E1", "E2"] and len(b.pending()) == 1
+    action = SimpleNamespace(type="interactive", envelope_id="E3", payload={"type": "block_actions"})
+    b.on_request(b.client, action)
+    assert [j[0] for j in b.pending()] == ["reply", "action"]
+
+
+def test_worker_survives_errors(world, monkeypatch):
+    w = world
+    b = make_bot(w, [Access(OK, "ok")])
+    seen = []
+
+    def boom(env, reply):
+        seen.append(reply.ts)
+        raise RuntimeError("x")
+    monkeypatch.setattr(bot, "process_reply", boom)
+    b.enqueue(("reply", reply_of(w)))
+    b.enqueue(("reply", reply_of(w)))
+    b.drain()
+    assert seen == [w.reply_ts, w.reply_ts]
+
+
+def test_bot_env_rechecks_access(world):
+    """반영 직전 접근 확인(D86)은 check_access를 다시 부르고 창으로 본다."""
+    w = world
+    clock = Clock(LATER)
+    b = make_bot(w, [Access(OK, "ok"), Access(PENDING, "p")], clock=clock)
+    b.tick()
+    env = b.env()
+    assert env.access_ok() is True
+    clock.advance(121)
+    assert env.access_ok() is False
+
+
+# ---- main ----
+
+from conftest import write_cfg  # noqa: E402
+
+
+def test_main_not_slack_exits_0(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path)))
+    monkeypatch.setattr(bot, "LOG_DIR", tmp_path / "logs")
+    assert bot.main(["run"]) == 0
+    assert "Slack" in (tmp_path / "logs" / f"bot-{datetime.now().date().isoformat()}.log").read_text(encoding="utf-8")
+
+
+def test_main_bad_config_exits_0(tmp_path, monkeypatch):
+    monkeypatch.setenv("SB_CONFIG", str(tmp_path / "없음.json"))
+    monkeypatch.setattr(bot, "LOG_DIR", tmp_path / "logs")
+    assert bot.main(["run"]) == 0
+
+
+def test_main_usage(tmp_path):
+    assert bot.main([]) == 2 and bot.main(["nope"]) == 2
+
+
+def _slack_cfg(tmp_path, monkeypatch):
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path, messenger={"type": "slack", "user": ME})))
+    monkeypatch.setattr(bot, "LOG_DIR", tmp_path / "logs")
+
+
+def test_main_no_token_exits_0(tmp_path, monkeypatch):
+    import sb.messenger.slack as slack
+    _slack_cfg(tmp_path, monkeypatch)
+
+    def missing(service, run=None):
+        raise slack.SlackError("keychain", "no-token", f"Keychain에 {service}가 없음")
+    monkeypatch.setattr(slack, "read_token", missing)
+    assert bot.main(["run"]) == 0
+    log = (tmp_path / "logs" / f"bot-{datetime.now().date().isoformat()}.log").read_text(encoding="utf-8")
+    assert "dev.second-brain.personal.slack-bot" in log
+
+
+def test_main_no_slack_sdk_exits_1(tmp_path, monkeypatch):
+    import sb.messenger.slack as slack
+    _slack_cfg(tmp_path, monkeypatch)
+    monkeypatch.setattr(slack, "read_token", lambda service, run=None: "xoxx-t")
+    monkeypatch.setattr(bot.SlackMessenger, "channel", lambda self: DM)
+
+    def no_sdk(self):
+        raise ImportError("No module named 'slack_sdk'")
+    monkeypatch.setattr(bot.Bot, "run_forever", no_sdk)
+    assert bot.main(["run"]) == 1
+
+
+def test_connect_socket_without_sdk(monkeypatch):
+    monkeypatch.setitem(sys.modules, "slack_sdk", None)  # import하면 ImportError
+    with pytest.raises(ImportError):
+        bot.connect_socket("xapp", lambda c, r: None, lambda s: None)

@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import json
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date as _date
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from sb.config import Config
+from sb.config import LOG_DIR, Config
 from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
@@ -382,7 +382,280 @@ def handle_action(env: Env, payload: dict, user: str) -> str:
     return "answered"
 
 
+# ---- 상주 봇 (sb bot run) ----
+
+CHECK_INTERVAL = 300  # 점검 주기 (Stop hook 깨우기 간격과 같음, 결정 Q2)
+ACCESS_WINDOW = 7200  # 마지막 접근 ok 뒤 이 시간까지 접근된다고 본다 (결정 Q2)
+ACCESS_KEY = "bot-access-ok"  # 로컬 표시: 마지막으로 ok를 받은 probe의 ts
+
+
+def reply_from_event(event: dict, channel: str, user: str) -> Optional[Reply]:
+    """Socket Mode events_api의 event에서 처리할 답장만 고른다: 설정 채널, 설정 사용자, 스레드 안 답장,
+    subtype·bot_id 없음(고친 글·지운 글·봇 글 제외)."""
+    if not isinstance(event, dict) or event.get("type") != "message":
+        return None
+    if event.get("channel") != channel or event.get("user") != user:
+        return None
+    if event.get("subtype") or event.get("bot_id"):
+        return None
+    thread_ts, ts = event.get("thread_ts"), event.get("ts")
+    if not thread_ts or not ts or thread_ts == ts:
+        return None
+    return Reply(channel, str(thread_ts), str(ts), user, str(event.get("text") or ""))
+
+
+def connect_socket(app_token: str, on_request: Callable, log: Callable[[str], None]):
+    """Socket Mode로 연결한다. slack_sdk(pydeps)는 여기서만 import한다(D88, D89). 없으면 ImportError."""
+    from slack_sdk.socket_mode import SocketModeClient  # noqa: WPS433 (pydeps)
+    client = SocketModeClient(app_token=app_token)
+    client.socket_mode_request_listeners.append(on_request)
+    client.connect()
+    log("Slack에 연결함 (Socket Mode)")
+    return client
+
+
+def _sdk_ack(client, envelope_id: str) -> None:
+    from slack_sdk.socket_mode.response import SocketModeResponse  # noqa: WPS433 (pydeps)
+    client.send_socket_mode_response(SocketModeResponse(envelope_id=envelope_id))
+
+
+def _sdk_close(client) -> None:
+    client.close()
+
+
+def make_bot_logger(log_dir: Path) -> Callable[[str], None]:
+    """~/.second-brain/logs/bot-<날짜>.log. 답장 글과 토큰은 넣지 않는다(D49)."""
+    def log(msg: str) -> None:
+        now = _now()
+        try:
+            Path(log_dir).mkdir(parents=True, exist_ok=True)
+            with open(Path(log_dir) / f"bot-{now.date().isoformat()}.log", "a", encoding="utf-8") as f:
+                for line in str(msg).splitlines() or [""]:
+                    f.write(f"{now.isoformat(timespec='seconds')} {line}\n")
+        except OSError:
+            pass
+    return log
+
+
+class Bot:
+    """5분마다 probe를 쓰고 접근을 판정해, 마지막 ok 뒤 ACCESS_WINDOW 안이면 Socket Mode로 연결한다(D86, D87).
+    받은 요청은 바로 ack하고, 처리는 작업 스레드 하나가 차례로 한다(저장소 쓰기는 한 번에 하나)."""
+
+    def __init__(self, cfg: Config, messenger: SlackMessenger, app_token: str, *, connect: Callable = connect_socket,
+                 close: Callable = _sdk_close, ack: Callable = _sdk_ack, access: Optional[Callable] = None,
+                 write_probe: Optional[Callable] = None, llm: Optional[Callable] = None,
+                 clock: Callable[[], datetime] = _now, sleep: Callable[[float], None] = None,  # type: ignore[assignment]
+                 sb_home: Optional[Path] = None, log: Optional[Callable[[str], None]] = None,
+                 probe_budget: Optional[float] = None):
+        import queue
+        import time
+
+        from sb import drive
+        from sb.config import SB_HOME
+        from sb.launchd import PROBE_BUDGET
+        self.cfg = cfg
+        self.messenger = messenger
+        self._app_token = app_token
+        self._connect, self._close, self._ack = connect, close, ack
+        self._access = access or drive.check_access
+        self._write_probe = write_probe or drive.write_probe
+        self._clock = clock
+        self._sleep = sleep or time.sleep
+        self._sb_home = Path(sb_home) if sb_home is not None else SB_HOME
+        self.log = log or make_bot_logger(LOG_DIR)
+        self._probe_budget = PROBE_BUDGET if probe_budget is None else probe_budget
+        self._llm = llm or self._run_llm
+        self._queue: "queue.Queue" = queue.Queue()
+        self.client = None
+        self.channel = messenger.channel()
+        self.user = messenger.user
+
+    def _run_llm(self, prompt: str, schema: dict, *, model: str, max_turns: int, timeout: float):
+        from sb import llm
+        return llm.run_json(prompt, schema, brain_root=self.cfg.brain_root, model=model, max_turns=max_turns,
+                            timeout=timeout, log=self.log)
+
+    # ---- 접근 ----
+
+    def _check(self, now: datetime) -> None:
+        """check_access를 부르고 ok면 그 probe의 ts를 로컬에 적는다. 오류는 로그만."""
+        from sb.state import local_get, local_set
+        try:
+            acc = self._access(self.cfg, now, self._sb_home)
+        except Exception as e:
+            self.log(f"접근 판정 오류: {type(e).__name__}: {e}")
+            return
+        if acc.ok:
+            judged = local_get(self.cfg, "probe-judged", self._sb_home)
+            try:
+                ts = datetime.fromisoformat(judged).isoformat() if judged else now.isoformat()
+            except ValueError:
+                ts = now.isoformat()
+            try:
+                local_set(self.cfg, ACCESS_KEY, ts, self._sb_home)
+            except OSError as e:
+                self.log(f"접근 표시를 쓰지 못함: {e}")
+
+    def accessible(self, now: datetime) -> bool:
+        from sb.state import local_get
+        value = local_get(self.cfg, ACCESS_KEY, self._sb_home)
+        if not value:
+            return False
+        try:
+            return (now - datetime.fromisoformat(value)).total_seconds() <= ACCESS_WINDOW
+        except (ValueError, TypeError):
+            return False
+
+    def recheck(self) -> bool:
+        """반영 직전 접근 확인(D86): 한 번 더 판정한 뒤 창으로 본다."""
+        now = self._clock()
+        self._check(now)
+        return self.accessible(now)
+
+    def env(self) -> Env:
+        from sb.lock import BOT_TTL, acquire
+        return Env(cfg=self.cfg, api=self.messenger.api, holder="bot", llm=self._llm, now=self._clock, log=self.log,
+                   device=self.cfg.device, access_ok=self.recheck,
+                   acquire=lambda: acquire(self.cfg, "bot", BOT_TTL, self._clock(), sleep=self._sleep,
+                                           sb_home=self._sb_home))
+
+    # ---- 점검 한 번 ----
+
+    def tick(self) -> None:
+        from sb.session_start import call_within
+        now = self._clock()
+        try:
+            finished, _ = call_within(lambda: self._write_probe(self.cfg, now, self._sb_home), self._probe_budget,
+                                      name="sb-bot-probe")
+            if not finished:
+                self.log(f"probe를 {self._probe_budget:g}초 안에 쓰지 못함 (클라우드 드라이브가 멈췄을 수 있음)")
+        except Exception as e:
+            self.log(f"probe를 쓰지 못함: {type(e).__name__}: {e}")
+        self._check(now)
+        ok = self.accessible(now)
+        if ok and self.client is None:
+            try:
+                self.client = self._connect(self._app_token, self.on_request, self.log)
+            except ImportError:
+                raise
+            except Exception as e:
+                self.log(f"Slack에 연결하지 못함: {type(e).__name__}: {e}")
+                return
+            self.enqueue(("sweep", None))  # 연결할 때 밀린 답장을 한 번 훑는다 (결정 Q3)
+        elif not ok and self.client is not None:
+            client, self.client = self.client, None
+            try:
+                self._close(client)
+            except Exception as e:
+                self.log(f"연결을 닫지 못함: {type(e).__name__}: {e}")
+            self.log("드라이브 접근이 확인되지 않아 Slack 연결을 끊음")
+
+    # ---- 요청과 작업 ----
+
+    def on_request(self, client, req) -> None:
+        """먼저 ack하고(LLM이 길어도 Slack이 다시 보내지 않게), 처리할 것만 큐에 넣는다."""
+        try:
+            self._ack(client, req.envelope_id)
+        except Exception as e:
+            self.log(f"ack하지 못함: {type(e).__name__}: {e}")
+        payload = req.payload or {}
+        if req.type == "events_api":
+            reply = reply_from_event(payload.get("event") or {}, self.channel, self.user)
+            if reply is not None:
+                self.enqueue(("reply", reply))
+        elif req.type == "interactive" and payload.get("type") == "block_actions":
+            self.enqueue(("action", payload))
+
+    def enqueue(self, job: tuple) -> None:
+        self._queue.put(job)
+
+    def pending(self) -> List[tuple]:
+        return list(self._queue.queue)
+
+    def _do(self, job: tuple) -> None:
+        kind, arg = job
+        try:
+            if kind == "reply":
+                process_reply(self.env(), arg)
+            elif kind == "action":
+                handle_action(self.env(), arg, self.user)
+            elif kind == "sweep":
+                done, deferred = sweep(self.env(), self.channel, self.user, self._clock().date().isoformat())
+                self.log(f"훑기: 답장 {done}개 반영, {deferred}개 미룸")
+        except Exception as e:  # 작업 하나의 실패로 봇이 멈추지 않는다. ✅가 없으니 다음 훑기·catch_up이 다시 본다
+            self.log(f"작업 실패 ({kind}): {type(e).__name__}: {e}")
+
+    def drain(self) -> None:
+        """큐에 있는 작업을 지금 스레드에서 차례로 한다 (테스트용)."""
+        import queue
+        while True:
+            try:
+                job = self._queue.get_nowait()
+            except queue.Empty:
+                return
+            self._do(job)
+
+    def _worker(self) -> None:
+        while True:
+            self._do(self._queue.get())
+
+    def run_forever(self) -> None:
+        import threading
+        threading.Thread(target=self._worker, name="sb-bot-worker", daemon=True).start()
+        while True:
+            self.tick()
+            self._sleep(CHECK_INTERVAL)
+
+
+def _config_path() -> Path:
+    import os
+
+    from sb.config import DEFAULT_CONFIG_PATH
+    return Path(os.environ["SB_CONFIG"]) if os.environ.get("SB_CONFIG") else DEFAULT_CONFIG_PATH
+
+
 def main(args: List[str]) -> int:
-    """launchd 상주 프로그램 (sb bot run). KeepAlive가 SuccessfulExit=false이므로 0으로 끝나면 다시 뜨지 않는다."""
-    sys.stderr.write("sb bot: 아직 없음 (2b에서 만든다)\n")
-    return 0
+    """sb bot run|doctor. launchd 상주(KeepAlive SuccessfulExit=false): 0으로 끝나면 다시 뜨지 않는다.
+    설정·토큰이 없으면 0(고친 뒤 sb install을 다시 돌리면 뜬다), 그 밖의 오류(pydeps 없음 포함)는 1(launchd가 다시 띄움)."""
+    from sb.config import ConfigError, load_config
+    from sb.messenger import MessengerError
+    from sb.messenger.slack import app_service, read_token
+    if not args or args[0] not in ("run", "doctor"):
+        sys.stderr.write("사용법: sb bot run|doctor\n")
+        return 2
+    log = make_bot_logger(LOG_DIR)
+    try:
+        cfg = load_config(_config_path())
+    except ConfigError as e:
+        log(f"설정을 읽지 못해 끝남: {e}")
+        sys.stderr.write(f"sb bot: {e}\n")
+        return 0
+    if args[0] == "doctor":
+        lines = doctor(cfg)
+        sys.stdout.write("\n".join(lines) + "\n")
+        return 0 if all(line.startswith("OK") for line in lines) else 1
+    if not isinstance(cfg.messenger, dict) or cfg.messenger.get("type") != "slack":
+        log("메신저가 Slack이 아니라 끝남 (config.json의 messenger)")
+        return 0
+    try:
+        messenger = SlackMessenger(cfg)
+        app_token = read_token(app_service(cfg.purpose))
+    except MessengerError as e:  # 토큰 없음·user 없음: 사용자가 고칠 때까지 다시 뜨지 않는다
+        log(f"Slack 설정이 덜 돼 끝남: {e}")
+        sys.stderr.write(f"sb bot: {e}\n")
+        return 0
+    try:
+        log(f"시작: {cfg.purpose}/{cfg.device}")
+        Bot(cfg, messenger, app_token, log=log).run_forever()
+    except ImportError as e:
+        log(f"slack_sdk를 불러오지 못함 (scripts/install-app.sh로 pydeps를 다시 설치): {e}")
+        return 1
+    except Exception as e:
+        log(f"봇이 멈춤: {type(e).__name__}: {e}")
+        return 1
+    return 1  # pragma: no cover - run_forever는 돌아오지 않는다
+
+
+def doctor(cfg: Config) -> List[str]:
+    """Task 7에서 채운다."""
+    return ["FAIL 아직 없음"]
