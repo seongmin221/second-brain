@@ -220,7 +220,7 @@ def test_entry_points_stay_functions():
     import sb.curate
     from sb.messenger import ANSWER_HANDLERS
     from sb.routine import STEPS
-    for mod in ("facts", "journal", "decisions", "indexes", "archive", "patterns", "promotion", "answers"):
+    for mod in ("facts", "journal", "decisions", "indexes", "archive", "patterns", "promotion", "linting", "answers"):
         importlib.import_module(f"sb.curate.{mod}")
     for target in [t for _, t in STEPS if t.startswith("sb.curate:")] + list(ANSWER_HANDLERS.values()):
         assert callable(getattr(sb.curate, target.split(":")[1])) and \

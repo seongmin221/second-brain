@@ -229,7 +229,8 @@ def commit(ctx: RunContext, journal: Journal, pending: dict) -> Committed:
         _report_note(ctx, str(text))
     if errors:
         _report_note(ctx, f"정리 {step}: 거부 {len(errors)}건 (로그 참고)")
-    ctx.report.save()
+    if done or errors or pending.get("notes"):
+        ctx.report.save()
     for q in pending.get("questions") or []:
         record_question(ctx.cfg, question_from_dict(q))  # 이미 있으면 그대로 (qid는 계획 때 정함)
     apply_changes(ctx.cfg, pending.get("decisions") or [], ctx.today)

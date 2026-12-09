@@ -62,7 +62,7 @@ def _view(name: str, condition: str) -> str:
             f"    order:\n      - file.name\n      - type\n      - summary\n      - modified\n")
 
 
-def _group(note_type_: str) -> str:
+def group_label(note_type_: str) -> str:
     for label, types in GROUPS:
         if note_type_ in types:
             return label
@@ -188,7 +188,7 @@ def render_base(store: NoteStore, notes: Dict[str, Note]) -> str:
     short = [n for n in notes.values() if folder(store, n) in ("base", "projects")]
     out = [BASE_HEAD.rstrip("\n")]
     for label in [g for g, _ in GROUPS] + ["기타"]:
-        group = sorted((n for n in short if _group(note_type(n)) == label), key=lambda n: n.path.stem.lower())
+        group = sorted((n for n in short if group_label(note_type(n)) == label), key=lambda n: n.path.stem.lower())
         if group:
             out += ["", f"## {label}"] + [_summary_line(n) for n in group]
     return "\n".join(out) + "\n"
