@@ -387,3 +387,101 @@ def test_catch_up_skips_file_refs(world):
     result, _ = run_catch_up(w)
     assert result.counts["applied"] == 1
     assert all(c[1].get("ts") == w.parent for c in w.fake.calls if c[0] == "conversations.replies")
+
+
+# ---- Task 5: 버튼 답 ----
+
+import sys  # noqa: E402
+
+import sb.messenger as messenger_mod  # noqa: E402
+from sb.messenger import Question, load_question, record_question  # noqa: E402
+
+QID = "demote-20261207-ab12"
+
+
+@pytest.fixture
+def asked(world, monkeypatch):
+    w = world
+    calls = []
+    mod = type(sys)("fake_bot_handlers")
+
+    def handler(cfg_, q, value, now):
+        calls.append((q.qid, value))
+        return "내렸음"
+    mod.h = handler
+    monkeypatch.setitem(sys.modules, "fake_bot_handlers", mod)
+    monkeypatch.setitem(messenger_mod.ANSWER_HANDLERS, "demote", "fake_bot_handlers:h")
+    q = Question(QID, "demote", "X를 내릴까요?", (("yes", "내림"), ("no", "그대로")), {})
+    record_question(w.cfg, q)
+    ts = SlackMessenger(w.cfg, api=w.fake).ask(q, thread=w.parent)
+    w.q_ts, w.calls = ts, calls
+    return w
+
+
+def action_payload(w, value="yes", user=ME):
+    msg = w.fake.find(DM, w.q_ts)
+    return {"type": "block_actions", "user": {"id": user}, "channel": {"id": DM},
+            "container": {"type": "message", "channel_id": DM, "message_ts": w.q_ts},
+            "message": {"ts": w.q_ts, "thread_ts": w.parent, "text": msg["text"], "blocks": msg["blocks"]},
+            "actions": [{"block_id": f"sbq:{QID}", "action_id": "sbq-0", "value": value}]}
+
+
+def test_action_dispatches(asked):
+    w = asked
+    assert bot.handle_action(bot_env(w), action_payload(w), ME) == "answered"
+    assert w.calls == [(QID, "yes")]
+    msg = w.fake.find(DM, w.q_ts)
+    assert "→ 내림 (내렸음)" in msg["text"] and not any(b.get("type") == "actions" for b in msg["blocks"])
+    assert load_question(w.cfg, QID) is not None
+    assert not (state_dir(w.cfg) / "lock").exists()
+
+
+def test_action_twice(asked):
+    w = asked
+    bot.handle_action(bot_env(w), action_payload(w), ME)
+    assert bot.handle_action(bot_env(w), action_payload(w, "no"), ME) == "answered"
+    assert w.calls == [(QID, "yes")] and "이미 처리됨" in w.fake.find(DM, w.q_ts)["text"]
+
+
+def test_action_other_user(asked):
+    w = asked
+    before = len(w.fake.calls)
+    assert bot.handle_action(bot_env(w), action_payload(w, user="UOTHER"), ME) == "ignored"
+    assert w.calls == [] and len(w.fake.calls) == before
+
+
+def test_action_not_ours(asked):
+    w = asked
+    p = action_payload(w)
+    p["actions"][0]["block_id"] = "other"
+    assert bot.handle_action(bot_env(w), p, ME) == "ignored"
+
+
+def test_action_no_access_keeps_buttons(asked):
+    w = asked
+    assert bot.handle_action(bot_env(w, access=False), action_payload(w), ME) == "skipped-access"
+    assert w.calls == [] and any(b.get("type") == "actions" for b in w.fake.find(DM, w.q_ts)["blocks"])
+    assert "다시 눌러" in w.fake.bot_replies(DM, w.parent)[-1]
+
+
+def test_action_busy(asked):
+    w = asked
+    write_json(state_dir(w.cfg) / "lock", {"v": 1, "token": "x", "holder": "routine", "device": "other",
+                                           "expires_at": (LATER + timedelta(hours=1)).isoformat()})
+    assert bot.handle_action(bot_env(w), action_payload(w), ME) == "skipped-busy"
+    assert w.calls == [] and "다른 기기" in w.fake.bot_replies(DM, w.parent)[-1]
+    from sb.messenger import open_questions
+    assert [q.qid for q in open_questions(w.cfg)] == [QID]
+
+
+def test_action_handler_error(asked, monkeypatch):
+    w = asked
+
+    def boom(cfg_, q, value, now):
+        raise RuntimeError("처리기 오류")
+    sys.modules["fake_bot_handlers"].h = boom
+    assert bot.handle_action(bot_env(w), action_payload(w), ME) == "failed"
+    assert "처리하지 못함" in w.fake.bot_replies(DM, w.parent)[-1]
+    from sb.messenger import open_questions
+    assert [q.qid for q in open_questions(w.cfg)] == [QID]  # 다시 누를 수 있다
+    assert not (state_dir(w.cfg) / "lock").exists()

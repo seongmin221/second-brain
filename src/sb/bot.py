@@ -325,6 +325,63 @@ def catch_up(ctx: RunContext) -> StepResult:
     return StepResult("ok", f"답장 {done}개 반영, {deferred}개 미룸", {"applied": done, "deferred": deferred})
 
 
+# ---- 버튼 답 ----
+
+def _notice(env: Env, channel: str, thread_ts: str, text: str) -> None:
+    try:
+        env.api.call("chat.postMessage", channel=channel, thread_ts=thread_ts, text=text)  # type: ignore[attr-defined]
+    except SlackError as e:
+        env.log(f"안내를 보내지 못함: {e}")
+
+
+def handle_action(env: Env, payload: dict, user: str) -> str:
+    """버튼 답 (D40, D19, D81): 접근 확인 → lock → dispatch_answer → 질문 메시지를 답으로 바꿈(버튼 없앰).
+    결과: answered, ignored, skipped-access, skipped-busy, failed.
+    겹침은 dispatch_answer의 mark_answered가 막는다. 연결된 봇이 없을 때 누른 버튼은 Slack이 사용자에게 오류를
+    보여 주고, 질문은 open으로 남아 다음 루틴이 다시 보낸다(설계 12)."""
+    from sb.messenger import dispatch_answer, load_question
+    from sb.messenger.slack import parse_action
+    parsed = parse_action(payload)
+    if parsed is None or (payload.get("user") or {}).get("id") != user:
+        return "ignored"
+    qid, value = parsed
+    container = payload.get("container") or {}
+    message = payload.get("message") or {}
+    channel = str(container.get("channel_id") or (payload.get("channel") or {}).get("id") or "")
+    msg_ts = str(container.get("message_ts") or message.get("ts") or "")
+    thread_ts = str(message.get("thread_ts") or msg_ts)
+    if env.access_ok is not None and not env.access_ok():
+        _notice(env, channel, thread_ts, "지금은 반영할 수 없음(드라이브 접근 확인 전). 잠시 뒤 다시 눌러 주세요")
+        env.log(f"버튼 {qid}: skipped-access")
+        return "skipped-access"
+    owned = None
+    if env.acquire is not None:
+        try:
+            owned = env.acquire()
+        except LockBusy:
+            _notice(env, channel, thread_ts, "다른 기기가 정리 중이라 반영하지 못함. 잠시 뒤 다시 눌러 주세요")
+            env.log(f"버튼 {qid}: skipped-busy")
+            return "skipped-busy"
+    try:
+        q = load_question(env.cfg, qid)
+        text = dispatch_answer(env.cfg, qid, value, by=user, now=env.now())
+    except Exception as e:  # 처리기 실패: dispatch_answer가 질문을 open으로 되돌렸다
+        env.log(f"버튼 {qid}: failed ({type(e).__name__}: {e})")
+        _notice(env, channel, thread_ts, f"처리하지 못함: {type(e).__name__}: {e}. 다시 눌러 주세요")
+        return "failed"
+    finally:
+        if owned is not None:
+            owned.release()
+    label = dict(q.options).get(value, value) if q is not None else value
+    question_text = q.text if q is not None else str(message.get("text") or "")
+    # 이미 답한 질문이면 지금 누른 답을 적지 않는다(앞 답이 반영됐다)
+    new_text = f"{question_text}\n→ {text}" if text == "이미 처리됨" else f"{question_text}\n→ {label} ({text})"
+    env.api.call("chat.update", channel=channel, ts=msg_ts, text=new_text,  # type: ignore[attr-defined]
+                 blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": new_text}}])
+    env.log(f"버튼 {qid}: answered ({value})")
+    return "answered"
+
+
 def main(args: List[str]) -> int:
     """launchd 상주 프로그램 (sb bot run). KeepAlive가 SuccessfulExit=false이므로 0으로 끝나면 다시 뜨지 않는다."""
     sys.stderr.write("sb bot: 아직 없음 (2b에서 만든다)\n")
