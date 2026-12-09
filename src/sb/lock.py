@@ -13,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import os
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -72,14 +73,20 @@ class _LocalLock:
 
     def __init__(self, fd: int):
         self._fd: Optional[int] = fd
+        self._guard = threading.Lock()
 
     def close(self) -> None:
-        if self._fd is not None:
-            try:
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
-            finally:
-                os.close(self._fd)
-                self._fd = None
+        """여러 번, 여러 스레드에서 불러도 fd는 꼭 한 번만 닫는다 (리뷰 5-3: 시간 초과로 남은 worker의
+        release와 메인 스레드의 release_local이 겹칠 수 있다). 닫힌 번호를 다른 파일이 다시 받은 뒤 또 닫으면
+        엉뚱한 파일을 닫으므로, fd를 자물쇠 안에서 꺼낸 쪽만 닫는다."""
+        with self._guard:
+            fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def local_lock(purpose: str, sb_home: Optional[Path] = None) -> _LocalLock:

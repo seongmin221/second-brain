@@ -131,3 +131,35 @@ def test_same_device_dead_holder_taken_over(tmp_path):
     lock = acquire(_cfg(tmp_path), "routine", ROUTINE_TTL, NOW, sleep=_no_sleep)
     assert lock.took_over["token"] == "dead"
     lock.release()
+
+
+def test_local_lock_closes_fd_once_across_threads(tmp_path, monkeypatch):
+    """리뷰 5-3: 여러 스레드가 함께 close해도 fd는 한 번만 닫는다."""
+    import os
+    import threading
+
+    import sb.lock as lock_mod
+    for _ in range(50):
+        guard = lock_mod.local_lock("personal", tmp_path)
+        fd = guard._fd
+        closes = []
+        real_close = os.close
+
+        def counting(n, fd=fd):
+            if n == fd:
+                closes.append(n)
+            real_close(n)
+        monkeypatch.setattr(lock_mod.os, "close", counting)
+        barrier = threading.Barrier(8)
+
+        def go():
+            barrier.wait()
+            guard.close()
+        threads = [threading.Thread(target=go) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        monkeypatch.setattr(lock_mod.os, "close", real_close)
+        assert closes == [fd]
+        lock_mod.local_lock("personal", tmp_path).close()  # 풀렸다

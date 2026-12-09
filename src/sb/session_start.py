@@ -112,24 +112,44 @@ def read_sources(brain_root: Path, paths: List[Path], budget: float) -> Dict[Pat
     return {p: results.get(p, (TIMEOUT, None)) for p in paths}
 
 
-def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check") -> Tuple[bool, object]:
+def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check",
+                on_late: Optional[Callable[[object], None]] = None) -> Tuple[bool, object]:
     """fn을 데몬 스레드에서 부르고 budget초만 기다린다. 끝났으면 (True, 결과), 아니면 (False, None).
     멈춘 마운트에서 is_dir 같은 stat도 막히므로 저장소 확인에 쓴다. fn이 낸 예외는 부른 쪽에서 다시 낸다.
-    남은 스레드는 _workers에 올려, hook·sb roots가 출력 뒤 os._exit로 바로 끝나게 한다(reads_pending)."""
+    남은 스레드는 _workers에 올려, hook·sb roots가 출력 뒤 os._exit로 바로 끝나게 한다(reads_pending).
+
+    결과는 꼭 한쪽만 받는다 (리뷰 5-3): 부른 쪽이 (True, 결과)를 받거나, 부른 쪽이 포기한 뒤 fn이 끝나면
+    worker가 on_late(결과)를 부른다. 결과가 자원(lock 등)이면 on_late가 그것을 정리한다. 포기한 뒤 fn이 낸
+    예외와 on_late의 예외는 버린다(받을 쪽이 없다)."""
     box: Dict[str, object] = {}
+    guard = threading.Lock()
 
     def work() -> None:
         try:
-            box["value"] = fn()
+            value = fn()
         except BaseException as e:
-            box["error"] = e
+            with guard:
+                box["error"] = e
+            return
+        with guard:
+            late = box.get("abandoned", False)
+            if not late:
+                box["value"] = value
+                box["done"] = True
+        if late and on_late is not None:
+            try:
+                on_late(value)
+            except Exception:
+                pass
 
     worker = threading.Thread(target=work, name=name, daemon=True)
     _workers.append(worker)
     worker.start()
     worker.join(budget)
-    if worker.is_alive():
-        return False, None
+    with guard:  # join이 끝난 뒤 worker가 막 끝냈을 수 있으므로, 포기 여부를 worker와 같은 자물쇠 안에서 정한다
+        if "done" not in box and "error" not in box:
+            box["abandoned"] = True
+            return False, None
     if "error" in box:
         raise box["error"]  # type: ignore[misc]
     return True, box.get("value")

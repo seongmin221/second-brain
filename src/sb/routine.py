@@ -97,10 +97,12 @@ class StorageTimeout(TimeoutError):
     """저장소 I/O가 시간 안에 끝나지 않음 (멈춘 마운트). 남은 스레드는 cli가 os._exit로 버린다 (reads_pending)."""
 
 
-def _within(fn: Callable[[], object], what: str, budget: Optional[float] = None) -> object:
-    """저장소 I/O를 시간 제한 안에서 한다. fn의 예외는 그대로, 시간이 지나면 StorageTimeout."""
+def _within(fn: Callable[[], object], what: str, budget: Optional[float] = None,
+            on_late: Optional[Callable[[object], None]] = None) -> object:
+    """저장소 I/O를 시간 제한 안에서 한다. fn의 예외는 그대로, 시간이 지나면 StorageTimeout.
+    fn이 자원을 돌려주면 on_late로 포기한 뒤 늦게 생긴 자원을 정리한다 (리뷰 5-3)."""
     budget = IO_BUDGET if budget is None else budget
-    finished, value = call_within(fn, budget, name="sb-routine-io")
+    finished, value = call_within(fn, budget, name="sb-routine-io", on_late=on_late)
     if not finished:
         raise StorageTimeout(f"{what}: {budget:g}초 안에 끝나지 않음 (클라우드 드라이브가 멈췄을 수 있음)")
     return value
@@ -314,7 +316,8 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
 
     # 5: lock
     try:
-        lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep, sb_home=sb_home), "lock 잡기")
+        lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep, sb_home=sb_home), "lock 잡기",
+                       on_late=lambda late: late.release())  # 포기한 뒤 잡힌 lock은 worker가 바로 푼다
     except LockBusy as e:
         return retry("busy", str(e), status="busy")
     except (TimeoutError, OSError) as e:  # 저장소가 멈춤: 그날 실패로 두지 않고 다음 깨우기에 다시 본다

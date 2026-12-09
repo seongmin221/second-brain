@@ -781,3 +781,37 @@ def test_retry_status_only_through_retry(env):
     import inspect
     src = inspect.getsource(routine.run)
     assert 'outcome("no-access"' not in src and 'outcome("busy"' not in src
+
+
+def test_late_acquire_is_released(env, steps_mod, monkeypatch):
+    """리뷰 5-3: lock 잡기가 시간 초과된 뒤 늦게 성공하면, 그 lock(저장소 lock과 같은 기기 flock)을 worker가 푼다."""
+    import threading
+
+    from sb.lock import local_lock
+    gate, finished = threading.Event(), threading.Event()
+    real = routine.acquire
+
+    def slow(*a, **kw):
+        gate.wait()
+        try:
+            return real(*a, **kw)
+        finally:
+            finished.set()
+    monkeypatch.setattr(routine, "IO_BUDGET", 0.05)
+    monkeypatch.setattr(routine, "acquire", slow)
+    r = env.run(steps=[steps_mod.make("one")])
+    assert r.status == "no-access" and "lock" in r.reason
+    gate.set()
+    assert finished.wait(2)
+    from sb.lock import LockBusy
+    free = False
+    for _ in range(200):  # on_late(worker)가 끝나기를 잠깐 기다린다
+        try:
+            local_lock("personal", env.home).close()  # 같은 기기 flock이 풀렸다
+            free = not env.lock_exists()
+        except LockBusy:
+            free = False
+        if free:
+            break
+        threading.Event().wait(0.01)
+    assert free and not env.lock_exists()
