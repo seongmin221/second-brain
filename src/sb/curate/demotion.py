@@ -31,12 +31,15 @@ class DownGate:
         self.kept: Set[str] = {nid for nid, d in decisions["keep"].items() if str(d) >= keep_after}
         self.asked: Set[str] = set()       # 열린 질문에 나온 노트
         self.going_down: Set[str] = set()  # 그중 강등 질문(답하면 내려가 자리가 빔)
+        self.full_x: Set[str] = set()      # 열린 자리 부족 질문의 X
         for q in open_questions(ctx.cfg, ctx.log):
             for key in QUESTION_KEYS.get(q.kind, ()):
                 if q.payload.get(key):
                     self.asked.add(str(q.payload[key]))
             if q.kind == "demote" and q.payload.get("note_id"):
                 self.going_down.add(str(q.payload["note_id"]))
+            if q.kind == "promote_full" and q.payload.get("x"):
+                self.full_x.add(str(q.payload["x"]))
 
     def why_not(self, note: Note) -> Optional[str]:
         """내릴 후보가 될 수 없는 이유. 될 수 있으면 None."""

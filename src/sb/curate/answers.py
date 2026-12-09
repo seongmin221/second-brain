@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 
 from sb.config import Config
 from sb.curate.decisions import read_decisions, write_decisions
-from sb.curate.facts import id_list, load_notes, read_note, to_date
+from sb.curate.facts import id_list, load_notes, moved_by_run, read_note, to_date
 from sb.curate.indexes import lines_cap, write_important
 from sb.messenger import Question, answered_questions
 from sb.notes import NoteStore, OpError
@@ -120,8 +120,13 @@ def apply_effect(cfg: Config, store: NoteStore, q: Question, value: str, answere
         if value == "swap":
             # 목표(X 올림)가 되어야 대가(Y 내림)를 치른다 (리뷰 1 #3). X를 먼저 읽어 전제를 확인하고 먼저 올린다.
             # 그래서 X를 올릴 수 없으면 아무것도 바뀌지 않고, 중간에 끊기면 "X만 올라감"(다시 불리면 Y를 마저 내림)이다.
+            # Y를 내리는 것은 X를 이 답으로 올린 대가다 (리뷰 3). X가 다른 길(자리가 나서 정리가 올림, 손으로 옮김)로 이미
+            # 올라가 있으면 Y는 그대로 둔다. "이 답으로 올렸나"는 X의 move_tier 사본의 run_id(answer-<qid>)로 본다:
+            # 처리기가 X를 옮긴 뒤 끊겨 다시 불려도 같은 답이 올린 것이므로 Y를 마저 내린다(멱등).
             rx = _can_go_up(store, x) or _move(store, x, "important")
-            if rx in ("moved", "already"):
+            if rx == "already" and not moved_by_run(cfg.brain_root, x, store.run_id):
+                line = f"{josa(x_title, '은는')} 이미 장기기억에 있음 ({josa(y_title, '은는')} 그대로 둠)"
+            elif rx in ("moved", "already"):
                 ry = _move(store, y, "base")
                 line = f"{josa(y_title, '을를')} 내리고 {josa(x_title, '을를')} 올림" if ry in ("moved", "already") \
                     else f"{josa(x_title, '을를')} 올림 ({y_title}: {_why(ry)})"

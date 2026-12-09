@@ -82,9 +82,12 @@ class _View:
         for p in self.patterns.values():
             for o in id_list(p.meta.get("evidence")) + id_list(p.meta.get("counter_evidence")):
                 self.used.setdefault(o, set()).update(pattern_kinds(p.meta))
-        # 아직 어느 종류에든 붙일 수 있는 관찰(프롬프트에 보이는 것), 최근 것부터
-        self.unattached = sorted((n for i, n in self.obs.items() if len(self.used.get(i, ())) < len(KINDS)),
-                                 key=lambda n: (str(n.meta.get("created", "")), n.id), reverse=True)
+        # 아직 어느 종류에든 붙일 수 있는 관찰(프롬프트에 싣는 순서). 어느 패턴의 근거도 아닌 관찰이 먼저, 그다음 일부
+        # 종류에만 쓰인 관찰. 각각 최근 것부터 (리뷰 3): 관찰이 많아 PROMPT_CHARS를 넘어도 한 번도 근거가 안 된 관찰이
+        # 이미 쓰인 관찰에 밀려 영영 빠지지 않게 한다.
+        open_obs = [n for i, n in self.obs.items() if len(self.used.get(i, ())) < len(KINDS)]
+        newest = sorted(open_obs, key=lambda n: (str(n.meta.get("created", "")), n.id), reverse=True)
+        self.unattached = sorted(newest, key=lambda n: n.id in self.used)   # 안정 정렬: 안 쓰인 것 먼저
 
     def available(self, obs_id: str, kinds: Tuple[str, ...]) -> bool:
         return obs_id in self.obs and not (self.used.get(obs_id, set()) & set(kinds))

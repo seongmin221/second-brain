@@ -271,6 +271,12 @@ def last_tier_move(root: Path, note_id: str, tz: Optional[tzinfo]) -> Optional[T
     return best
 
 
+def moved_by_run(root: Path, note_id: str, run_id: str) -> bool:
+    """이 run(버튼 답이면 answer-<qid>)이 그 노트의 계층을 옮겼나. 옮길 때 남긴 move_tier 사본으로 본다."""
+    return any(data.get("action") == "move_tier" and data.get("run_id") == run_id
+               for data, _ in _versions(root, note_id))
+
+
 def update_count(root: Path, note_id: str) -> int:
     return sum(1 for data, _ in _versions(root, note_id) if data.get("action") == "update")
 

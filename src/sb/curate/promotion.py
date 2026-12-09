@@ -179,7 +179,11 @@ def promote(ctx: RunContext) -> StepResult:
     for c in order[:room]:
         n, reason = c.note, chosen[c.note.id]
         if important_fits(imp + [n], raised):
+            # 열린 자리 부족 질문의 X라도 자리가 났으면 대가 없이 올린다. 그 질문에 나중에 "바꾸기"로 답해도
+            # X가 이 답으로 오른 것이 아니므로 Y는 그대로다(answers의 바꾸기 효과). 보고에 그렇게 적는다.
             plan.add_move(n.id, "important", reason)
+            if n.id in gate.full_x:
+                plan.notes.append(f"승급: {n.path.stem} — 자리가 나서 올림. 열린 자리 부족 질문의 답은 다른 노트를 내리지 않음")
             imp.append(n)
             promoted += 1
             continue
