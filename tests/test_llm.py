@@ -154,3 +154,26 @@ def test_kill_running_skips_reaped(monkeypatch):
     monkeypatch.setattr(llm, "_RUNNING", {11: SimpleNamespace(returncode=0), 12: SimpleNamespace(returncode=None)})
     llm.kill_running()
     assert killed == [12]
+
+
+def test_exit_signal_during_spawn_is_deferred(tmp_path, monkeypatch):
+    """claude를 띄우는 중(등록 전)에 온 끝내는 신호는 미뤘다가, 등록한 뒤 그 그룹을 죽이고 끝낸다."""
+    import signal
+    import subprocess
+    killed, died = [], []
+    monkeypatch.setattr(llm, "kill_running", lambda: killed.append(sorted(llm._RUNNING)))
+    monkeypatch.setattr(llm, "_die", lambda signum: died.append(signum))
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda s, h: handlers.setdefault(s, h))
+    llm.kill_claude_on_exit_signals()
+    real_popen = subprocess.Popen
+
+    class SignalledPopen(real_popen):
+        def __init__(self, *a, **k):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)  # 띄우는 도중에 신호
+            super().__init__(*a, **k)
+    monkeypatch.setattr(subprocess, "Popen", SignalledPopen)
+    monkeypatch.setattr(llm, "_pending_signal", None)
+    llm.run_group(["/bin/sh", "-c", "exit 0"], input="", cwd=".", env={}, timeout=5)
+    assert died == [signal.SIGTERM]  # 등록한 뒤에 끝냄
+    assert killed[0] == [] and len(killed[1]) == 1  # 처리기 때는 몰랐고, 등록한 뒤 그 그룹을 죽임

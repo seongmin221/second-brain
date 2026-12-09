@@ -69,6 +69,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    child = 0;  /* 거둔 pid는 재사용될 수 있으므로 더 넘기지 않는다 */
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return 1;

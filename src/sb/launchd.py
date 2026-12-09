@@ -52,7 +52,8 @@ def launched(home: Path, argv: list) -> list:
 
 def build_launcher(app: Path, home: Path, run: Optional[Callable] = None) -> Tuple[bool, str]:
     """설치본의 sb-launcher.c를 빌드해 ~/.second-brain/bin/sb-launcher에 둔다. (쓸 수 있는 실행 파일이 있는지, 한 일 줄).
-    소스가 같으면 다시 빌드하지 않는다: 빌드할 때마다 서명(cdhash)이 바뀌어, 기기에서 준 접근 권한이 풀릴 수 있다.
+    소스와 빌드 방법(cc 플래그·서명 식별자)이 같으면 다시 빌드하지 않는다: 빌드할 때마다 서명(cdhash)이 바뀌어,
+    기기에서 준 접근 권한이 풀리고 macOS가 다시 물을 수 있다. 둘 중 하나를 바꾸면 모든 기기가 다시 빌드한다.
     빌드에 실패하면 있던 실행 파일을 그대로 쓴다. 없으면 False."""
     run = run or TOOL_RUN
     src = Path(app) / LAUNCHER_SRC
