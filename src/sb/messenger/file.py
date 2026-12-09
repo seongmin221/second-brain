@@ -16,7 +16,8 @@ class FileMessenger:
     def _append(self, obj: dict) -> str:
         try:
             try:
-                count = sum(1 for _ in open(self.path, encoding="utf-8"))
+                with open(self.path, encoding="utf-8") as f:  # 닫는다 (리뷰 4-8)
+                    count = sum(1 for _ in f)
             except FileNotFoundError:
                 count = 0
             append_jsonl(self.path, {"ts": _now_iso(), **obj})

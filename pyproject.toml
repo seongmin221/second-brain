@@ -9,3 +9,5 @@ dev = ["pytest"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
+# 닫지 않은 파일·소켓은 테스트 실패로 본다 (리뷰 4-8)
+filterwarnings = ["error::ResourceWarning", "error::pytest.PytestUnraisableExceptionWarning"]
