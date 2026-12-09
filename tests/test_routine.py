@@ -842,3 +842,38 @@ def test_doctor_survives_unreadable_waits(env, monkeypatch):
     lines = routine.doctor(env.cfg, NOW, sb_home=env.home, access=env.access, ping=env.ping,
                            run=lambda *a, **kw: __import__("types").SimpleNamespace(returncode=0))
     assert any(l.startswith("FAIL 다시 보는 상태를 읽지 못함") for l in lines)
+
+
+# ---- 리뷰 5-5 불변식: 결과는 일이 어떻게 됐는지로 정한다. 진짜 실패는 끝내기에서 저장소가 멈춰도 숨지 않는다 ----
+
+def _finish_stuck_at(monkeypatch, where):
+    def stuck(*a, **kw):
+        raise routine.StorageTimeout(f"{where}: 0.2초 안에 끝나지 않음")
+    if where == "report":
+        monkeypatch.setattr(routine.Report, "write", stuck)
+    elif where == "last-run":
+        monkeypatch.setattr(routine, "write_last_run", stuck)
+
+
+@pytest.mark.parametrize("work", ["ok", "step-error", "step-storage"])
+@pytest.mark.parametrize("finish", ["ok", "report", "last-run"])
+def test_outcome_follows_work_not_recording(env, steps_mod, monkeypatch, work, finish):
+    def body(ctx):
+        ctx.report.add("extract", _applied("A"), "r")
+        if work == "step-error":
+            raise ValueError("LLM 응답이 깨짐")
+        if work == "step-storage":
+            raise routine.StorageTimeout("노트 쓰기: 0.2초 안에 끝나지 않음")
+        return StepResult("ok")
+    _finish_stuck_at(monkeypatch, finish)
+    r = env.run(steps=[steps_mod.make("one", body)])
+    failed_mark = local_get(env.cfg, "failed", env.home)
+    if work == "step-error":
+        assert r.status == "failed" and r.reason.startswith("one:")
+        assert failed_mark == TODAY  # 진짜 실패: 오늘은 다시 하지 않는다(로컬 failed)
+        assert any("one에서 멈춤" in m.get("text", "") for m in env.messages())
+        assert ("남기지 못함" in r.reason) == (finish != "ok")
+    elif work == "step-storage" or finish != "ok":
+        assert r.status == "no-access" and failed_mark is None  # 저장소 때문: 다음 깨우기에 다시 본다
+    else:
+        assert r.status == "ran" and failed_mark is None and local_get(env.cfg, "done", env.home) == TODAY

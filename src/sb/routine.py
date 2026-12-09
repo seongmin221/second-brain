@@ -414,11 +414,14 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             lock.release_local()
         else:
             release(lock)
+    # 결과는 일이 어떻게 됐는지로 정한다. 기록을 남겼는지로 정하지 않는다 (리뷰 5-5).
+    # - 진짜 실패: 끝내기에서 저장소가 멈춰도 failed(종료 코드 1)다.
+    # - 저장소 멈춤 때문에 실패했거나, 일은 끝났는데 기록을 못 남김: 다시 볼 상태(storage).
     reason = f"{failed.step}: {failed.reason}" if failed is not None else ""
-    if not storage_ok:  # 기록(last-run·로컬 failed)을 남기지 못했으므로 실패가 아니라 다시 볼 상태다
+    if failed is not None and not failed.stuck:
+        return outcome("failed", reason + ("" if storage_ok else " (저장소가 응답하지 않아 보고·last-run을 남기지 못함)"))
+    if not storage_ok:
         return retry("storage", (reason + " " if reason else "") + "(저장소가 응답하지 않아 기록을 남기지 못함)")
-    if failed is not None:
-        return outcome("failed", reason)
     return outcome("ran", "끝남")
 
 
@@ -426,8 +429,10 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
             ctx: Optional[RunContext], messenger: Messenger, failed: Optional[_Failed], sb_home: Path,
             log: Callable[[str], None], notify: Callable[..., Optional[str]]) -> bool:
     """끝(성공·실패 공통): 보고 노트 → 보내기 → 실패 알림 → last-run → 로컬 표시. 하나가 실패해도 다음을 한다.
-    저장소 I/O는 시간 제한 안에서 하고, 한 번 시간이 지나면 저장소·메신저에 더 손대지 않고 로컬 로그만 남긴다
-    (로컬 표시도 남기지 않아 다음 깨우기에 다시 본다). 저장소가 끝까지 응답했으면 True."""
+    저장소 I/O는 시간 제한 안에서 하고, 한 번 시간이 지나면 저장소·보고 보내기에 더 손대지 않고 로컬 로그만 남긴다.
+    저장소가 끝까지 응답했으면 True.
+    진짜 실패(저장소 멈춤이 아닌 단계 실패)는 저장소가 멈춰도 숨기지 않는다 (리뷰 5-5): 실패 알림(글만, 저장소를
+    쓰지 않음)을 보내고 로컬 failed를 남긴다. 저장소 멈춤 때문에 실패한 실행은 로컬 표시 없이 다음 깨우기에 다시 본다."""
     io = _Io(log, ok=not (failed is not None and failed.stuck))
     if report is None and failed is not None:
         try:
@@ -466,8 +471,9 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
             except Exception as e:
                 log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
     _send_questions(cfg, today, ctx, messenger, ref, log, io)
-    if failed is not None and io.ok:
-        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})")
+    real_failure = failed is not None and not failed.stuck
+    if real_failure and io.ok:
+        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})")  # type: ignore[union-attr]
 
     try:
         io(lambda: write_last_run(cfg, LastRun(today, cfg.device, __version__, run_id, now.isoformat(),
@@ -475,13 +481,15 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
                                                failed.step if failed else None)), "last-run 쓰기")
     except Exception as e:
         log(f"last-run을 쓰지 못함: {type(e).__name__}: {e}")
-    if not io.ok:
-        return False
-    try:
-        local_set(cfg, "failed" if failed else "done", today, sb_home)
-    except OSError as e:
-        log(f"로컬 표시를 쓰지 못함: {e}")
-    return True
+    if not io.ok and real_failure:
+        notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})."  # type: ignore[union-attr]
+               " 저장소도 응답하지 않아 보고·기록을 남기지 못함")
+    if io.ok or real_failure:
+        try:
+            local_set(cfg, "failed" if failed else "done", today, sb_home)
+        except OSError as e:
+            log(f"로컬 표시를 쓰지 못함: {e}")
+    return io.ok
 
 
 def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenger: Messenger,
