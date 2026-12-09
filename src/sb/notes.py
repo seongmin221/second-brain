@@ -213,6 +213,19 @@ class NoteStore:
     def _in_archive(self, path: Path) -> bool:
         return self.rel(path).split("/", 1)[0] == "archive"
 
+    @staticmethod
+    def _move_then_write(src: Path, dst: Path, text: str) -> None:
+        """옮긴 뒤 쓴다. 옮기기가 실패하면 아무것도 바뀌지 않고, 쓰기가 실패하면 원래 자리로 되돌린다 (리뷰 1-7)."""
+        move(src, dst)
+        try:
+            atomic_write_text(dst, text)
+        except BaseException:
+            try:
+                move(dst, src)
+            except OSError:
+                pass
+            raise
+
     def move_tier(self, note_id: str, to_tier: str) -> Applied:
         self._ensure_scanned()
         if to_tier not in TIERS:
@@ -229,8 +242,7 @@ class NoteStore:
             raise OpError(f"옮길 곳에 이미 파일이 있음: {self.rel(dst)}")
         meta = {**note.meta, "tier": to_tier, "modified": self._today()}
         version = self._save_version(note.id, "move_tier", note.path, text)
-        atomic_write_text(note.path, dump(meta, note.body))
-        move(note.path, dst)
+        self._move_then_write(note.path, dst, dump(meta, note.body))
         self.ids[note.id] = dst
         return self._applied("move_tier", Note(note.id, dst, meta, note.body), dst, note.path, version)
 
@@ -244,8 +256,7 @@ class NoteStore:
         dst = self._free_name(self.root / "archive", note.path.stem, set())
         meta = {**note.meta, "archived_at": self._today(), "archived_reason": reason}
         version = self._save_version(note.id, "archive", note.path, text)
-        atomic_write_text(note.path, dump(meta, note.body))
-        move(note.path, dst)
+        self._move_then_write(note.path, dst, dump(meta, note.body))
         self.ids[note.id] = dst
         return self._applied("archive", Note(note.id, dst, meta, note.body), dst, note.path, version)
 

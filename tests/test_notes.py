@@ -275,3 +275,37 @@ def test_op_schema_is_json():
     text = json.dumps(OP_SCHEMA)
     branches = OP_SCHEMA.get("oneOf") or OP_SCHEMA.get("anyOf")
     assert {b["properties"]["op"]["enum"][0] for b in branches} == {"create", "update"} and text
+
+
+@pytest.mark.parametrize("op", ["move_tier", "archive"])
+def test_move_failure_keeps_note(store, brain, monkeypatch, op):
+    """리뷰 1-7: 옮기기가 실패하면 원래 파일의 tier·보관 표시가 바뀌지 않는다."""
+    import sb.notes
+    a = store.create(_lesson())
+    original = (brain / a.path).read_text()
+
+    def broken(src, dst):
+        raise OSError("옮기지 못함")
+    monkeypatch.setattr(sb.notes, "move", broken)
+    with pytest.raises(OSError):
+        store.move_tier(a.note_id, "important") if op == "move_tier" else store.archive(a.note_id, "제외")
+    assert (brain / a.path).read_text() == original and store.ids[a.note_id] == brain / a.path
+
+
+@pytest.mark.parametrize("op", ["move_tier", "archive"])
+def test_write_failure_after_move_moves_back(store, brain, monkeypatch, op):
+    import sb.notes
+    a = store.create(_lesson())
+    original = (brain / a.path).read_text()
+
+    real = sb.notes.atomic_write_text
+
+    def broken(path, text):
+        if str(path).endswith(".md"):  # 보관본(json)은 쓰고, 노트 쓰기만 실패
+            raise OSError("쓰지 못함")
+        real(path, text)
+    monkeypatch.setattr(sb.notes, "atomic_write_text", broken)
+    with pytest.raises(OSError):
+        store.move_tier(a.note_id, "important") if op == "move_tier" else store.archive(a.note_id, "제외")
+    assert (brain / a.path).read_text() == original
+    assert not (brain / "important" / (brain / a.path).name).exists() and not list((brain / "archive").glob("*.md"))
