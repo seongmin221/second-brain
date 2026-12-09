@@ -713,3 +713,42 @@ def test_quoted_flow_text_is_writable(tmp_path):
     store = NoteStore(tmp_path, RUN, NOW)
     store.update(UpdateOp("n1", {"summary": "새"}, None, "r"))
     assert 'related: "[[노트]]"' in (tmp_path / "base" / "n.md").read_text()
+
+
+# ---- 리뷰 6-8·9 불변식: create와 update는 값 없는 특수 필드를 같게 다루고, 필수 필드는 비울 수 없다 ----
+
+from sb.notes import REQUIRED_FIELDS  # noqa: E402
+
+_EMPTY = [None, "", "   "]
+
+
+@pytest.mark.parametrize("note_type", TYPES)
+def test_special_fields_empty_rejected_on_create_and_update(tmp_path, note_type):
+    store = NoteStore(tmp_path / "b", "run", NOW)
+    a = store.create(CreateOp(note_type, "t", "s", "", {}, "r", "proj" if note_type == "project" else None))
+    special = list(SCRIPT_FIELDS) + list(REQUIRED_FIELDS[note_type])
+    for field in special:
+        for empty in _EMPTY:
+            create = {"op": "create", "type": note_type, "title": "u", "summary": "s", "body": "", "reason": "r",
+                      "meta": {field: empty}, "project": "proj2" if note_type == "project" else None}
+            if field == "project":  # 작업 일지의 project는 최상위에서 온다: 거기를 비운다
+                create["meta"], create["project"] = {}, empty
+            with pytest.raises(OpError):
+                store.create(parse_op(create))
+            update = {"op": "update", "id": a.note_id, "meta": {field: empty}, "body": None, "reason": "r"}
+            with pytest.raises(OpError):
+                store.update(parse_op(update))
+    meta = parse((store.root / a.path).read_text())[0]
+    for field in REQUIRED_FIELDS[note_type]:
+        assert meta.get(field) not in (None, ""), (note_type, field)
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "..", "/"])
+def test_project_log_keeps_project(tmp_path, value):
+    """작업 일지의 project는 경로가 되므로 지우거나 비우거나 파일 이름으로 쓸 수 없는 값으로 바꿀 수 없다."""
+    store = NoteStore(tmp_path, RUN, NOW)
+    a = store.create(CreateOp("project", "p", "s", "", {}, "r", "proj"))
+    with pytest.raises(OpError, match="필수 필드 project"):
+        store.update(UpdateOp(a.note_id, {"project": value}, None, "r"))
+    with pytest.raises(OpError):
+        store.create(CreateOp("project", "q", "s", "", {}, "r", value))

@@ -386,6 +386,11 @@ ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
     "project": ("type", "summary", "project"),
 }
 _ALL_FIELDS = sorted({k for v in ALLOWED_FIELDS.values() for k in v})
+# type별 필수 필드: create 때 꼭 있어야 하고 update로 지우거나 비울 수 없다 (리뷰 6-9). 모든 노트의 type·summary,
+# 그리고 경로가 되는 작업 일지의 project. 설계 "노트 스키마" 표의 나머지 필드는 type이 가질 수 있는 필드다.
+_COMMON_REQUIRED = ("type", "summary")
+REQUIRED_FIELDS: Dict[str, Tuple[str, ...]] = {t: _COMMON_REQUIRED + (("project",) if t == "project" else ())
+                                               for t in ALLOWED_FIELDS}
 
 
 class OpError(Exception):
@@ -500,31 +505,38 @@ def _check_value(key: str, v: object) -> None:
         raise OpError(f"meta.{key}: 유한한 수가 아님 ({v!r})")
 
 
+def _missing(key: str, v: object) -> bool:
+    """필수 필드가 비었는가. project는 파일 이름이 되므로 sanitize_title 뒤에 남는 글이 있어야 한다."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return True
+    return key == "project" and not sanitize_title(str(v))
+
+
 def _check_fields(note_type: Optional[str], fields: object, *, creating: bool) -> dict:
     """LLM이 정하는 노트 필드를 검사하는 유일한 곳 (리뷰 4-6). create는 최상위 필드(type·summary·project)까지
     합친 최종 필드를, update는 바꿀 필드를 넘긴다. note_type이 None이면(모양만 보는 parse_op update) 모든 type의
     필드를 허용 범위로 본다. 검사를 지난 필드를 새 dict로 돌려준다.
     값이 None이면 "값 없음"이다(리뷰 5-2): create에서는 그 키를 두지 않고, update에서는 그 키를 지운다.
-    그 type에 없는 키의 None은 쓸 것도 지울 것도 없으므로 뺀다(스크립트 필드·type은 값이 없어도 거부)."""
+    create와 update가 같은 순서로 본다 (리뷰 6-8): 스크립트 필드와 type 변경은 값이 없어도 거부하고, type별 필수
+    필드(REQUIRED_FIELDS)는 지우거나 비울 수 없다 (리뷰 6-9). 그 type에 없는 키의 None은 쓸 것도 지울 것도 없어 뺀다."""
     if not isinstance(fields, dict):
         raise OpError("meta가 객체가 아님")
     if note_type is not None and note_type not in ALLOWED_FIELDS:
         raise OpError(f"모르는 type: {note_type!r}")
     allowed = ALLOWED_FIELDS[note_type] if note_type is not None else tuple(_ALL_FIELDS)
+    required = REQUIRED_FIELDS[note_type] if note_type is not None else _COMMON_REQUIRED
     out = {}
     for k, v in fields.items():
         if k in SCRIPT_FIELDS:
             raise OpError(f"스크립트 전용 필드: {k}")
-        if v is None and k not in allowed and k != "type":
-            continue
-        if v is None and creating and k not in ("type", "summary"):
+        if k == "type" and (not creating or v != note_type):
+            raise OpError("type은 바꿀 수 없음")
+        if k in required and _missing(k, v):
+            raise OpError(f"{note_type or ''} 노트의 필수 필드 {k}는 지우거나 비울 수 없음".lstrip())
+        if v is None and (creating or k not in allowed):
             continue
         if k not in allowed:
             raise OpError(f"{note_type or '이'} 노트에 쓸 수 없는 필드: {k}")
-        if k == "type" and (not creating or v != note_type):
-            raise OpError("type은 바꿀 수 없음")
-        if k == "summary" and (v is None or not str(v).strip()):
-            raise OpError("summary가 비어 있음 (지울 수 없음)")
         _check_value(k, v)
         out[k] = v
     return out
@@ -543,8 +555,9 @@ def _create_fields(op: "CreateOp") -> dict:
             raise OpError("project가 최상위와 meta에 다르게 있음")
         fields["project"] = op.project
     fields = _check_fields(op.type, fields, creating=True)
-    if op.type == "project" and not sanitize_title(str(fields.get("project") or "")):
-        raise OpError("project 노트에 project 이름이 없음")
+    for k in REQUIRED_FIELDS.get(op.type, ()):
+        if k not in fields:
+            raise OpError(f"{op.type} 노트의 필수 필드 {k}가 없음")
     return fields
 
 
@@ -591,9 +604,7 @@ def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
         project = obj.get("project")
         if project is not None and not isinstance(project, str):
             raise OpError("project가 글이 아님")
-        meta = obj.get("meta") if obj.get("meta") is not None else {}
-        if isinstance(meta, dict):  # create에서 값 없음은 키가 없는 것이다
-            meta = {k: v for k, v in meta.items() if v is not None}
+        meta = obj.get("meta") if obj.get("meta") is not None else {}  # 값 없음 처리는 _check_fields가 한다 (리뷰 6-8)
         op = CreateOp(note_type, _str_field(obj, "title", False), _str_field(obj, "summary", False),
                       _str_field(obj, "body"), meta, _str_field(obj, "reason"), project)
         _create_fields(op)
