@@ -104,12 +104,15 @@ function run(argv) {
 - 권한 창이 떠 있던 17:40에 Stop hook이 깨운 루틴은 ping이 120초 시간 초과로 실패해, 그날 실패로 표시됐다. 로컬 `failed` 표시를 지우고 다시 깨웠다.
 - 그래서 `doctor --launchd`는 시간 초과에 "권한 확인 창이 떠 있으면 허용하라"는 안내를 붙인다.
 
-**doctor가 남긴 claude.** `doctor --launchd`가 시간 초과로 job을 지우면(SIGTERM), python만 죽고 새 세션의 `claude -p`가 남았다. 지금은 다음과 같이 고쳤다.
-- `sb routine`·`sb bot`은 SIGTERM·SIGHUP을 받으면 돌고 있는 claude 그룹을 죽이고, 기본 동작대로 바로 끝난다.
-- `llm.run_group`은 시간 초과나 예외(Ctrl-C 포함)로 기다림이 끝나도 claude 그룹을 죽인다.
-- 신호 때 lock까지 풀려고 예외(SystemExit)를 던지는 방식은 리뷰 두 번 만에 버렸다. lock을 잡거나 갱신하거나 푸는 도중에 끊기면 lock이 남거나 되살아났다.
-  - 루틴이 lock을 쥔 동안에는 같은 기기 flock 때문에 `sb install`이 루틴을 내리지 않는다. 그 사이의 SIGTERM은 로그아웃·종료뿐이다.
-  - 그때 남은 lock은 죽은 실행처럼 TTL 뒤에 넘겨받는다.
+**신호 처리는 하지 않는다.**
+- 진단 중에 launchd job을 지운 뒤 `claude -p`가 남은 것을 봤다.
+  - 그때 `claude`는 권한 확인 창 때문에 커널 안에서 멈춰 있었고, 진단 스크립트도 프로세스를 `pkill`로 죽이고 있었다. 운영 코드의 SIGTERM 때문이라는 근거는 약했다.
+- 신호 처리(lock 풀기, claude 함께 끄기)를 넣어 봤지만, 리뷰 네 번 동안 끊길 지점과 늦어지는 지점이 계속 나왔다.
+- 실제 빈도를 따져 모두 뺐다(사용자 결정 A1).
+  - 루틴이 lock을 쥔 동안에는 같은 기기 flock 때문에 `sb install`이 루틴을 내리지 않는다. 그 사이의 SIGTERM은 로그아웃·종료·손으로 `kill`뿐이다.
+  - 그때 python은 기본 동작대로 바로 끝나고, 남은 lock은 TTL 뒤에 넘겨받는다.
+  - `claude`는 읽기 도구만 있어 잠깐 더 돌다 끝나도 해가 없다.
+- 남긴 것: `llm.run_group`은 시간 초과나 예외(Ctrl-C 포함)로 기다림이 끝나면 claude 그룹을 죽이고, 파이프는 5초만 기다린다.
 
 **해석과 남은 것.**
 - macOS는 파일 접근 권한을 job의 첫 프로그램(responsible process) 기준으로 본다. 그 첫 프로그램이 Apple 서명 `python3`·`sh`이면 묻지도 않고 막는다. `sb-launcher`이면 iCloud Drive는 묻지 않고 허용했고, 데스크탑은 확인 창을 띄웠다. 첫 실험 때 데스크탑이 됐던 것은 그때 뜬 창이 허용됐기 때문으로 보인다.

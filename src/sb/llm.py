@@ -13,7 +13,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, List, Optional
 
 from sb.config import SB_HOME
 
@@ -55,27 +55,14 @@ def build_argv(schema: dict, brain_root: Path, model: str, max_turns: int) -> Li
 
 
 KILL_WAIT = 5.0  # 그룹을 죽인 뒤 출력 파이프가 닫히기를 기다리는 시간
-_RUNNING: Dict[int, subprocess.Popen] = {}  # 돌고 있는 claude 그룹(pid = pgid)
-_spawning = 0  # claude를 띄우는 중인 run_group 수
-_pending_signal: Optional[int] = None  # 띄우는 동안 받아 미룬 끝내는 신호
 
 
 def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: float) -> subprocess.CompletedProcess:
     """subprocess.run과 같지만, 기다림이 어떤 까닭으로든 끝나면(시간 초과, 예외) 프로세스 그룹 전체를 죽인다.
     시간 초과는 subprocess.TimeoutExpired. claude는 새 세션(그룹)에서 띄우므로 부른 프로세스만 끝나면 claude가 남는다.
-    돌고 있는 동안은 _RUNNING에 올려, 끝내는 신호를 받으면 함께 죽인다(kill_claude_on_exit_signals).
     claude가 띄운 자식이 출력 파이프를 붙잡고 있어도 오래 기다리지 않는다."""
-    global _spawning
-    _spawning += 1  # 띄우는 동안 온 끝내는 신호는 등록한 뒤로 미룬다 (등록 전이면 죽일 그룹을 모른다)
-    try:
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                text=True, cwd=cwd, env=env, start_new_session=True)
-        _RUNNING[proc.pid] = proc
-    finally:
-        _spawning -= 1
-        if _pending_signal is not None:
-            kill_running()
-            _die(_pending_signal)
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, cwd=cwd, env=env, start_new_session=True)
     try:
         out, err = proc.communicate(input, timeout=timeout)
     except BaseException:
@@ -91,46 +78,7 @@ def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: floa
                     f.close()
             proc.wait()
         raise
-    finally:
-        _RUNNING.pop(proc.pid, None)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
-
-
-def kill_running() -> None:
-    """돌고 있는 claude 그룹을 모두 죽인다. 이미 거둔(returncode가 있는) 것은 pid가 재사용됐을 수 있어 건너뛴다."""
-    for pid, proc in list(_RUNNING.items()):
-        if proc.returncode is None:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
-
-
-EXIT_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
-
-
-def kill_claude_on_exit_signals() -> None:
-    """launchd가 job을 내리거나 지울 때 보내는 SIGTERM(sb-launcher가 넘기는 HUP도)에 claude 그룹을 함께 죽인다.
-    claude는 새 세션에서 띄우므로, 기본 동작대로 python만 죽으면 claude가 남는다(D91 진단에서 doctor가 남김).
-    그룹을 죽인 뒤에는 기본 동작으로 바로 끝난다. 예외를 던지지 않으므로 lock 잡기·풀기 도중에 끊기는 일이
-    더 생기지 않는다. 쥐고 있던 클라우드 lock은 죽은 실행처럼 TTL 뒤 다음 실행이 넘겨받는다.
-    SIGINT(Ctrl-C)는 손대지 않는다: KeyboardInterrupt가 run_group의 except에서 그룹을 죽인다.
-    launchd가 띄우는 명령(routine run, doctor --ping-only, bot)에서만 main 스레드에서 부른다. 손으로 실행한
-    doctor --launchd는 finally에서 제출한 job을 지워야 하므로 걸지 않는다."""
-    def handler(signum: int, frame: object) -> None:
-        global _pending_signal
-        kill_running()
-        if _spawning:  # claude를 띄우는 중: run_group이 등록한 뒤 죽이고 끝낸다
-            _pending_signal = signum
-            return
-        _die(signum)
-    for s in EXIT_SIGNALS:
-        signal.signal(s, handler)
-
-
-def _die(signum: int) -> None:
-    signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
 
 
 def _parse(stdout: str) -> dict:

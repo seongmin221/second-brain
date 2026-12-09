@@ -108,72 +108,32 @@ def test_ping(tmp_path, fake):
         ping(tmp_path)
 
 
-# ---- D91 진단에서 찾음: launchd가 job을 지우면(SIGTERM) claude가 남았다 ----
+# ---- run_group: 기다림이 어떻게 끝나든 claude 그룹을 남기지 않는다 ----
 
-@pytest.mark.parametrize("sig", ["SIGTERM", "SIGHUP"])
-def test_exit_signal_kills_claude_group(tmp_path, sig):
-    """끝내는 신호에 python은 예전처럼 바로 끝나고, 새 그룹에서 띄운 claude(여기서는 sh)도 함께 죽는다."""
+def test_run_group_kills_group_on_interrupt(tmp_path, monkeypatch):
+    """시간 초과뿐 아니라 Ctrl-C(KeyboardInterrupt)로 기다림이 끝나도 claude 그룹을 죽인다."""
     import os
     import signal
     import subprocess
     pidfile = tmp_path / "child.pid"
-    src = Path(__file__).resolve().parent.parent / "src"
-    code = (
-        "import os, sys\n"
-        f"sys.path.insert(0, {str(src)!r})\n"
-        "from sb import llm\n"
-        "llm.kill_claude_on_exit_signals()\n"
-        f"llm.run_group(['/bin/sh', '-c', 'echo $$ > {pidfile}; sleep 60'], input='', cwd='.',"
-        " env=dict(os.environ), timeout=100)\n"
-    )
-    proc = subprocess.Popen([sys.executable, "-c", code])
-    deadline = time.monotonic() + 10
-    while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
-        time.sleep(0.05)
+    real = subprocess.Popen.communicate
+
+    def interrupted(self, input=None, timeout=None):
+        if timeout != llm.KILL_WAIT:  # 첫 기다림: 자식이 뜬 뒤 끊긴다
+            deadline = time.monotonic() + 10
+            while not (pidfile.exists() and pidfile.read_text().strip()) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            raise KeyboardInterrupt
+        return real(self, input, timeout)
+    monkeypatch.setattr(subprocess.Popen, "communicate", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        llm.run_group(["/bin/sh", "-c", f"echo $$ > {pidfile}; sleep 60"], input="", cwd=".", env={}, timeout=100)
     child = int(pidfile.read_text())
-    signum = getattr(signal, sig)
-    proc.send_signal(signum)
-    assert proc.wait(timeout=10) == -signum  # 기본 동작으로 끝남 (finally·예외 없음)
     for _ in range(100):
         try:
             os.kill(child, 0)
         except ProcessLookupError:
-            break
+            return
         time.sleep(0.05)
-    else:
-        os.kill(child, signal.SIGKILL)
-        pytest.fail("끝내는 신호 뒤에도 claude 그룹이 남음")
-
-
-def test_kill_running_skips_reaped(monkeypatch):
-    """거둔 프로세스의 pid는 재사용됐을 수 있으므로 죽이지 않는다."""
-    import os
-    from types import SimpleNamespace
-    killed = []
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: killed.append(pid))
-    monkeypatch.setattr(llm, "_RUNNING", {11: SimpleNamespace(returncode=0), 12: SimpleNamespace(returncode=None)})
-    llm.kill_running()
-    assert killed == [12]
-
-
-def test_exit_signal_during_spawn_is_deferred(tmp_path, monkeypatch):
-    """claude를 띄우는 중(등록 전)에 온 끝내는 신호는 미뤘다가, 등록한 뒤 그 그룹을 죽이고 끝낸다."""
-    import signal
-    import subprocess
-    killed, died = [], []
-    monkeypatch.setattr(llm, "kill_running", lambda: killed.append(sorted(llm._RUNNING)))
-    monkeypatch.setattr(llm, "_die", lambda signum: died.append(signum))
-    handlers = {}
-    monkeypatch.setattr(signal, "signal", lambda s, h: handlers.setdefault(s, h))
-    llm.kill_claude_on_exit_signals()
-    real_popen = subprocess.Popen
-
-    class SignalledPopen(real_popen):
-        def __init__(self, *a, **k):
-            handlers[signal.SIGTERM](signal.SIGTERM, None)  # 띄우는 도중에 신호
-            super().__init__(*a, **k)
-    monkeypatch.setattr(subprocess, "Popen", SignalledPopen)
-    monkeypatch.setattr(llm, "_pending_signal", None)
-    llm.run_group(["/bin/sh", "-c", "exit 0"], input="", cwd=".", env={}, timeout=5)
-    assert died == [signal.SIGTERM]  # 등록한 뒤에 끝냄
-    assert killed[0] == [] and len(killed[1]) == 1  # 처리기 때는 몰랐고, 등록한 뒤 그 그룹을 죽임
+    os.kill(child, signal.SIGKILL)
+    pytest.fail("끊긴 뒤에도 claude 그룹이 남음")
