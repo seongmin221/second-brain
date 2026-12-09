@@ -4,6 +4,8 @@ import json
 
 import pytest
 
+import sb
+
 from sb.config import Config
 from sb.notes import Applied
 from sb.report import Report, find_by_message_ref, load_items, mark_excluded
@@ -92,7 +94,7 @@ def test_markdown_sections_and_links(tmp_path):
     assert md.startswith("# 2026-12-07 보고 (개인)\n\n## 장기기억 승급\n1. [[A]] — ra\n2. [[B]] — rb\n")
     assert "## 단기기억\n### 관찰\n3. [[o1]] — x\n4. [[o2]] — x\n### 지식\n5. [[l1]] — x\n### 일지\n6. [[p1]] — x\n" in md
     assert "## 정리 (lint·보관)\n7. [[m1]] — 고침: 합침\n" in md
-    assert "## 실행\n- 기기 mac-mini-seongmin, sb 0.2.0, 실행 " + RUN in md
+    assert f"## 실행\n- 기기 mac-mini-seongmin, sb {sb.__version__}, 실행 " + RUN in md
 
 
 def test_failure_in_markdown(tmp_path):
