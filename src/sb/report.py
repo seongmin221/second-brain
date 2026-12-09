@@ -119,6 +119,11 @@ class Report:
         self._save()
         return list(self.items)
 
+    def save(self) -> None:
+        """번호를 매기지 않고 저장한다. 다시 읽으면 번호 없는 항목이고, 보고를 쓸 때 finalize가 단계 순서로 번호를
+        매긴다. 단계가 중간에 끊겨도 그때까지 더한 항목을 잃지 않게 한다 (2a D1)."""
+        self._save()
+
     def _save(self) -> None:
         write_json(_json_path(self.cfg, self.date), {
             "v": 1, "date": self.date, "purpose": self.cfg.purpose, "runs": self.runs,

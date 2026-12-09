@@ -47,6 +47,7 @@ class NoteStore:
         self.copy_kinds: Dict[Path, str] = {}  # 사본 모양 이름의 노트 → COPY·UNKNOWN·SUSPECT (보고용)
         self.files: List[Path] = []  # 마지막 scan이 본 노트 파일 전부
         self.problems: List[str] = []
+        self._reserved: Set[str] = set()  # reserve_id로 미리 정한 id
         self._scanned = False
 
     # ---- 읽기 ----
@@ -148,8 +149,16 @@ class NoteStore:
         alphabet = string.ascii_lowercase + string.digits
         while True:
             note_id = f"{self.now:%Y%m%d}-" + "".join(random.choice(alphabet) for _ in range(4))
-            if note_id not in self.ids and note_id not in self.duplicates:
+            if note_id not in self.ids and note_id not in self.duplicates and note_id not in self._reserved:
                 return note_id
+
+    def reserve_id(self) -> str:
+        """새 노트 id를 미리 정한다(파일은 쓰지 않음). 2a가 판단을 저장할 때 정해 두고 create(note_id=)로 쓴다.
+        그래서 끊긴 뒤 다시 적용해도 같은 노트를 두 번 만들지 않는다 (2a D1)."""
+        self._ensure_scanned()
+        note_id = self._new_id()
+        self._reserved.add(note_id)
+        return note_id
 
     def _free_name(self, folder: Path, stem: str, taken: Set[str]) -> Path:
         """taken(소문자 이름)과 folder 안 파일과 겹치지 않고 충돌 사본 모양도 아닌 이름. 아니면 " (2)", " (3)"…을
@@ -202,8 +211,11 @@ class NoteStore:
         return Applied(action, note.id, self.rel(path), self.rel(prev) if prev is not None else None, version,
                        path.stem, str(note.meta.get("type", "")))
 
-    def create(self, op: CreateOp) -> Applied:
+    def create(self, op: CreateOp, note_id: Optional[str] = None) -> Applied:
+        """note_id가 있으면 그 id로 만든다(reserve_id로 미리 정한 것). 이미 있는 id면 OpError."""
         self._ensure_scanned()
+        if note_id is not None and (note_id in self.ids or note_id in self.duplicates):
+            raise OpError(f"이미 있는 노트 id: {note_id}")
         fields = _create_fields(op)  # 최종 meta에 들어갈 LLM 필드 전체를 한 번에 검사한다 (리뷰 4-6)
         names = self.names()
         if op.type == "project":
@@ -218,7 +230,8 @@ class NoteStore:
             if not stem:
                 raise OpError(f"파일 이름으로 쓸 수 없는 title: {op.title!r}")
             path = self._free_name(self.root / "base", stem, names)
-        note_id = self._new_id()
+        if note_id is None:
+            note_id = self._new_id()
         today = self._today()
         meta = {"id": note_id, "tier": "base", "created": today, "modified": today,
                 **{k: v for k, v in fields.items() if v is not None}}  # 스크립트 필드 + 검사한 필드뿐
@@ -485,11 +498,11 @@ def project_log_path(brain_root: Path, project: str) -> Optional[Path]:
 
 
 def sanitize_title(title: str) -> str:
-    """금지 문자·제어 문자를 공백으로, 공백을 하나로, 앞뒤 공백과 점을 다듬고 80자에서 자른다."""
+    """금지 문자·제어 문자를 공백으로, 공백을 하나로, 앞뒤 공백과 점을 다듬고 80자에서 자른다.
+    두 번 적용해도 같다(멱등): 작업 일지 경로를 만드는 쪽과 읽는 쪽이 같은 이름을 얻는다 (carryover nit 5)."""
     s = _FORBIDDEN_CHARS.sub(" ", str(title))
-    s = re.sub(r"\s+", " ", s).strip().strip(".").strip()
-    s = s[:80].strip().rstrip(".").strip()
-    return s
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    return s[:80].rstrip(" .")
 
 
 def _check_value(key: str, v: object) -> None:
@@ -546,10 +559,12 @@ def _create_fields(op: "CreateOp") -> dict:
     """create의 최종 LLM 필드: 최상위 type·summary·project + meta. 같은 필드를 두 곳에 두지 못한다."""
     if not isinstance(op.meta, dict):
         raise OpError("meta가 객체가 아님")
+    # meta의 None은 "값 없음"이라 최상위 값을 덮지 않고 op를 거부하지도 않는다 (carryover important 2)
+    meta = {k: v for k, v in op.meta.items() if not (k in ("type", "summary") and v is None)}
     for k in ("type", "summary"):
-        if k in op.meta:
+        if k in meta:
             raise OpError(f"{k}는 meta가 아니라 최상위에 둔다")
-    fields = {"type": op.type, "summary": op.summary, **op.meta}
+    fields = {"type": op.type, "summary": op.summary, **meta}
     if op.project is not None:
         if op.meta.get("project") not in (None, op.project):
             raise OpError("project가 최상위와 meta에 다르게 있음")

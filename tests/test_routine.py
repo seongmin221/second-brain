@@ -146,7 +146,8 @@ def test_stub_run_writes_last_run(env):
     log = env.log_text()
     for name, _ in routine.STEPS:
         assert f"단계 {name}" in log
-    assert "단계 extract: skipped 아직 없음" in log
+    assert "단계 extract: ok 새 수집함 없음" in log  # 2a가 채움. 수집함이 비면 아무것도 쓰지 않는다
+    assert "단계 sessions: ok 옮긴 세션 0개" in log
 
 
 def test_steps_in_order_with_refresh(env, steps_mod):

@@ -152,3 +152,23 @@ def test_message_refs_accumulate_and_old_format(tmp_path):
                                 "failures": [], "message_ref": "old-1"}))
     assert find_by_message_ref(cfg, "old-1") == "2026-12-06"
     assert Report(cfg, "2026-12-06", None, None).message_refs == ["old-1"]
+
+
+# ---- 2a D1: 단계 중간 저장(번호 없이)과 나중 번호 매기기 ----
+
+def test_report_save_keeps_unnumbered(tmp_path):
+    r = _report(tmp_path)
+    r.add("extract", _ap("e1"), "x")
+    r.save()
+    again = _report(tmp_path, run="run-2")
+    assert [(i.n, i.title) for i in again.items] == [(0, "e1")]
+    assert [x["run_id"] for x in again.runs] == [RUN, "run-2"]
+    assert [(i.n, i.title) for i in again.finalize()] == [(1, "e1")]
+
+
+def test_report_save_then_other_stage_numbers_in_order(tmp_path):
+    r = _report(tmp_path)
+    r.add("extract", _ap("e1"), "x")
+    r.save()
+    r.add("promote", _ap("p1", action="move_tier"), "y")
+    assert [(i.n, i.title) for i in r.finalize()] == [(1, "p1"), (2, "e1")]

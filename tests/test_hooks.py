@@ -534,3 +534,58 @@ def test_stop_hook_no_kick_without_brain(cfg_path, brain, log_dir, kicks):
     brain.rmdir()
     out = run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
     assert out == "" and kicks == [] and errors(log_dir) == []
+
+
+# --- 수집함 항목의 project (2a 결정 2): 그 기기에서 계산해 적는다 ---
+
+@pytest.mark.parametrize("layout,cwd,expected", [
+    ("repo", "repo/src", "repo"),                      # git 저장소 안 하위 폴더 → 저장소 이름
+    ("worktree", "wt/feature-x", "second-brain"),      # git worktree → 본 저장소 이름 (다른 기기는 계산 못 함)
+    ("plain", "plain/notes", "notes"),                 # git 밖 → 폴더 이름
+    ("missing", "", None),                             # cwd 없음 → 키 없음
+])
+def test_entry_has_project(cfg_path, brain, log_dir, tmp_path, layout, cwd, expected):
+    work = tmp_path / "w"
+    (work / "repo" / ".git").mkdir(parents=True)
+    (work / "repo" / "src").mkdir()
+    (work / "second-brain" / ".git" / "worktrees" / "feature-x").mkdir(parents=True)
+    (work / "wt" / "feature-x").mkdir(parents=True)
+    (work / "wt" / "feature-x" / ".git").write_text(
+        f"gitdir: {work / 'second-brain' / '.git' / 'worktrees' / 'feature-x'}\n", encoding="utf-8")
+    (work / "plain" / "notes").mkdir(parents=True)
+    payload = prompt_payload(prompt="안녕", cwd=str(work / cwd) if cwd else "")
+    run_hook("user-prompt", json.dumps(payload), {}, NOW, cfg_path, log_dir)
+    e = read_lines(inbox(brain))[0]
+    assert e.get("project") == expected
+    assert ("project" in e) == (expected is not None)
+
+
+# --- 리뷰 1-6 불변식: cwd 값이 무엇이든 수집 줄은 남고, project 계산 실패는 project만 비운다 ---
+
+@pytest.mark.parametrize("cwd,stored,has_project", [
+    (None, "", False), (123, "", False), (["x"], "", False), ({"a": 1}, "", False), (True, "", False),
+    ("", "", False), ("/없는/폴더/proj", "/없는/폴더/proj", True), ("a\x00b", "a\x00b", None),
+])
+@pytest.mark.parametrize("event,payload", [
+    ("user-prompt", {"prompt": "안녕"}),
+    ("stop", {"last_assistant_message": "답"}),
+])
+def test_entry_kept_for_any_cwd(cfg_path, brain, log_dir, cwd, stored, has_project, event, payload):
+    base = load_fixture("user_prompt_submit") if event == "user-prompt" else load_fixture("stop")
+    full = {**base, **payload, "cwd": cwd}
+    run_hook(event, json.dumps(full), {}, NOW, cfg_path, log_dir)
+    lines = read_lines(inbox(brain, full["session_id"]))
+    assert len(lines) == 1 and lines[0]["cwd"] == stored, errors(log_dir)
+    if has_project is not None:
+        assert ("project" in lines[0]) is has_project
+
+
+def test_project_failure_only_drops_project(cfg_path, brain, log_dir, monkeypatch):
+    import sb.hooks
+
+    def boom(path):
+        raise RuntimeError("예상 못 한 실패")
+    monkeypatch.setattr(sb.hooks, "project_name", boom)
+    run_hook("user-prompt", json.dumps(prompt_payload(prompt="안녕")), {}, NOW, cfg_path, log_dir)
+    e = read_lines(inbox(brain))[0]
+    assert e["text"] == "안녕" and "project" not in e and errors(log_dir) == []

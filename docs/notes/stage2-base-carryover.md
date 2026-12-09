@@ -60,3 +60,23 @@
   - 대책 예: create op에 출처(세션 id·줄 범위)를 넣고, 같은 출처의 노트가 있으면 건너뛴다. 또는 표시를 먼저 "진행 중"으로 적는다.
 - **2c 정리:** 승급·보관·인덱스 재생성이 반쯤 된 상태에서 다시 돌아도 같은 결과여야 한다(예: 이미 옮긴 노트를 또 옮기지 않음).
 - 테스트: 단계 함수 안의 각 쓰기 지점에서 끊은 뒤 다시 돌려, 최종 저장소가 한 번에 돈 것과 같은지 본다.
+
+## 2a 처리 결과 (`feature/stage2a-extract`, 계획서 `docs/plans/2026-12-09-stage2a-extract.md`)
+
+| 지적 | 처리 |
+| --- | --- |
+| important 1 `conflicts.py:124` | 고침. 사본 모양 파일의 원본 후보(`original_candidates`)를 정한다. iCloud는 원본 이름 하나, WORKS는 같은 폴더의 다른 파일 전부. 후보를 하나라도 읽지 못하면 UNKNOWN. 표 테스트는 `tests/test_notes.py::test_conflict_rules_table`, 무작위 불변식도 같은 규칙으로 바꿈 |
+| important 2 `notes.py:547` | 고침. create meta의 None `type`·`summary`는 버린다(최상위 값을 덮지 않고 거부하지 않음). 리뷰 6-8 표 테스트의 create 쪽 기대를 이 불변식에 맞춤 |
+| nit 3 `routine.py:155` | 받지 않음. 2a 경로가 아니다(보고 문구). 충돌 사본을 다루는 2c lint가 받는다 |
+| nit 4 `drive.py:146` | 받지 않음. 2a 경로가 아니다 |
+| nit 5 `notes.py:213` | 고침. `sanitize_title`을 멱등으로(`strip(" .")`, 자른 뒤 `rstrip(" .")`). 작업 일지 경로가 create와 hook에서 같다 |
+| nit 6 `notes.py:106` | 받지 않음. 원본 frontmatter가 깨진 동안만 생기고, `problems`에는 바른 문구가 이미 남는다. 틀린 것은 op 오류 문구뿐이다 |
+| nit 7 `routine.py:617` | 받지 않음. 2a 경로가 아니다 |
+| ApplyAborted 계약 | 지킴. 2a는 op를 하나씩 적용하고(다시 적용 규칙 때문) 같은 계약의 `PendingAborted(ApplyAborted)`를 낸다. `extract`는 적용분을 보고에 넣고 `report.save()` 뒤 다시 낸다 |
+| 끊겨도 같은 결과 (D1) | 판단을 `state/extract/marks.json`의 `pending`에 먼저 저장하고 적용한다(사용자 결정 2026-12-09). `tests/test_extract_crash.py`가 모든 쓰기 지점에서 끊고 다시 돌려 견준다 |
+
+### 2a가 2c에 넘기는 계약
+
+- usage를 합칠 때 같은 줄(`ts`·`id`·`event`가 같음)은 한 번으로 센다. 2a는 끊긴 뒤 다시 적용하면 같은 이벤트 줄을 다시 덧붙인다(근거 줄의 `ts`를 써서 줄이 같다). 다른 기기에서 다시 돌면 다른 기기 파일에 들어가므로 파일을 합친 뒤 센다(사용자 결정 2026-12-09).
+- 2a가 만드는 관찰 노트의 `sessions`는 LLM이 밝힌 근거 세션 id다. 스크립트는 추측해 채우지 않는다(리뷰 1-1). 제외 기록에서 나온 관찰처럼 근거가 세션 줄이 아니면 `sessions`가 없다. 2c 패턴 생성은 `sessions`가 없는 관찰을 "서로 다른 세션"으로 세지 않는다.
+- `state/extract/marks.json`은 2a만 쓴다.
