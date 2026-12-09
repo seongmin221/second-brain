@@ -59,3 +59,12 @@ def atomic_write_text(path: Path, text: str) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+
+
+def move(src: Path, dst: Path) -> None:
+    """src를 dst로 옮긴다. dst가 이미 있으면 FileExistsError이고 아무것도 바꾸지 않는다. 상위 폴더는 만든다."""
+    src, dst = Path(src), Path(dst)
+    if dst.exists() or dst.is_symlink():
+        raise FileExistsError(f"옮길 곳에 이미 파일이 있음: {dst}")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    os.rename(str(src), str(dst))

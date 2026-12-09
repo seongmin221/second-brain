@@ -174,17 +174,31 @@ def source_repo(tmp_path):
     src.mkdir()
     for d in ("bin", "src", "skill", "scripts"):
         shutil.copytree(REPO / d, src / d, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(REPO / "requirements-bot.txt", src / "requirements-bot.txt")
     git(src, "init", "-q", "-b", "main")
     git(src, "add", "-A")
     git(src, "commit", "-q", "-m", "init")
     return src
 
 
-def run_install_app(tmp_path, source, *extra):
+def fake_tools(tmp_path, pip_exit=0):
+    """진짜 launchctl·PyPI에 닿지 않게: PATH 앞의 가짜 launchctl과 SB_PYTHON 대역. 부른 인자를 파일에 적는다."""
+    bin_dir = tmp_path / "fakebin"
+    bin_dir.mkdir(exist_ok=True)
+    lc = bin_dir / "launchctl"
+    lc.write_text(f"#!/bin/sh\necho \"$@\" >> '{tmp_path / 'launchctl.log'}'\nexit 0\n")
+    lc.chmod(0o755)
+    py = bin_dir / "fakepython"
+    py.write_text(f"#!/bin/sh\necho \"$@\" >> '{tmp_path / 'pip.log'}'\nexit {pip_exit}\n")
+    py.chmod(0o755)
+    return {"PATH": f"{bin_dir}:{os.environ['PATH']}", "SB_PYTHON": str(py)}
+
+
+def run_install_app(tmp_path, source, *extra, pip_exit=0):
     home = tmp_path / "home"
     (home / ".claude").mkdir(parents=True, exist_ok=True)
     (tmp_path / "cloud").mkdir(exist_ok=True)
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "SB_APP_DIR": str(tmp_path / "app")}
+    env = {"HOME": str(home), "SB_APP_DIR": str(tmp_path / "app"), **fake_tools(tmp_path, pip_exit)}
     return subprocess.run(
         ["bash", str(REPO / "scripts" / "install-app.sh"), "--source", str(source), *extra, "--",
          "--purpose", "personal", "--device", "macbook-air", "--brain-root", str(tmp_path / "cloud" / "second-brain")],
@@ -225,7 +239,7 @@ def test_install_app_relative_source_updates(tmp_path, source_repo):
     git(source_repo, "add", "-A")
     git(source_repo, "commit", "-q", "-m", "two")
     home = tmp_path / "home"
-    env = {"PATH": os.environ["PATH"], "HOME": str(home), "SB_APP_DIR": str(tmp_path / "app")}
+    env = {"HOME": str(home), "SB_APP_DIR": str(tmp_path / "app"), **fake_tools(tmp_path)}
     r = subprocess.run(
         ["bash", str(REPO / "scripts" / "install-app.sh"), "--source", ".", "--",
          "--purpose", "personal", "--device", "macbook-air", "--brain-root", str(tmp_path / "cloud" / "second-brain")],
@@ -383,3 +397,98 @@ def test_cli_install_reports_oserror(tmp_path, monkeypatch, capsys):
     err = capsys.readouterr().err
     assert err.startswith("sb install: ") and "Permission denied" in err
     assert not (home / ".second-brain" / "config.json").exists()
+
+
+# --- LaunchAgent와 봇 의존성 (2-0 Task 11) ---
+
+def test_install_registers_routine_agent(env):
+    import plistlib
+
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    rec = LaunchctlRecorder()
+    done = install(app, cfg, home, NOW, launchctl_run=rec)
+    agents = home / "Library" / "LaunchAgents"
+    plist = plistlib.loads((agents / "dev.second-brain.personal.routine.plist").read_bytes())
+    assert plist["ProgramArguments"][-2:] == ["routine", "run"]
+    assert not (agents / "dev.second-brain.personal.bot.plist").exists()
+    assert any(l.startswith("LaunchAgent 등록: dev.second-brain.personal.routine") for l in done)
+    assert [c[1] for c in rec.calls] == ["bootout", "bootstrap"]
+
+
+def test_install_slack_adds_bot_agent(env):
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    write_existing_config(home, cfg)  # messenger {"type": "slack"}
+    rec = LaunchctlRecorder()
+    install(app, cfg, home, NOW, launchctl_run=rec)
+    agents = home / "Library" / "LaunchAgents"
+    assert (agents / "dev.second-brain.personal.routine.plist").exists()
+    assert (agents / "dev.second-brain.personal.bot.plist").exists()
+
+
+def test_install_removes_bot_agent_without_slack(env):
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    bot = home / "Library" / "LaunchAgents" / "dev.second-brain.personal.bot.plist"
+    bot.parent.mkdir(parents=True)
+    bot.write_text("x")
+    rec = LaunchctlRecorder()
+    done = install(app, cfg, home, NOW, launchctl_run=rec)
+    assert not bot.exists() and "LaunchAgent 지움: dev.second-brain.personal.bot" in done
+
+
+def test_install_failure_before_agents_leaves_launchd(env):
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    (home / ".claude" / "settings.json").write_text("{", encoding="utf-8")
+    rec = LaunchctlRecorder()
+    with pytest.raises(InstallError):
+        install(app, cfg, home, NOW, launchctl_run=rec)
+    assert rec.calls == [] and not (home / "Library").exists()
+
+
+def test_install_app_installs_pydeps(tmp_path, source_repo):
+    r = run_install_app(tmp_path, source_repo)
+    assert r.returncode == 0, r.stderr
+    pip = (tmp_path / "pip.log").read_text()
+    assert "-m pip install" in pip and "--require-hashes" in pip
+    assert f"--target {tmp_path / 'home' / '.second-brain' / 'pydeps'}" in pip
+    assert "LaunchAgent 등록: dev.second-brain.personal.routine" in r.stdout
+    assert "bootstrap" in (tmp_path / "launchctl.log").read_text()
+
+
+def test_install_app_pip_failure_warns_and_continues(tmp_path, source_repo):
+    r = run_install_app(tmp_path, source_repo, pip_exit=1)
+    assert r.returncode == 0, r.stderr
+    assert "봇 의존성을 설치하지 못함" in r.stderr
+    assert (tmp_path / "home" / ".local" / "bin" / "sb").is_symlink()
+
+
+def test_requirements_pinned():
+    text = (REPO / "requirements-bot.txt").read_text()
+    assert "slack_sdk==3.48.0" in text and "--hash=sha256:" in text
+
+
+def test_install_agent_uses_app_path(env):
+    """리뷰 2-3: plist의 sb 경로는 install이 받은 app이다."""
+    import plistlib
+
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
+    plist = plistlib.loads((home / "Library/LaunchAgents/dev.second-brain.personal.routine.plist").read_bytes())
+    assert plist["ProgramArguments"][1] == str(app / "bin" / "sb")
+
+
+
+def test_install_again_relaunches_bot(env):
+    """리뷰 3-1: install을 다시 돌리면 같은 plist여도 봇을 다시 띄운다(루틴은 그대로)."""
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    cfg = Config(cfg.purpose, cfg.device, cfg.brain_root, {"type": "slack"})
+    install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
+    rec = LaunchctlRecorder()
+    install(app, cfg, home, NOW, launchctl_run=rec)
+    assert [c[1:3] for c in rec.calls if c[1] == "kickstart"] == [["kickstart", "-k"]]
+    assert all("routine" not in c[-1] for c in rec.calls if c[1] in ("kickstart", "bootout"))

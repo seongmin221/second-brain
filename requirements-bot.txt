@@ -1,0 +1,2 @@
+slack_sdk==3.48.0 \
+    --hash=sha256:1213726e5b8015eeded608fcb3665c4e9b48af7f7f383ecc1b90af886d6aaa03

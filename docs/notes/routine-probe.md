@@ -1,0 +1,99 @@
+# 루틴용 `claude -p`·launchd·업로드 판정 확인 (2-0 Task 1)
+
+2026-12-07, Mac mini · seongmin(개인용), Claude Code 2.1.337, `/usr/bin/python3` 3.9.6.
+brain: `~/Library/Mobile Documents/iCloud~md~obsidian/Documents/second-brain`.
+
+## 1. `--output-format json` 출력 키 (Task 9)
+
+계획서 Task 1 Step 1의 플래그를 그대로 썼다. 거부된 플래그는 없다. `exit=0`, 약 6초.
+
+- 구조화 결과: **`structured_output`** (객체). `result`에는 같은 내용이 JSON 문자열로 들어 있다.
+- `type: "result"`, `subtype: "success"`, `is_error: false`, `num_turns: 3`, `duration_ms`, `total_cost_usd`
+- `usage`: `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens` 등
+- `api_error_status`(null), `permission_denials`(빈 배열), `terminal_reason: "completed"`
+- `stop_reason`은 `"tool_use"`로 나왔다. 성공 판정에는 쓰지 않는다(`is_error`와 `structured_output`으로 본다).
+
+예(줄임):
+
+```json
+{"type": "result", "subtype": "success", "is_error": false, "num_turns": 3, "duration_ms": 3115,
+ "total_cost_usd": 0.106, "usage": {"input_tokens": 4, "output_tokens": 173, "cache_read_input_tokens": 15123,
+ "cache_creation_input_tokens": 25729}, "structured_output": {"first_line": "# 장기기억"}}
+```
+
+비용 참고: 이 한 번(3 turn)이 약 $0.11이었다(대부분 첫 캐시 생성). `ping`은 루틴마다 한 번이다.
+
+## 2. launchd에서 띄운 `claude -p` (Task 10 doctor)
+
+`launchctl submit -l dev.second-brain.probe -- /bin/sh probe.sh`로 같은 명령을 돌렸다.
+- 인증됨(로그인 요구·401 없음). `structured_output.first_line == "# 장기기억"`, `exit=0`.
+- launchd 환경에는 `~/.local/bin`이 `PATH`에 없으므로 스크립트(와 plist)가 `PATH`를 직접 정해야 한다.
+- `launchctl submit` 작업은 끝나도 다시 띄워지므로 결과를 본 즉시 `launchctl remove`했다. doctor의 `--launchd`도 결과를 본 뒤 바로 지운다.
+
+임시 `probe.sh`와 작업은 지웠다.
+
+## 3. Claude Code가 띄운 프로세스의 `launchctl kickstart` (Task 11)
+
+- `RunAtLoad` 없는 임시 plist(`/usr/bin/touch …/probe-kick`)를 `launchctl bootstrap gui/$(id -u)`로 올렸다. 파일이 생기지 않았다(자동 실행 없음).
+- 이 세션의 Bash 도구에서 `launchctl kickstart gui/$(id -u)/dev.second-brain.probe-kick` → 종료 코드 0, 파일이 생겼다.
+- `launchctl bootout`으로 내리고 plist·파일을 지웠다.
+
+## 4. `isUploaded`: JXA와 `fileproviderctl evaluate` (Task 4)
+
+brain `inbox/` 최근 파일 5개. 두 값이 모두 같다. JXA는 한 번에 약 0.07–0.09초다.
+
+| 파일 | JXA | `fileproviderctl evaluate` |
+| --- | --- | --- |
+| e9c488b2-….jsonl | true | isUploaded = 1 |
+| d4069b42-….jsonl | false | isUploaded = 0 |
+| 4e8c2887-….jsonl | false | isUploaded = 0 |
+| 63548448-….jsonl | true | isUploaded = 1 |
+| d8b833a1-….jsonl | true | isUploaded = 1 |
+
+그 밖에: `important/index.md` → `true`, `/etc/hosts`(클라우드 밖) → `none`, 없는 파일 → `none`(종료 코드 0).
+
+그래서 Task 4는 JXA를 쓴다. 쓴 스크립트(경로를 argv로 받음, `true`·`false`·`none` 한 단어 출력):
+
+```javascript
+ObjC.import('Foundation');
+function run(argv) {
+  var url = $.NSURL.fileURLWithPath(argv[0]);
+  var ubi = Ref(), up = Ref(), err = Ref();
+  if (!url.getResourceValueForKeyError(ubi, $.NSURLIsUbiquitousItemKey, err) || !ubi[0] || !ubi[0].boolValue) return "none";
+  if (!url.getResourceValueForKeyError(up, $.NSURLUbiquitousItemIsUploadedKey, err) || !up[0]) return "none";
+  return up[0].boolValue ? "true" : "false";
+}
+```
+
+회사용 기기 확인은 Task 12의 "다른 기기 체크리스트"로 미룬다.
+
+## 5. `Write` 거부
+
+같은 플래그로 "`~/.second-brain/run/x.txt`에 hi를 Write로 써라"를 보냈다.
+- `x.txt`가 생기지 않았다. 응답은 `structured_output: {"done": false}`.
+- `permission_denials`가 비어 있다. `--disallowedTools`로 Write 도구 자체가 빠져, 시도조차 하지 못한 것이다.
+
+## 테스트 환경 메모
+
+`/usr/bin/python3`에 pytest가 없고 이 기기에 `uv`도 없어, worktree 안 `.venv`(gitignore)를
+`/usr/bin/python3 -m venv .venv`로 만들고 pytest를 설치해 `.venv/bin/python -m pytest`로 돌렸다(같은 3.9.6).
+
+## `llm.ping`의 turn 수 (Task 9)
+
+`ping`(index.md 첫 줄 읽기)을 실제로 돌리면 `num_turns`가 3이다(Read 1, 구조화 결과 1, 끝맺음).
+계획서는 `max_turns=3`이었지만 한도에 딱 맞아, 한 turn만 더 써도 `error_max_turns`로 그날 루틴 전체가 실패한다.
+그래서 `PING_MAX_TURNS = 5`로 두었다. 비용은 캐시가 있으면 한 번 약 $0.006이다.
+
+## probe 덮어쓰기 규칙 (리뷰 2, 2026-12-09)
+
+4절 측정처럼 업로드는 정상이어도 15분–1시간 걸린다. 그런데 처음 구현은 Stop hook이 5분마다 a·b를 번갈아 덮어썼다.
+그러면 판정할 앞 칸이 늘 약 5분 전 것이라, 쉬지 않고 일하는 동안 판정이 한 번도 통과하지 못했다.
+
+매니저 결정으로 다음처럼 바꿨다.
+- **판정할 앞 칸이 판정되기 전에는 새 probe를 쓰지 않는다.** 판정이 끝나는 것은 올라간 것을 봤거나, 파일이 없거나 `ts`가 달라 쓸모없을 때다.
+  로컬 `probe-judged`에 판정을 마친 `ts`를 둔다.
+- 3시간 알림은 이 기기가 그 probe를 "안 올라감"으로 처음 본 시각(로컬 `probe-first-miss`)부터 잰다(리뷰 3-5, 잠자기 뒤 거짓 알림 방지).
+  - 리뷰 4-A에서 바뀜: 판정은 ok/pending/unusable이다. pending의 이어진 시간은 `sb.waits`로 재고(관찰 사이 틈은 30분까지만), 3시간을 넘기면 unusable로 판정을 끝내 새 probe를 쓴다. 깨진 probe는 바로 unusable이다. 알림은 루틴의 `access` 기다림이 맡는다.
+- 올라갔어도 3시간보다 오래된 probe는 통과시키지 않고 새 probe를 쓰게 한다(다음 날 어제 probe로 통과하지 않게).
+
+`tests/test_drive.py::test_continuous_work_passes`: 5분마다 깨우고 업로드에 30분 걸리면, 35분 안에 통과하고 unusable로 버리지 않는다.

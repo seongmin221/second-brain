@@ -33,3 +33,29 @@ def _isolated_sb_home(tmp_path, monkeypatch):
     home = tmp_path / "sbhome"
     monkeypatch.setattr(sb.session_start, "SB_HOME", home)
     return home
+
+
+class LaunchctlRecorder:
+    """진짜 launchctl을 부르지 않게 바꿔 끼우는 대역. 부른 argv를 모은다."""
+
+    def __init__(self, returncode=0):
+        self.calls = []
+        self.returncode = returncode
+
+    def __call__(self, argv, **kw):
+        from types import SimpleNamespace
+        self.calls.append(list(argv))
+        return SimpleNamespace(returncode=self.returncode, stdout="", stderr="")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_launchctl(tmp_path, monkeypatch):
+    """hook·설치 테스트가 진짜 launchctl과 ~/.second-brain/state에 닿지 않게 한다."""
+    import sb.launchd
+    run, popen = LaunchctlRecorder(), LaunchctlRecorder()
+    monkeypatch.setattr(sb.launchd, "RUN", run)
+    monkeypatch.setattr(sb.launchd, "POPEN", popen)
+    monkeypatch.setattr(sb.launchd, "SB_HOME", tmp_path / "sbhome")
+    import sb.lock
+    monkeypatch.setattr(sb.lock, "SB_HOME", tmp_path / "sbhome")  # 같은 기기 lock(flock) 파일
+    return run, popen

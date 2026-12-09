@@ -137,3 +137,48 @@ def test_huge_state_trimmed(cfg, repo_cwd):
           "## 현재 상태\n" + "".join(f"- 할 일 {i}\n" for i in range(200000)))
     ctx, warns = build_context(cfg, repo_cwd, False)
     assert len(ctx) <= CONTEXT_LIMIT and "- 할 일 0" in ctx and "…(잘림)" in ctx
+
+
+# ---- 리뷰 5-3 불변식: call_within의 결과는 꼭 한쪽만 받는다 (부른 쪽 또는 on_late) ----
+
+def test_call_within_result_goes_to_exactly_one_side():
+    import random
+    import threading
+    import time
+
+    from sb.session_start import call_within
+    rng = random.Random(3)
+    for i in range(300):
+        late, done = [], threading.Event()
+        delay = rng.choice([0.0, 0.001, 0.002, 0.003, 0.005])
+
+        def fn(i=i, delay=delay):
+            time.sleep(delay)
+            return i
+
+        def on_late(v):
+            late.append(v)
+            done.set()
+        finished, value = call_within(fn, rng.choice([0.0, 0.001, 0.002, 0.004]), name="t", on_late=on_late)
+        if finished:
+            assert value == i
+            time.sleep(0.01)
+            assert late == []
+        else:
+            assert done.wait(2) and late == [i]
+
+
+def test_call_within_late_error_is_dropped():
+    import threading
+
+    from sb.session_start import call_within
+    gate, called = threading.Event(), []
+
+    def fn():
+        gate.wait()
+        raise OSError("늦은 오류")
+    assert call_within(fn, 0.01, name="t", on_late=called.append) == (False, None)
+    gate.set()
+    import time
+    time.sleep(0.05)
+    assert called == []

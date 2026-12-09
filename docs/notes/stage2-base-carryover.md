@@ -1,0 +1,44 @@
+# 2-0에서 넘기는 리뷰 지적 (2a·2c 계획서가 받는다)
+
+2-0(`feature/stage2-base`)의 마지막 좁은 리뷰(리뷰 6 수정 커밋 `584790b..f173c6f`, `/code-review high`)에서 나온 지적을 모았다. 사용자가 정한 병합 기준은 "important가 없거나 2a·2b·2c 전용 부분뿐이면 병합하고, 그 지적은 트랙 계획서로 넘긴다"(2026-12-09)였다. 아래 지적은 이 기준에 따라 고치지 않고 병합했다.
+
+2a·2c 계획서는 아래 항목을 Task로 받거나, 고치지 않을 이유를 적는다. 고칠 때는 리뷰 4–6과 같은 원칙을 따른다.
+- 지적마다 근본 원인을 찾는다.
+- 같은 원인이 다른 곳에도 있는지 찾는다.
+- 지켜야 할 불변식을 적고, 그것을 확인하는 표 테스트를 넣는다.
+
+## important — 2a(NoteStore op 적용) 전용
+
+1. **`src/sb/conflicts.py:124` WORKS 충돌 사본(`Conflict_x.md`)은 원본을 읽지 못해도 UNKNOWN이 되지 않는다.**
+   - 원인: `original_name()`이 `Conflict_` 이름에 None을 돌려준다. 그래서 원본 `x.md`를 읽지 못하면 사본의 id가 고유해 보이고, 사본이 SUSPECT가 되어 정본(`ids`)에 들어간다.
+   - 결과: 2a의 update·archive가 사본을 고친다. 리뷰 6-3의 규칙("원본 id를 알 수 없으면 고치지 않음")이 iCloud 이름에만 적용된다.
+   - 재현: `base/b.md`(id X, frontmatter 깨짐) + `base/Conflict_b.md`(id X) → `ids == {X: base/Conflict_b.md}`.
+2. **`src/sb/notes.py:547` create의 meta에 값이 빈 `summary`·`type`이 있으면 op 전체를 거부한다.**
+   - 오류 문구("summary는 meta가 아니라 최상위에 둔다")도 원인과 맞지 않는다.
+   - 원인: `_create_fields`가 `k in op.meta`로 키가 있는지만 본다. 리뷰 6-8 뒤로는 None 값도 meta에 남는다.
+   - 고칠 방향: `op.meta.get(k) is not None`일 때만 거부한다.
+
+## nit — 2-0 경로 (급하지 않음, 2a·2c를 하며 같이)
+
+3. **`src/sb/routine.py:155` frontmatter가 없는 `.md` 사본(진짜 iCloud 복제)이 "사본"이 아니라 "의심"으로 보고된다.**
+   - `find_conflicts` docstring·계획서와 다르다. 둘 중 하나를 맞춘다.
+4. **`src/sb/drive.py:146` `finish`에서 probe-judged 쓰기가 실패해도 PROBE_WAIT 삭제는 성공할 수 있다.**
+   - 결과: 디스크가 가득 찬 것 같은 경우 기다림이 0시간부터 다시 시작된다.
+   - 고칠 방향: probe-judged를 쓴 뒤에만 PROBE_WAIT를 지운다.
+5. **`src/sb/notes.py:213` `project_log_path`에 create는 정리된 stem을, hook은 원래 이름을 넘긴다.**
+   - 결과: `sanitize_title`을 두 번 적용한 결과가 한 번 적용한 결과와 다를 수 있다. 예: 80자에서 잘린 뒤 끝에 `.`이 남는 이름. 그러면 hook이 작업 일지를 찾지 못한다.
+   - 고칠 방향: 두 곳 모두 원래 project 이름을 넘긴다. 아니면 `sanitize_title`을 두 번 적용해도 결과가 같게 만든다.
+6. **`src/sb/notes.py:106` UNKNOWN id가 `duplicates`에 섞인다.**
+   - 결과: 오류 문구가 "중복 id"가 된다. 관계없는 `projects/app.md`를 읽지 못하는 동안 `projects/app 2.md` 작업 일지도 고칠 수 없다.
+   - 고칠 방향: UNKNOWN은 따로 두고 문구도 따로 쓴다. 작업 일지에 이 규칙을 적용할지도 정한다.
+7. **`src/sb/routine.py:617` 진짜 실패 알림이 last-run 쓰기 뒤로 밀린다.**
+   - 결과: 저장소가 멈추면 알림이 최대 IO_BUDGET(10초)만큼 늦는다. 받아들이거나, 보고를 쓴 직후에 보낸다.
+
+## 리뷰 2-6에서 넘긴 계약 (2b)
+
+- 루틴의 Slack 보내기(send_text·send_file·ask)는 표준 라이브러리 `urllib`으로 Web API를 부른다. `slack_sdk`는 봇의 Socket Mode에만 쓴다(D89). 계획서 2b 개요와 `sb/messenger/__init__.py` docstring에 적혀 있다.
+
+## 리뷰 3-8에서 넘긴 계약 (2a·2c)
+
+- `NoteStore.apply`는 쓰기에서 OSError가 나면 남은 op를 멈추고 `ApplyAborted(applied, errors)`를 낸다.
+- 부르는 쪽은 `e.applied`를 보고에 넣은 뒤 예외를 다시 내서 그 단계를 실패로 만든다.

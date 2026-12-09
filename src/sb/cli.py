@@ -9,7 +9,7 @@ from typing import List
 
 from sb.config import DEFAULT_CONFIG_PATH, LOG_DIR
 
-USAGE = "사용법: sb <hook|note|roots|install> ...\n"
+USAGE = "사용법: sb <hook|note|roots|install|routine|bot> ...\n"
 
 
 def _config_path() -> Path:
@@ -102,6 +102,102 @@ def _install(args: List[str]) -> int:
     return 0
 
 
+def _load_cfg(prog: str):
+    from sb.config import ConfigError, load_config
+    try:
+        return load_config(_config_path())
+    except ConfigError as e:
+        sys.stderr.write(f"{prog}: {e}\n")
+        return None
+
+
+def _routine(args: List[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="sb routine")
+    sub = parser.add_subparsers(dest="cmd")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--force", action="store_true")
+    sub.add_parser("status")
+    p_doc = sub.add_parser("doctor")
+    p_doc.add_argument("--launchd", action="store_true")
+    p_doc.add_argument("--ping-only", action="store_true")
+    p_doc.add_argument("--out")
+    sub.add_parser("kick")
+    ns = parser.parse_args(args)
+    if ns.cmd is None:
+        parser.print_usage(sys.stderr)
+        return 2
+    cfg = _load_cfg("sb routine")
+    if cfg is None:
+        return 1
+    now = datetime.now().astimezone()
+    if ns.cmd == "run":
+        from sb.routine import run
+        result = run(cfg, now, force=ns.force)
+        sys.stdout.write(f"{result.status}: {result.reason}\n")
+        return 1 if result.status == "failed" else 0
+    if ns.cmd == "status":
+        return _routine_status(cfg)
+    if ns.cmd == "doctor":
+        from sb import routine
+        if ns.ping_only:
+            line = routine._ping_line(cfg)
+            if ns.out:
+                from sb.fsio import atomic_write_text
+                atomic_write_text(Path(ns.out), line + "\n")
+            sys.stdout.write(line + "\n")
+            return 0 if line.startswith("OK") else 1
+        lines = routine.doctor(cfg, now, launchd_check=ns.launchd)
+        sys.stdout.write("\n".join(lines) + "\n")
+        return 0 if all(l.startswith("OK") for l in lines) else 1
+    if ns.cmd == "kick":
+        from sb import launchd
+        launchd.kickstart(launchd.routine_label(cfg.purpose))
+        sys.stdout.write(f"깨움: {launchd.routine_label(cfg.purpose)}\n")
+        return 0
+    return 2
+
+
+def _routine_status(cfg) -> int:
+    import json as _json
+
+    from sb.routine import IO_BUDGET, StorageTimeout, _within
+    from sb.state import StateError, local_get, read_json, read_last_run, state_dir
+    out = []
+    stuck = f"{IO_BUDGET:g}초 안에 읽지 못함 (멈춘 마운트?)"  # 리뷰 1-4: 멈춘 마운트에 붙잡히지 않는다
+    try:
+        lr = _within(lambda: read_last_run(cfg), "last-run 읽기")
+        out.append(f"last-run: {_json.dumps(lr.__dict__, ensure_ascii=False) if lr else '없음'}")
+    except StorageTimeout:
+        out.append(f"last-run: {stuck}")
+    except (StateError, OSError) as e:
+        out.append(f"last-run: 읽지 못함 ({e})")
+    try:
+        lock = _within(lambda: read_json(state_dir(cfg) / "lock"), "lock 읽기")
+        out.append(f"lock: {_json.dumps(lock, ensure_ascii=False) if lock else '없음'}")
+    except StorageTimeout:
+        out.append(f"lock: {stuck}")
+    except (StateError, OSError) as e:
+        out.append(f"lock: 깨짐 ({e})")
+    for name in ("done", "failed", "last-kick", "probe-slot", "probe-ts-a", "probe-ts-b", "probe-judged"):
+        out.append(f"{name}: {local_get(cfg, name) or '-'}")
+    sys.stdout.write("\n".join(out) + "\n")
+    return 0
+
+
+def _bot(args: List[str]) -> int:
+    if not args or args[0] != "run":
+        sys.stderr.write("사용법: sb bot run\n")
+        return 2
+    from sb.config import SB_HOME
+    pydeps = str(SB_HOME / "pydeps")
+    if pydeps not in sys.path:
+        sys.path.insert(0, pydeps)  # 봇만 외부 패키지(slack_sdk)를 쓴다 (결정 B1)
+    from sb import bot
+    return bot.main(args[1:])
+
+
 def _utf8_stdio() -> None:
     """hook 입력·출력은 UTF-8 JSON이다. 로캘이 UTF-8이 아니어도 깨지거나 인코딩 오류로 죽지 않게 맞춘다."""
     for stream in (sys.stdin, sys.stdout, sys.stderr):
@@ -141,5 +237,11 @@ def main(argv: List[str]) -> int:
         code = _install(args)
         _exit_if_reads_pending(code)  # 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다
         return code
+    if cmd == "routine":
+        code = _routine(args)
+        _exit_if_reads_pending(code)  # 멈춘 마운트에 막힌 읽기 스레드를 기다리지 않는다
+        return code
+    if cmd == "bot":
+        return _bot(args)
     sys.stderr.write(USAGE)
     return 2
