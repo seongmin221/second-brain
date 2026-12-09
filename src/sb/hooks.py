@@ -214,17 +214,19 @@ def run_hook(event: str, stdin_text: str, env: Mapping[str, str], now: datetime,
             cfg = load_config(config_path)
         except ConfigError:
             return ""
-        def collect() -> None:
-            if brain_available(cfg):  # 저장소가 없으면(이 기기에 없음) 조용히 건너뛴다 (D35, D61)
-                handler(cfg, payload, now)
+        def collect() -> bool:
+            if not brain_available(cfg):  # 저장소가 없으면(이 기기에 없음) 조용히 건너뛴다 (D35, D61)
+                return False
+            handler(cfg, payload, now)
+            return True
 
         # 멈춘 마운트에서는 is_dir도, 그 뒤의 mkdir·open·write·resolve도 막힌다. 확인과 기록을 한 스레드에서
         # 하고 COLLECT_BUDGET만 기다린다. 처리기가 낸 예외는 call_within이 다시 내므로 아래에서 기록된다.
-        finished, _ = call_within(collect, COLLECT_BUDGET, name="sb-collect")
+        finished, available = call_within(collect, COLLECT_BUDGET, name="sb-collect")
         if not finished:  # 저장소 없음과 달리 기록을 잃었을 수 있으므로 오류 기록에 남긴다
             raise TimeoutError(f"저장소 확인·기록을 {COLLECT_BUDGET:g}초 안에 끝내지 못함"
                                f" (클라우드 드라이브가 멈췄을 수 있음): {cfg.brain_root}")
-        if event == "stop":  # 중앙 루틴 깨우기 (D86). 5분에 한 번, 오늘 끝났으면 아무것도 하지 않는다
+        if event == "stop" and available:  # 루틴 깨우기 (D86). 5분에 한 번, 오늘 끝났으면 하지 않는다. 저장소 없으면 안 함
             from sb import launchd
             launchd.kick_if_due(cfg, now)
         return ""

@@ -527,3 +527,10 @@ def test_stop_hook_real_kick_uses_fakes(cfg_path, brain, log_dir, _no_real_launc
     assert len(popen.calls) == 1 and popen.calls[0][1] == "kickstart"
     assert (brain / "state" / "probe" / "macbook-air-a.json").exists()
     assert (tmp_path / "sbhome" / "state" / "personal" / "last-kick").exists()
+
+
+def test_stop_hook_no_kick_without_brain(cfg_path, brain, log_dir, kicks):
+    """리뷰 1-10: 이 기기에 저장소가 없으면 깨우지 않는다."""
+    brain.rmdir()
+    out = run_hook("stop", json.dumps(stop_payload(last_assistant_message="답")), {}, NOW, cfg_path, log_dir)
+    assert out == "" and kicks == [] and errors(log_dir) == []
