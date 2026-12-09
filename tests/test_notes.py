@@ -45,9 +45,10 @@ def test_scan_problems(tmp_path):
     _w(tmp_path / "base" / "ok.md", "---\nid: ok\n---\n")
     store = NoteStore(tmp_path, RUN, NOW)
     ids = store.scan()
-    assert set(ids) == {"dup", "ok"} and ids["dup"] == tmp_path / "base" / "x1.md"
+    assert set(ids) == {"ok"}  # 중복 id는 정본을 추측하지 않는다 (리뷰 4-2)
+    assert store.duplicates == {"dup": [tmp_path / "base" / "x1.md", tmp_path / "important" / "x2.md"]}
     assert len(store.problems) == 2
-    assert store.problems[0].startswith("base/broken.md: ") and store.problems[1].startswith("important/x2.md: ")
+    assert store.problems[0].startswith("base/broken.md: ") and store.problems[1].startswith("id dup 중복")
 
 
 def test_names_excludes_versions(tmp_path):
@@ -435,3 +436,67 @@ def test_update_field_table(tmp_path, note_type):
         except OpError:
             ok = False
         assert ok == expected, (note_type, field)
+
+
+# ---- 리뷰 4-2 불변식: id의 정본은 충돌 사본이 아닌 후보가 꼭 하나일 때만 있고, 아니면 어떤 변경도 하지 않는다 ----
+
+def _note(note_id, title="t"):
+    return f"---\nid: {note_id}\ntype: lesson\ntier: base\nsummary: {title}\n---\n\n본문\n"
+
+
+@pytest.mark.parametrize("layout,canonical", [
+    ({"base/a.md": "n1"}, "base/a.md"),
+    ({"base/a.md": "n1", "base/a 2.md": "n1"}, "base/a.md"),            # iCloud 사본
+    ({"base/a 2.md": "n1", "base/a.md": "n1"}, "base/a.md"),            # 정렬 순서와 무관
+    ({"base/a 2.md": "n1"}, "base/a 2.md"),                             # 원본이 없으면 정상 이름
+    ({"base/a.md": "n1", "base/Conflict_a.md": "n1"}, "base/a.md"),     # WORKS 사본
+    ({"base/a.md": "n1", "important/a.md": "n1"}, None),                # 계층 두 곳 → 중복
+    ({"base/a.md": "n1", "archive/a.md": "n1"}, None),                  # 보관본과 겹침 → 중복
+    ({"base/a.md": "n1", "base/b.md": "n1", "base/a 2.md": "n1"}, None),
+])
+def test_canonical_note_table(tmp_path, layout, canonical):
+    for rel, note_id in layout.items():
+        _w(tmp_path / rel, _note(note_id))
+    store = NoteStore(tmp_path, RUN, NOW)
+    store.scan()
+    before = _snapshot(tmp_path)
+    ops = [lambda: store.update(UpdateOp("n1", {"summary": "새"}, None, "r")),
+           lambda: store.move_tier("n1", "important"),
+           lambda: store.archive("n1", "제외")]
+    if canonical is None:
+        assert "n1" not in store.ids and "n1" in store.duplicates
+        for op in ops:
+            with pytest.raises(OpError, match="중복 id"):
+                op()
+        with pytest.raises(OpError, match="중복 id"):
+            store.get("n1")
+        assert _snapshot(tmp_path) == before
+        return
+    assert store.ids["n1"] == tmp_path / canonical
+    copies = {rel for rel in layout if rel != canonical}
+    applied = store.update(UpdateOp("n1", {"summary": "새"}, None, "r"))
+    assert applied.path == canonical
+    after = _snapshot(tmp_path)
+    for rel in copies:  # 사본은 손대지 않는다
+        assert after[rel] == before[rel]
+
+
+def test_routine_and_store_agree_on_copies(tmp_path):
+    """루틴이 알리는 충돌 사본과 NoteStore가 정본에서 뺀 사본이 같다 (판정이 한 곳)."""
+    from sb.routine import find_conflicts
+    for rel in ("base/a.md", "base/a 2.md", "base/Python 3.md", "important/Conflict_x.md", "projects/p.md",
+                "projects/p 3.md", "archive/z.md", "archive/z 2.md"):
+        _w(tmp_path / rel, _note(rel.replace("/", "-")))
+    store = NoteStore(tmp_path, RUN, NOW)
+    store.scan()
+    reported = {r for r in find_conflicts(tmp_path) if r.split("/")[0] in ("base", "important", "projects", "archive")}
+    skipped = {store.rel(p) for p in store.conflict_copies}
+    assert skipped >= reported and "base/Python 3.md" not in skipped
+    assert not (skipped & {store.rel(p) for p in store.ids.values()})
+
+
+def test_archived_note_not_updated(store, brain):
+    a = store.create(_lesson())
+    store.archive(a.note_id, "제외")
+    with pytest.raises(OpError, match="보관된"):
+        store.update(UpdateOp(a.note_id, {"summary": "x"}, None, "r"))

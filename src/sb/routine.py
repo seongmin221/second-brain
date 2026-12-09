@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import importlib
 import os
-import re
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from sb import __version__, drive, fetch, llm
+from sb.conflicts import is_conflict_copy
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
 from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
@@ -33,8 +33,6 @@ IO_BUDGET = 10.0  # 저장소 I/O 한 번(last-run·lock·보고). 멈춘 마운
 SCAN_BUDGET = 120.0  # 노트 전체 읽기
 FETCH_DIRS = ("base", "important", "projects", "inbox", "state", "reports")
 CONFLICT_DIRS = FETCH_DIRS
-_ICLOUD_COPY = re.compile(r"^(?P<stem>.+) \d+(?P<ext>\.[^.]+)?$")
-_WORKS_COPY = re.compile(r"^Conflict_")
 
 STEPS: Tuple[Tuple[str, str], ...] = (
     ("conflicts", "sb.routine:check_conflicts"),
@@ -115,12 +113,6 @@ def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]
 
 # ---- 2: 충돌 사본 점검 (D14, D61) ----
 
-def _is_icloud_copy(name: str, names: set) -> bool:
-    """`a 2.md`는 같은 폴더에 `a.md`가 있을 때만 사본이다. `Python 3.md`·`Untitled 1.md` 같은 정상 이름을 거른다."""
-    m = _ICLOUD_COPY.match(name)
-    return bool(m) and f"{m.group('stem')}{m.group('ext') or ''}" in names
-
-
 def find_conflicts(brain_root: Path) -> List[str]:
     found = []
     for top in CONFLICT_DIRS:
@@ -131,7 +123,7 @@ def find_conflicts(brain_root: Path) -> List[str]:
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             names = set(files)
             for name in sorted(files):
-                if _is_icloud_copy(name, names) or _WORKS_COPY.match(name):
+                if is_conflict_copy(name, names):
                     found.append((Path(dirpath) / name).relative_to(brain_root).as_posix())
     return found
 

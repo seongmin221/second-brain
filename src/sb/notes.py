@@ -16,6 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union
 
+from sb.conflicts import is_conflict_copy
 from sb.fsio import atomic_write_text, move
 from sb.frontmatter import FrontmatterError, dump, parse
 
@@ -40,7 +41,9 @@ class NoteStore:
         self.root = Path(brain_root)
         self.run_id = run_id
         self.now = now
-        self.ids: Dict[str, Path] = {}
+        self.ids: Dict[str, Path] = {}  # id → 정본 파일 (후보가 꼭 하나일 때만)
+        self.duplicates: Dict[str, List[Path]] = {}  # 정본 후보가 둘 이상인 id: 고치지 않는다
+        self.conflict_copies: List[Path] = []  # 충돌 사본: 정본이 될 수 없다
         self.problems: List[str] = []
         self._scanned = False
 
@@ -67,9 +70,20 @@ class NoteStore:
         return parse(path.read_text(encoding="utf-8"))
 
     def scan(self) -> Dict[str, Path]:
-        """frontmatter에 id가 있는 노트를 찾는다. 해석 실패·id 중복은 problems에 남기고 계속한다."""
-        self.ids, self.problems = {}, []
-        for path in self._note_files():
+        """id → 정본 파일을 정한다 (리뷰 4-2).
+        - 정본 후보: NOTE_DIRS 아래 .md 중 충돌 사본(sb.conflicts)이 아닌 파일.
+        - 후보가 꼭 하나인 id만 ids에 둔다. 둘 이상이면 추측하지 않고 duplicates에 두며, 그 id는 고치지 않는다.
+        해석 실패·중복은 problems에 남기고 계속한다."""
+        self.ids, self.duplicates, self.conflict_copies, self.problems = {}, {}, [], []
+        files = self._note_files()
+        siblings: Dict[Path, Set[str]] = {}
+        for path in files:
+            siblings.setdefault(path.parent, set()).add(path.name)
+        found: Dict[str, List[Path]] = {}
+        for path in files:
+            if is_conflict_copy(path.name, siblings[path.parent]):
+                self.conflict_copies.append(path)
+                continue
             try:
                 meta, _ = self._read(path)
             except (FrontmatterError, OSError, UnicodeDecodeError) as e:
@@ -78,15 +92,23 @@ class NoteStore:
             note_id = meta.get("id")
             if note_id is None or note_id == "":
                 continue
-            note_id = str(note_id)
-            if note_id in self.ids:
-                self.problems.append(f"{self.rel(path)}: id {note_id} 중복 (쓰는 쪽: {self.rel(self.ids[note_id])})")
-                continue
-            self.ids[note_id] = path
+            found.setdefault(str(note_id), []).append(path)
+        for note_id, paths in found.items():
+            if len(paths) == 1:
+                self.ids[note_id] = paths[0]
+            else:
+                self.duplicates[note_id] = paths
+                self.problems.append(f"id {note_id} 중복, 고치지 않음: {', '.join(self.rel(p) for p in paths)}")
         self._scanned = True
         return self.ids
 
+    def _dup_error(self, note_id: str) -> OpError:
+        paths = ", ".join(self.rel(p) for p in self.duplicates[note_id])
+        return OpError(f"중복 id {note_id}: 정본을 정할 수 없어 고치지 않음 ({paths})")
+
     def get(self, note_id: str) -> Note:
+        if note_id in self.duplicates:
+            raise self._dup_error(note_id)
         path = self.ids[note_id]  # 없으면 KeyError
         meta, body = self._read(path)
         return Note(note_id, path, meta, body)
@@ -113,7 +135,7 @@ class NoteStore:
         alphabet = string.ascii_lowercase + string.digits
         while True:
             note_id = f"{self.now:%Y%m%d}-" + "".join(random.choice(alphabet) for _ in range(4))
-            if note_id not in self.ids:
+            if note_id not in self.ids and note_id not in self.duplicates:
                 return note_id
 
     def _free_name(self, folder: Path, stem: str, taken: Set[str]) -> Path:
@@ -143,6 +165,9 @@ class NoteStore:
         return self.rel(vpath)
 
     def _load(self, note_id: str) -> Tuple[Note, str]:
+        """고칠 노트를 읽는다. 모든 변경(update·move_tier·archive)이 여기를 거친다."""
+        if note_id in self.duplicates:
+            raise self._dup_error(note_id)
         if note_id not in self.ids:
             raise OpError(f"없는 노트 id: {note_id}")
         path = self.ids[note_id]
@@ -185,6 +210,8 @@ class NoteStore:
     def update(self, op: UpdateOp) -> Applied:
         self._ensure_scanned()
         note, text = self._load(op.id)
+        if self._in_archive(note.path):  # 보관된 노트는 고치지 않는다. 되돌리려면 restore (리뷰 4-2)
+            raise OpError(f"보관된 노트는 고치지 않음: {self.rel(note.path)}")
         note_type = note.meta.get("type")
         if str(note_type) not in ALLOWED_FIELDS:
             raise OpError(f"모르는 type의 노트는 고치지 않음: {note_type!r}")
@@ -269,6 +296,8 @@ class NoteStore:
         target = (self.root / rel_path)
         if not _inside(self.root, target):
             raise OpError(f"보관본 경로가 저장소 밖: {rel_path}")
+        if note_id in self.duplicates:
+            raise self._dup_error(note_id)
         current = self.ids.get(note_id)
         if target.exists() and target != current:
             try:
