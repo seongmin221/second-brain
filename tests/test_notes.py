@@ -507,7 +507,7 @@ _BROKEN = "---\na: [x\n---\n"  # 읽지 못하는 노트
     ({"base/X.md": "n1", "base/X 2.md": "n2"}, set(), set(), {"base/X 2.md": "의심"}),   # 6-2: 두 기기가 같은 제목
     ({"base/a.md": "n1", "base/a 2.md": "n1"}, {"base/a 2.md"}, set(), {"base/a 2.md": "사본"}),
     ({"base/a.md": "n1", "base/Conflict_a.md": "n1"}, {"base/Conflict_a.md"}, set(), {"base/Conflict_a.md": "사본"}),
-    ({"base/a.md": None, "base/a 2.md": None}, set(), set(), {"base/a 2.md": "의심"}),
+    ({"base/a.md": None, "base/a 2.md": None}, set(), set(), {"base/a 2.md": "사본"}),   # carryover nit 3: id 없음
     ({"base/a.md": "BROKEN", "base/a 2.md": "n1"}, set(), {"n1"}, {"base/a 2.md": "의심"}),  # 6-3: 원본을 못 읽음
     ({"base/Python 3.md": "n1"}, set(), set(), {}),                                      # 원본 이름이 없음
     # carryover important 1: WORKS 사본은 원본 이름을 모르므로 같은 폴더에 읽지 못한 파일이 있으면 고치지 않는다
@@ -835,3 +835,12 @@ def test_create_with_existing_id_rejected(store, brain):
     with pytest.raises(OpError, match="이미 있는 노트 id"):
         store.create(_lesson(title="다른"), note_id=a.note_id)
     assert _snapshot(brain) == before
+
+
+def test_correction_accepts_sessions(store):
+    """2c 결정 4: 교정에는 근거 세션(sessions)을 적을 수 있다. 다른 일반 type은 여전히 거부한다."""
+    a = store.create(CreateOp("correction", "su로 안내", "s", "", {"sessions": ["s1"]}, "r"))
+    store.update(UpdateOp(a.note_id, {"sessions": ["s1", "s2"]}, None, "r"))
+    assert store.get(a.note_id).meta["sessions"] == ["s1", "s2"]
+    with pytest.raises(OpError):
+        store.create(CreateOp("lesson", "x", "s", "", {"sessions": ["s1"]}, "r"))

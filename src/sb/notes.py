@@ -392,7 +392,9 @@ ARCHIVE_REASONS = ("대체", "미사용", "모순", "제외")  # D44, D76
 # 설계 "노트 스키마" 표에서 SCRIPT_FIELDS를 뺀 것
 _GENERAL = ("type", "summary", "tags", "supersedes", "keywords", "source", "pinned")
 ALLOWED_FIELDS: Dict[str, Tuple[str, ...]] = {
-    **{t: _GENERAL for t in ("fact", "howto", "lesson", "principle", "reference", "correction", "rejected")},
+    **{t: _GENERAL for t in ("fact", "howto", "lesson", "principle", "reference", "rejected")},
+    # 교정의 근거 세션: 장기 승급 문턱 "같은 교정이 다른 세션에서 한 번 더"(D74)를 센다 (2c 결정 4). 필수는 아니다
+    "correction": _GENERAL + ("sessions",),
     "observation": ("type", "summary", "kind", "project", "sessions", "signals", "explicit", "supports", "weight"),
     "pattern": ("type", "summary", "tags", "supersedes", "keywords", "pinned", "kind", "evidence",
                 "counter_evidence", "confidence"),

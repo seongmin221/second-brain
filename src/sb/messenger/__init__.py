@@ -18,7 +18,7 @@ import string
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Collection, List, Optional, Tuple
 
 try:
     from typing import Protocol
@@ -174,6 +174,22 @@ def open_questions(cfg: Config, on_error: Optional[Callable[[str], None]] = None
             continue
         try:
             out.append(question_from_dict(d))
+        except (KeyError, TypeError, ValueError) as e:
+            if on_error is not None:
+                on_error(f"WARN 질문 파일을 건너뜀 ({d.get('qid')}): {type(e).__name__}: {e}")
+    return out
+
+
+def answered_questions(cfg: Config, kinds: Collection[str],
+                       on_error: Optional[Callable[[str], None]] = None) -> List[Tuple[Question, dict]]:
+    """답한 질문과 그 답 기록({"value","by","at"}). kind가 kinds 안인 것만. 처리기 안에서 끊겨 answered로 남은 질문을
+    2c가 찾아 마저 하는 데 쓴다(2b 계약). 깨진 파일은 open_questions처럼 건너뛴다."""
+    out = []
+    for d in _load_all(cfg, on_error):
+        if d.get("status") != "answered" or d.get("kind") not in kinds or not isinstance(d.get("answer"), dict):
+            continue
+        try:
+            out.append((question_from_dict(d), dict(d["answer"])))
         except (KeyError, TypeError, ValueError) as e:
             if on_error is not None:
                 on_error(f"WARN 질문 파일을 건너뜀 ({d.get('qid')}): {type(e).__name__}: {e}")

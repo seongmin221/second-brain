@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 from sb.config import Config
 from sb.exclude import active_exclusions
 from sb.extract.sessions import Line, Session, archived_paths
+from sb.frontmatter import FrontmatterError
 from sb.notes import OP_SCHEMA, NoteStore, OpError, UpdateOp, parse_op
 from sb.project import project_name
 
@@ -251,12 +252,27 @@ class Prepared:
     warnings: List[str] = field(default_factory=list)  # 적용했지만 알릴 것
 
 
+def _union(old: object, new: object) -> list:
+    """앞 목록 뒤에 새 항목을 순서대로 붙인다(중복 없음)."""
+    out = list(old) if isinstance(old, list) else []
+    for x in new if isinstance(new, list) else []:
+        if x not in out:
+            out.append(x)
+    return out
+
+
 def _fold(first: dict, later: dict) -> dict:
     meta = dict(first.get("meta") or {})
-    meta.update(later.get("meta") or {})
+    later_meta = dict(later.get("meta") or {})
+    if isinstance(meta.get("sessions"), list) and isinstance(later_meta.get("sessions"), list):
+        later_meta["sessions"] = _union(meta["sessions"], later_meta["sessions"])
+    meta.update(later_meta)
     body = later.get("body") if later.get("body") is not None else first.get("body")
     reasons = [r for r in (first.get("reason"), later.get("reason")) if r]
     return {**first, "meta": meta, "body": body, "reason": " / ".join(reasons)}
+
+
+_SESSION_TYPES = {"observation": "관찰", "correction": "교정"}  # 근거 세션(sessions)을 적는 type
 
 
 def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
@@ -280,11 +296,19 @@ def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
                 ops[k] = _fold(ops[k], raw)
                 continue
             update_at[op.id] = len(ops)
-        elif op.type == "observation" and not (op.meta or {}).get("sessions"):
+        elif op.type in _SESSION_TYPES and not (op.meta or {}).get("sessions"):
             # 근거 세션은 LLM이 밝힌다. 스크립트는 추측해 채우지 않는다: 묶음에는 제외 검토처럼 세션 줄이 아닌
-            # 근거도 들어가므로, 묶음의 세션을 붙이면 관계없는 세션이 패턴 근거로 세어진다 (리뷰 1-1)
-            warnings.append(f"op {i}: 관찰에 sessions가 없음")
+            # 근거도 들어가므로, 묶음의 세션을 붙이면 관계없는 세션이 패턴·승급 근거로 세어진다 (리뷰 1-1)
+            warnings.append(f"op {i}: {_SESSION_TYPES[op.type]}에 sessions가 없음")
         ops.append(raw)
+    for raw in ops:  # update의 sessions는 노트의 지금 값에 더한다: 새 세션만 주어도 옛 근거를 잃지 않는다 (2c 결정 4)
+        meta = raw.get("meta")
+        if raw.get("op") == "update" and isinstance(meta, dict) and isinstance(meta.get("sessions"), list):
+            try:
+                current = store.get(str(raw.get("id"))).meta.get("sessions")
+            except (KeyError, OpError, FrontmatterError, OSError, UnicodeDecodeError):
+                continue  # 적용할 때 같은 이유로 OpError가 난다
+            raw["meta"] = {**meta, "sessions": _union(current, meta["sessions"])}
     events: List[dict] = []
 
     def add(ts: object, note_id: str, event: str) -> None:

@@ -239,3 +239,39 @@ def test_observation_sessions_never_guessed(tmp_path, layout, given):
     assert p.ops[0]["meta"] == meta  # 묶음의 세션을 붙이지 않는다
     assert p.errors == []
     assert p.warnings == ([] if given else ["op 1: 관찰에 sessions가 없음"])
+
+
+# ---- 2c 결정 4: 교정도 근거 세션을 적는다. update의 sessions는 노트의 지금 값에 더한다(옛 근거를 잃지 않음) ----
+
+@pytest.mark.parametrize("type_,current,given,expected", [
+    ("correction", ["s1"], ["s2"], ["s1", "s2"]),
+    ("correction", None, ["s2"], ["s2"]),
+    ("observation", ["s1", "s2"], ["s2"], ["s1", "s2"]),
+    ("observation", ["s1"], [], ["s1"]),
+    ("correction", ["s1"], None, None),     # sessions를 주지 않으면 건드리지 않는다
+])
+def test_prepare_update_sessions_union(setup, type_, current, given, expected):
+    store, chunk, _, _ = setup
+    meta = {"weight": 1} if type_ == "observation" else {}
+    if current is not None:
+        meta["sessions"] = current
+    note_id = store.create(CreateOp(type_, f"{type_} 노트", "s", "", meta, "r")).note_id
+    upd = {} if given is None else {"sessions": given}
+    p = P.prepare({"ops": [_update(note_id, meta=upd)], "applied": []}, chunk, store)
+    assert p.ops[0]["meta"].get("sessions") == expected
+
+
+def test_prepare_fold_keeps_both_sessions(setup):
+    store, chunk, _, _ = setup
+    note_id = store.create(CreateOp("correction", "교정", "s", "", {"sessions": ["s0"]}, "r")).note_id
+    p = P.prepare({"ops": [_update(note_id, meta={"sessions": ["s1"]}), _update(note_id, meta={"sessions": ["s2"]})],
+                   "applied": []}, chunk, store)
+    assert p.ops[0]["meta"]["sessions"] == ["s0", "s1", "s2"]
+
+
+@pytest.mark.parametrize("meta,warn", [({}, True), ({"sessions": ["s1"]}, False)])
+def test_prepare_warns_correction_without_sessions(setup, meta, warn):
+    store, chunk, _, _ = setup
+    p = P.prepare({"ops": [_create(type="correction", meta=meta)], "applied": []}, chunk, store)
+    assert not [e for e in p.errors if not e.startswith("mark")] and p.ops[0]["meta"] == meta
+    assert p.warnings == (["op 1: 교정에 sessions가 없음"] if warn else [])

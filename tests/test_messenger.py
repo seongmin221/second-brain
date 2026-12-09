@@ -151,3 +151,18 @@ def test_open_questions_skips_broken_file(tmp_path):
     warns = []
     assert [q.qid for q in open_questions(cfg, on_error=warns.append)] == [_q().qid]
     assert len(warns) == 2 and all(w.startswith("WARN 질문 파일을 건너뜀") for w in warns)
+
+
+def test_answered_questions(tmp_path):
+    """2c가 처리기 안에서 끊긴 답을 찾는다: answered이고 kind가 맞는 것만, 답 기록과 함께."""
+    cfg = _cfg(tmp_path)
+    save_question(cfg, _q("demote-20261207-aaaa"), "2026-12-07")
+    save_question(cfg, _q("demote-20261207-bbbb"), "2026-12-07")
+    save_question(cfg, Question("promote_full-20261207-cccc", "promote_full", "t", (("swap", "바꿈"),), {}),
+                  "2026-12-07")
+    assert mark_answered(cfg, "demote-20261207-bbbb", "yes", "U1", NOW)
+    assert mark_answered(cfg, "promote_full-20261207-cccc", "swap", "U1", NOW)
+    got = m.answered_questions(cfg, ("demote",))
+    assert [(q.qid, a["value"], a["by"]) for q, a in got] == [("demote-20261207-bbbb", "yes", "U1")]
+    assert {q.qid for q, _ in m.answered_questions(cfg, ("demote", "promote_full"))} == {
+        "demote-20261207-bbbb", "promote_full-20261207-cccc"}
