@@ -35,12 +35,15 @@ def lint(ctx: RunContext) -> StepResult:
 
 
 def on_demote_answer(cfg: Config, q: Question, value: str, now: datetime) -> str:
-    return "아직 없음"
+    from sb.curate.answers import handle
+    return handle(cfg, q, value, now)
 
 
 def on_counter_evidence_answer(cfg: Config, q: Question, value: str, now: datetime) -> str:
-    return "아직 없음"
+    from sb.curate.answers import handle
+    return handle(cfg, q, value, now)
 
 
 def on_promote_full_answer(cfg: Config, q: Question, value: str, now: datetime) -> str:
-    return "아직 없음"
+    from sb.curate.answers import handle
+    return handle(cfg, q, value, now)
