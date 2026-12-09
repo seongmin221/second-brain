@@ -132,15 +132,24 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
     other = _other_slot(current)  # type: ignore[arg-type]
     path = probe_path(cfg, other)
 
+    # 로컬 기록(probe-judged, 기다림)을 쓰지 못해도 판정은 그대로 돌려주고, 실패는 reason에 남긴다 (리뷰 5-4).
+    # 부르는 쪽(루틴은 로그에, doctor는 줄에)이 reason을 보여 준다. 판정 결과를 예외로 바꾸지 않는다.
     def finish(state: str, reason: str) -> Access:  # 이 probe의 판정을 끝낸다
         if record:
-            local_set(cfg, "probe-judged", ts, sb_home)
-            waits.clear(cfg, [PROBE_WAIT], sb_home=sb_home)
+            try:
+                local_set(cfg, "probe-judged", ts, sb_home)
+                waits.clear(cfg, [PROBE_WAIT], sb_home=sb_home)
+            except OSError as e:
+                reason += f" (로컬 기록 실패: {type(e).__name__}: {e})"
         return Access(state, reason)
 
     def pending(reason: str) -> Access:
+        w: Optional[waits.Wait] = None
         if record:
-            w: Optional[waits.Wait] = waits.observe(cfg, PROBE_WAIT, now, reason, sb_home=sb_home, ident=ts)
+            try:
+                w = waits.observe(cfg, PROBE_WAIT, now, reason, sb_home=sb_home, ident=ts)
+            except OSError as e:
+                return Access(PENDING, f"{reason} (로컬 기록 실패: {type(e).__name__}: {e})")
         else:
             w = waits.peek(cfg, PROBE_WAIT, sb_home=sb_home)
             w = w if w is not None and w.ident == ts else None

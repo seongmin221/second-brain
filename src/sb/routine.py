@@ -555,7 +555,12 @@ def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: 
         lines.append(_ok(False, f"last-run을 읽지 못함: {e}"))
     marks = ", ".join(f"{k}={local_get(cfg, k, sb_home) or '-'}" for k in ("done", "failed", "last-kick"))
     lines.append(_ok(True, f"로컬 표시: {marks}"))
-    for w in waits.all_waits(cfg, sb_home=sb_home):  # 다시 보는 중인 상태와 이어진 시간 (리뷰 4-A)
+    try:
+        pending_waits = waits.all_waits(cfg, sb_home=sb_home)
+    except OSError as e:  # waits를 부르는 곳은 모두 OSError를 잡고 남긴다 (리뷰 5-4)
+        pending_waits = []
+        lines.append(_ok(False, f"다시 보는 상태를 읽지 못함: {type(e).__name__}: {e}"))
+    for w in pending_waits:  # 다시 보는 중인 상태와 이어진 시간 (리뷰 4-A)
         lines.append(_ok(not w.overdue, f"다시 보는 중: {w.key} {w.waited / 3600:.1f}시간째 ({w.reason})"))
     try:
         from sb import launchd

@@ -314,3 +314,29 @@ def test_every_non_ok_cause_ends(env, monkeypatch, cause):
         assert states == {"unusable"} and replaced == T0 + timedelta(minutes=10)
     assert probe_path(cfg, "a").exists() and probe_path(cfg, "b").read_text() == first_b
     assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home) is None  # 판정을 끝내면 기다림 기록도 지운다
+
+
+# ---- 리뷰 5-4 불변식: 로컬 기록(probe-judged, 기다림)을 쓰지 못해도 check_access는 판정을 돌려준다 ----
+
+def _boom(*a, **kw):
+    raise PermissionError("로컬 쓰기 거부")
+
+
+@pytest.mark.parametrize("failing", ["observe", "clear", "local_set"])
+@pytest.mark.parametrize("cause", sorted(CAUSES) + ["ok"])
+def test_local_record_failure_keeps_decision(env, monkeypatch, cause, failing):
+    cfg, home = env
+    prepare, value = CAUSES.get(cause, (None, True))
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    expected = check_access(cfg, T0 + timedelta(minutes=10), home, uploaded=Rec(value), record=False).state \
+        if prepare is None else None
+    if prepare:
+        prepare(cfg, home, monkeypatch)
+    target = {"observe": (waits, "observe"), "clear": (waits, "clear"), "local_set": (drive, "local_set")}[failing]
+    monkeypatch.setattr(*target, _boom)
+    acc = check_access(cfg, T0 + timedelta(minutes=10), home, uploaded=Rec(value))
+    if expected is not None:
+        assert acc.state == expected
+    touched = (failing == "observe" and acc.state == "pending") or (failing != "observe" and acc.state != "pending")
+    assert ("로컬 기록 실패" in acc.reason) == touched, (cause, failing, acc)

@@ -815,3 +815,30 @@ def test_late_acquire_is_released(env, steps_mod, monkeypatch):
             break
         threading.Event().wait(0.01)
     assert free and not env.lock_exists()
+
+
+@pytest.mark.parametrize("failing", ["observe", "clear"])
+@pytest.mark.parametrize("key", sorted(RETRY_CAUSES) + ["ran"])
+def test_waits_failure_never_changes_outcome(env, steps_mod, monkeypatch, key, failing):
+    """리뷰 5-4: 기다림 기록을 쓰거나 지우지 못해도 실행 결과는 같고, 로그에 남는다."""
+    from sb import waits
+
+    def boom(*a, **kw):
+        raise PermissionError("로컬 쓰기 거부")
+    kw = RETRY_CAUSES[key](env, monkeypatch, [True]) if key != "ran" else {}
+    monkeypatch.setattr(waits, failing, boom)
+    r = env.run(steps=[steps_mod.make("one")], **kw)
+    assert r.status == ("ran" if key == "ran" else "busy" if key == "busy" else "no-access"), r
+    if (failing == "observe") == (key != "ran"):
+        assert "기다림 기록을" in env.log_text()
+
+
+def test_doctor_survives_unreadable_waits(env, monkeypatch):
+    from sb import waits
+
+    def boom(*a, **kw):
+        raise PermissionError("읽기 거부")
+    monkeypatch.setattr(waits, "all_waits", boom)
+    lines = routine.doctor(env.cfg, NOW, sb_home=env.home, access=env.access, ping=env.ping,
+                           run=lambda *a, **kw: __import__("types").SimpleNamespace(returncode=0))
+    assert any(l.startswith("FAIL 다시 보는 상태를 읽지 못함") for l in lines)

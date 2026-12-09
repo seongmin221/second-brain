@@ -7,6 +7,8 @@
   그래서 밤새 잠잔 뒤 첫 관찰에서 기한을 넘겼다고 보지 않는다(리뷰 3-5와 같은 뜻).
 - ident가 바뀌면(예: 기다리던 probe가 다른 probe로 바뀜) 새 기다림으로 0부터 잰다.
 - 부르는 쪽은 기한을 넘기면 (1) 그 상태를 끝내거나(drive: probe를 버림) (2) 사용자에게 알린다(routine).
+- observe·clear·all_waits는 로컬 파일을 다루므로 OSError를 낼 수 있다. 부르는 쪽은 모두 그것을 잡아 남기고
+  (로그·reason·doctor 줄), 자기 판정·결과는 그대로 낸다 (리뷰 5-4). peek은 읽지 못하면 None이다.
 """
 from __future__ import annotations
 
