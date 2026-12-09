@@ -15,7 +15,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from sb import __version__, drive, fetch, llm
+from sb import __version__, drive, fetch, llm, waits
 from sb.conflicts import is_conflict_copy
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
@@ -33,6 +33,24 @@ IO_BUDGET = 10.0  # 저장소 I/O 한 번(last-run·lock·보고). 멈춘 마운
 SCAN_BUDGET = 120.0  # 노트 전체 읽기
 FETCH_DIRS = ("base", "important", "projects", "inbox", "state", "reports")
 CONFLICT_DIRS = FETCH_DIRS
+
+# "다음 깨우기에 다시 본다"로 끝나는 상태 (리뷰 4-A). 모두 retry()를 거쳐 sb.waits로 이어진 시간을 재고,
+# 기한(waits.DEADLINE, 잠자기 틈 제외)을 넘기면 하루 한 번 알린다. 끝나는 조건은 그 상태가 풀리는 것이다.
+# 루틴이 다시 볼 상태가 아닌 결과(ran·failed·done-today 등)로 끝나면 기다림 기록을 모두 지운다.
+RETRY_STATUSES = ("no-access", "busy")
+WAITS: dict = {
+    "last-run": ("저장소의 last-run을 읽지 못함", "클라우드 드라이브가 멈췄는지 확인하세요"),
+    "access": ("드라이브 업로드를 확인하지 못함", "iCloud 동기화와 brain 경로(클라우드 드라이브 안인지)를 확인하세요"),
+    "lock": ("저장소의 lock을 잡지 못함", "클라우드 드라이브가 멈췄는지 확인하세요"),
+    "busy": ("다른 실행이 lock을 쥐고 있음", "sb routine status로 lock을 쥔 쪽을 확인하세요"),
+    "fetch": ("저장소 파일을 다 내려받지 못함", "Finder에서 저장소 파일이 내려받아지는지 확인하세요"),
+    "storage": ("저장소가 응답하지 않음", "클라우드 드라이브가 멈췄는지 확인하세요"),
+}
+
+
+def _wait_key(key: str) -> str:
+    return f"routine-{key}"
+
 
 STEPS: Tuple[Tuple[str, str], ...] = (
     ("conflicts", "sb.routine:check_conflicts"),
@@ -220,6 +238,30 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             return None
 
     def outcome(status: str, reason: str) -> RunOutcome:
+        """다시 볼 상태가 아닌 결과. 이어지던 기다림이 끝났으므로 기록을 지운다."""
+        if status in RETRY_STATUSES:
+            raise ValueError(f"{status}는 retry()로 끝내야 함")  # 기한 없는 다시 보기를 막는다
+        try:
+            waits.clear(cfg, [_wait_key(k) for k in WAITS], sb_home=sb_home)
+        except OSError as e:
+            log(f"기다림 기록을 지우지 못함: {e}")
+        log(f"결과: {status} ({reason})")
+        return RunOutcome(status, reason)
+
+    def retry(key: str, reason: str, status: str = "no-access") -> RunOutcome:
+        """다음 깨우기에 다시 보는 결과로 끝내는 유일한 길 (리뷰 4-A). 로컬 failed를 남기지 않는다.
+        이어진 시간이 기한을 넘기면 하루 한 번 알린다."""
+        what, hint = WAITS[key]
+        try:
+            w: Optional[waits.Wait] = waits.observe(cfg, _wait_key(key), now, reason, sb_home=sb_home)
+        except OSError as e:
+            log(f"기다림 기록을 쓰지 못함: {e}")
+            w = None
+        if w is not None:
+            log(f"다시 봄: {key} {w.waited / 3600:.1f}시간째")
+            if w.overdue and once_per_day(cfg, f"wait-{key}", today, sb_home):
+                notify(f"Second Brain: 이 기기({cfg.device})에서 '{what}' 상태가 {w.waited / 3600:.1f}시간째"
+                       f" 이어져 정리를 하지 못함 ({reason}). {hint}")
         log(f"결과: {status} ({reason})")
         return RunOutcome(status, reason)
 
@@ -231,6 +273,8 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             _within(lock.release, "lock 풀기")
         except Exception as e:
             log(f"lock을 풀지 못함 (만료되면 다음 실행이 넘겨받음): {type(e).__name__}: {e}")
+        finally:
+            lock.release_local()  # 저장소가 멈춰 위 풀기가 끝나지 않아도 같은 기기 flock은 푼다
 
     # 1–3: last-run과 로컬 표시
     try:
@@ -239,7 +283,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         log(f"last-run이 깨짐, 없는 것으로 봄: {e}")
         lr = None
     except (TimeoutError, OSError) as e:
-        return outcome("no-access", f"last-run을 읽지 못함 ({e})")
+        return retry("last-run", f"last-run을 읽지 못함 ({e})")
     if not force and ran_today(lr, today):
         local_set(cfg, "done", today, sb_home)
         return outcome("done-today", f"{lr.device}에서 오늘 끝남")  # type: ignore[union-attr]
@@ -254,24 +298,17 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
 
     # 4: 드라이브 접근 (대기 0초)
     acc = access(cfg, now, sb_home)
-    log(f"접근 판정: {'ok' if acc.ok else '안 됨'} ({acc.reason})")
+    log(f"접근 판정: {acc.state} ({acc.reason})")
     if not acc.ok:
-        if acc.stuck and once_per_day(cfg, "upload-stuck", today, sb_home):
-            if acc.not_cloud:
-                notify(f"Second Brain: 이 기기({cfg.device})에서 저장소의 업로드 상태를 3시간 넘게 읽지 못함"
-                       f" ({acc.reason}). brain 경로가 클라우드 드라이브 안인지 확인하세요. 추출을 미룸")
-            else:
-                notify(f"Second Brain: 이 기기({cfg.device})의 클라우드 업로드가 3시간 넘게 멈추거나 늦음"
-                       f" ({acc.reason}). 추출을 미룸")
-        return outcome("no-access", acc.reason)
+        return retry("access", acc.reason)
 
     # 5: lock
     try:
         lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep, sb_home=sb_home), "lock 잡기")
     except LockBusy as e:
-        return outcome("busy", str(e))
+        return retry("busy", str(e), status="busy")
     except (TimeoutError, OSError) as e:  # 저장소가 멈춤: 그날 실패로 두지 않고 다음 깨우기에 다시 본다
-        return outcome("no-access", f"lock을 잡지 못함 ({e})")
+        return retry("lock", f"lock을 잡지 못함 ({e})")
     if lock.took_over:
         log(f"만료된 lock을 넘겨받음: {lock.took_over}")
 
@@ -286,7 +323,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             lr = None
         except (TimeoutError, OSError) as e:  # 첫 읽기와 같다: 저장소가 멈춤 → lock을 풀고 다음 깨우기에 다시 본다
             release(lock)
-            return outcome("no-access", f"lock을 잡은 뒤 last-run을 읽지 못함 ({e})")
+            return retry("last-run", f"lock을 잡은 뒤 last-run을 읽지 못함 ({e})")
         if not force and ran_today(lr, today):
             local_set(cfg, "done", today, sb_home)
             release(lock)
@@ -310,7 +347,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         log(f"내려받기: {fetched}개, 실패 {fetch_failed}개, {'끝남' if finished else '시간 초과'}")
         if fetch_failed or not finished:
             release(lock)
-            return outcome("no-access", f"{why}, 다음 깨우기에 다시 봄")
+            return retry("fetch", f"{why}, 다음 깨우기에 다시 봄")
 
         # 8: claude 인증과 Read (D32 대신)
         try:
@@ -361,11 +398,12 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
     finally:
         if storage_ok is False:  # 멈춘 저장소에 또 붙잡히지 않는다. lock은 만료되면 다음 실행이 넘겨받는다
             log("저장소가 응답하지 않아 lock을 풀지 않음 (만료되면 다음 실행이 넘겨받음)")
+            lock.release_local()
         else:
             release(lock)
     reason = f"{failed.step}: {failed.reason}" if failed is not None else ""
-    if not storage_ok:
-        return outcome("failed", (reason + " " if reason else "") + "(저장소가 응답하지 않아 기록을 남기지 못함)")
+    if not storage_ok:  # 기록(last-run·로컬 failed)을 남기지 못했으므로 실패가 아니라 다시 볼 상태다
+        return retry("storage", (reason + " " if reason else "") + "(저장소가 응답하지 않아 기록을 남기지 못함)")
     if failed is not None:
         return outcome("failed", reason)
     return outcome("ran", "끝남")
@@ -478,8 +516,7 @@ def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: 
                      else ("저장소를 확인하지 못함 (멈춘 마운트?)" if not finished else "저장소가 없음")))
     slot = local_get(cfg, "probe-slot", sb_home)
     acc = access(cfg, now, sb_home, record=False)  # doctor는 판정 상태를 바꾸지 않는다 (리뷰 3-9)
-    lines.append(_ok(acc.ok, f"접근 판정: {acc.reason} (지금 칸 {slot or '-'}"
-                             f"{', 업로드 3시간 넘게 늦음' if acc.stuck and not acc.not_cloud else ''})"))
+    lines.append(_ok(acc.ok, f"접근 판정: {acc.state} {acc.reason} (지금 칸 {slot or '-'})"))
     stuck_text = f"{IO_BUDGET:g}초 안에 읽지 못함 (멈춘 마운트?)"
     try:
         lock_info = _within(lambda: read_json(state_dir(cfg) / "lock"), "lock 읽기")
@@ -505,6 +542,8 @@ def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: 
         lines.append(_ok(False, f"last-run을 읽지 못함: {e}"))
     marks = ", ".join(f"{k}={local_get(cfg, k, sb_home) or '-'}" for k in ("done", "failed", "last-kick"))
     lines.append(_ok(True, f"로컬 표시: {marks}"))
+    for w in waits.all_waits(cfg, sb_home=sb_home):  # 다시 보는 중인 상태와 이어진 시간 (리뷰 4-A)
+        lines.append(_ok(not w.overdue, f"다시 보는 중: {w.key} {w.waited / 3600:.1f}시간째 ({w.reason})"))
     try:
         from sb import launchd
         label = launchd.routine_label(cfg.purpose)

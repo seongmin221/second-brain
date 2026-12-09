@@ -8,7 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from sb.config import Config
-from sb.drive import check_access, is_uploaded, probe_path, write_probe
+from sb import drive, waits
+from sb.drive import NOT_CLOUD, check_access, is_uploaded, probe_path, write_probe
 from sb.state import local_get
 
 KST = timezone(timedelta(hours=9))
@@ -92,17 +93,8 @@ def test_check_not_uploaded(env):
     write_probe(cfg, T0, home)
     write_probe(cfg, T0 + timedelta(minutes=5), home)
     acc = check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))
-    assert not acc.ok and "업로드되지 않음" in acc.reason and acc.stuck is False
+    assert acc.state == "pending" and "업로드되지 않음" in acc.reason
     assert local_get(cfg, "probe-judged", home) is None
-
-
-def test_check_stuck_after_3h(env):
-    cfg, home = env
-    write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(minutes=5), home)
-    assert check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False)).stuck is False  # 처음 봄
-    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=7), home, uploaded=Rec(False))
-    assert not acc.ok and acc.stuck is True
 
 
 def test_check_unknown(env):
@@ -167,19 +159,6 @@ def test_is_uploaded_local_file_is_none(tmp_path):
     assert is_uploaded(f) is None
 
 
-def test_check_not_cloud_reason(env):
-    """리뷰 1-5: isUploaded가 None이면 원인(클라우드 파일이 아님)을 말한다. ok로 바꾸지 않는다."""
-    cfg, home = env
-    write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(hours=3, minutes=1), home)
-    check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(None))  # 처음 봄
-    acc = check_access(cfg, T0 + timedelta(hours=6, minutes=3), home, uploaded=Rec(None))
-    assert not acc.ok and acc.not_cloud and acc.stuck
-    assert acc.reason == "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)"
-    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(False))
-    assert not acc.not_cloud
-
-
 def test_continuous_work_passes(env):
     """리뷰 2-1 재현: 5분마다 깨우고 업로드에 30분 걸려도, 쉬지 않고 일하는 중에 판정이 통과한다."""
     cfg, home = env
@@ -193,7 +172,7 @@ def test_continuous_work_passes(env):
             ts = datetime.fromisoformat(json.loads(path.read_text())["ts"])
             return now - ts >= upload_delay
         acc = check_access(cfg, now, home, uploaded=uploaded)
-        assert not acc.stuck
+        assert acc.state != "unusable"
         if acc.ok:
             passed = now - T0
             break
@@ -206,21 +185,8 @@ def test_check_stale_uploaded_probe(env):
     write_probe(cfg, T0, home)
     write_probe(cfg, T0 + timedelta(minutes=5), home)
     acc = check_access(cfg, T0 + timedelta(hours=3, minutes=1), home, uploaded=Rec(True))
-    assert not acc.ok and not acc.stuck and "오래됨" in acc.reason
+    assert acc.state == "unusable" and "오래됨" in acc.reason
     assert write_probe(cfg, T0 + timedelta(hours=3, minutes=2), home) == probe_path(cfg, "a")
-
-
-def test_check_stuck_resets_for_new_probe(env):
-    """처음 본 시각은 probe마다 따로 잰다. 새 probe로 바뀌면 다시 0부터."""
-    cfg, home = env
-    write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(minutes=5), home)
-    check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))
-    probe_path(cfg, "a").unlink()  # 쓸모없는 probe → 새 probe
-    check_access(cfg, T0 + timedelta(hours=1), home, uploaded=Rec(True))
-    write_probe(cfg, T0 + timedelta(hours=1), home)
-    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=7), home, uploaded=Rec(False))
-    assert acc.stuck is False
 
 
 def test_unusable_probe_is_replaced(env):
@@ -234,19 +200,6 @@ def test_unusable_probe_is_replaced(env):
 
 
 
-def test_stuck_measured_from_first_local_miss(env):
-    """리뷰 3-5: 잠자기 뒤 처음 본 "안 올라감"부터 3시간을 잰다(probe ts가 아니라)."""
-    cfg, home = env
-    write_probe(cfg, T0, home)
-    write_probe(cfg, T0 + timedelta(minutes=5), home)
-    wake = T0 + timedelta(hours=10)  # 밤새 잠잠
-    assert check_access(cfg, wake, home, uploaded=Rec(False)).stuck is False
-    assert check_access(cfg, wake + timedelta(hours=2, minutes=59), home, uploaded=Rec(False)).stuck is False
-    assert check_access(cfg, wake + timedelta(hours=3, minutes=1), home, uploaded=Rec(False)).stuck is True
-    acc = check_access(cfg, wake + timedelta(minutes=5), home, uploaded=Rec(True))
-    assert not acc.ok and "오래됨" in acc.reason  # 오래된 probe 규칙은 그대로(ts 기준)
-
-
 def test_check_without_record(env):
     """리뷰 3-9: record=False는 판정 상태(probe-judged, 처음 본 시각)를 바꾸지 않는다."""
     cfg, home = env
@@ -256,3 +209,108 @@ def test_check_without_record(env):
     check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False), record=False)
     check_access(cfg, T0 + timedelta(minutes=7), home, uploaded=Rec(True), record=False)
     assert sorted((p.name, p.read_text()) for p in (home / "state" / "personal").iterdir()) == before
+
+
+def test_check_not_cloud_reason(env):
+    """리뷰 1-5: isUploaded가 None이면 원인(클라우드 파일이 아님)을 말한다. ok로 바꾸지 않는다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    acc = check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(None))
+    assert acc.state == "pending" and acc.reason == NOT_CLOUD
+
+
+def test_wait_resets_for_new_probe(env):
+    """기다린 시간은 probe마다 따로 잰다. 새 probe로 바뀌면 다시 0부터."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    for i in range(6):
+        check_access(cfg, T0 + timedelta(minutes=6 + 5 * i), home, uploaded=Rec(False))
+    assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home).waited == 25 * 60
+    probe_path(cfg, "a").unlink()  # 쓸모없는 probe → 판정 끝, 새 probe
+    assert check_access(cfg, T0 + timedelta(hours=1), home, uploaded=Rec(True)).state == "unusable"
+    assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home) is None
+    write_probe(cfg, T0 + timedelta(hours=1), home)
+    check_access(cfg, T0 + timedelta(hours=1, minutes=1), home, uploaded=Rec(False))
+    assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home).waited == 0
+
+
+def test_sleep_gap_not_counted(env):
+    """리뷰 3-5: 잠자기 틈은 기다린 시간에 넣지 않는다(관찰 사이 틈은 GAP까지만)."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))
+    acc = check_access(cfg, T0 + timedelta(hours=10), home, uploaded=Rec(False))  # 밤새 잠잠
+    assert acc.state == "pending"
+    assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home).waited == waits.GAP
+
+
+# ---- 리뷰 4-A 불변식: ok가 아닌 판정은 모두 끝이 있다 ----
+# 즉시 판정을 끝내는 원인(unusable)과 기다리는 원인(pending) 모두, 5분마다 깨우면 DEADLINE + 10분 안에
+# 새 probe가 써진다. 새 probe가 써지면 그것을 다시 판정할 수 있으므로 접근 판정이 영원히 멈추지 않는다.
+
+def _broken(cfg, home, mp):
+    probe_path(cfg, "a").write_text("{깨짐")
+
+
+def _missing(cfg, home, mp):
+    probe_path(cfg, "a").unlink()
+
+
+def _ts_mismatch(cfg, home, mp):
+    probe_path(cfg, "a").write_text(json.dumps({"ts": "2020-01-01T00:00:00+09:00"}))
+
+
+def _read_oserror(cfg, home, mp):
+    def boom(path):
+        raise PermissionError("읽기 거부")
+    mp.setattr(drive, "read_json", boom)
+
+
+def _read_timeout(cfg, home, mp):
+    mp.setattr(drive, "call_within", lambda fn, budget, name=None: (False, None))
+
+
+CAUSES = {  # 원인 → (준비, isUploaded 값)
+    "not-uploaded": (None, False),
+    "not-cloud": (None, None),
+    "broken": (_broken, True),
+    "missing": (_missing, True),
+    "ts-mismatch": (_ts_mismatch, True),
+    "read-oserror": (_read_oserror, True),
+    "read-timeout": (_read_timeout, True),
+}
+
+
+PENDING_CAUSES = {"not-uploaded", "not-cloud", "read-oserror", "read-timeout"}
+
+
+@pytest.mark.parametrize("cause", sorted(CAUSES))
+def test_every_non_ok_cause_ends(env, monkeypatch, cause):
+    cfg, home = env
+    prepare, value = CAUSES[cause]
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    first_b = probe_path(cfg, "b").read_text()
+    if prepare:
+        prepare(cfg, home, monkeypatch)
+    limit = T0 + timedelta(minutes=5) + timedelta(seconds=waits.DEADLINE) + timedelta(minutes=10)
+    now, replaced = T0 + timedelta(minutes=10), None
+    states = set()
+    while now <= limit:
+        acc = check_access(cfg, now, home, uploaded=Rec(value))
+        states.add(acc.state)
+        assert acc.state != "ok"
+        if write_probe(cfg, now, home) is not None:
+            replaced = now
+            break
+        now += timedelta(minutes=5)
+    assert replaced is not None, (cause, states)
+    if cause in PENDING_CAUSES:  # 정말로 기다리는 원인은 기한까지 기다린 뒤에 버린다(너무 일찍 버리지 않음)
+        assert states == {"pending", "unusable"} and replaced - T0 >= timedelta(seconds=waits.DEADLINE)
+    else:
+        assert states == {"unusable"} and replaced == T0 + timedelta(minutes=10)
+    assert probe_path(cfg, "a").exists() and probe_path(cfg, "b").read_text() == first_b
+    assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home) is None  # 판정을 끝내면 기다림 기록도 지운다

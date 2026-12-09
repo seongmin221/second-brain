@@ -121,6 +121,12 @@ class Lock:
         write_json(lock_path(self._cfg), self._data)
         self.expires_at = expires_at
 
+    def release_local(self) -> None:
+        """같은 기기 flock만 푼다. 저장소를 건드리지 않으므로 저장소가 멈춰도 막히지 않는다.
+        저장소 lock을 풀지 못하고 끝날 때(멈춘 저장소)도 이 기기의 다음 실행·설치기를 막지 않게 한다 (리뷰 4-A)."""
+        if self._local is not None:
+            self._local.close()
+
     def release(self) -> None:
         try:
             if self._mine():
