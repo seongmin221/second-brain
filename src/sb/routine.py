@@ -270,18 +270,30 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         log(f"결과: {status} ({reason})")
         return RunOutcome(status, reason)
 
+    def first_today(key: str) -> bool:
+        """once_per_day. 표시를 쓰지 못하면 매번 알리게 되므로 알리지 않고 로그에 남긴다(doctor도 보여 줌)."""
+        try:
+            return once_per_day(cfg, key, today, sb_home)
+        except OSError as e:
+            log(f"알림 표시({key})를 쓰지 못해 알리지 않음: {type(e).__name__}: {e}")
+            return False
+
     def retry(key: str, reason: str, status: str = "no-access") -> RunOutcome:
         """다음 깨우기에 다시 보는 결과로 끝내는 유일한 길 (리뷰 4-A). 로컬 failed를 남기지 않는다.
         이어진 시간이 기한을 넘기면 하루 한 번 알린다."""
         what, hint = WAITS[key]
         try:
             w: Optional[waits.Wait] = waits.observe(cfg, _wait_key(key), now, reason, sb_home=sb_home)
-        except OSError as e:
+        except OSError as e:  # 기한을 잴 수 없으면 조용히 다시 보기만 하게 된다. 그래서 따로 알린다 (리뷰 6-6)
             log(f"기다림 기록을 쓰지 못함: {e}")
             w = None
+            if first_today("wait-record"):
+                notify(f"Second Brain: 이 기기({cfg.device})에서 '{what}' 상태로 다시 보는 중인데, 로컬 기록을 쓰지"
+                       f" 못해 얼마나 이어졌는지 잴 수 없음 ({type(e).__name__}: {e})."
+                       f" ~/.second-brain/state 권한과 디스크 공간을 확인하세요")
         if w is not None:
             log(f"다시 봄: {key} {w.waited / 3600:.1f}시간째")
-            if w.overdue and once_per_day(cfg, f"wait-{key}", today, sb_home):
+            if w.overdue and first_today(f"wait-{key}"):
                 notify(f"Second Brain: 이 기기({cfg.device})에서 '{what}' 상태가 {w.waited / 3600:.1f}시간째"
                        f" 이어져 정리를 하지 못함 ({reason}). {hint}")
         log(f"결과: {status} ({reason})")
@@ -310,7 +322,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         local_set(cfg, "done", today, sb_home)
         return outcome("done-today", f"{lr.device}에서 오늘 끝남")  # type: ignore[union-attr]
     if newer_than_me(lr):
-        if once_per_day(cfg, "old-version", today, sb_home):
+        if first_today("old-version"):
             notify(f"Second Brain: 이 기기의 sb({__version__})가 {lr.device}의 sb({lr.sb_version})보다 오래돼"  # type: ignore[union-attr]
                    " 추출하지 않음. scripts/install-app.sh로 갱신하세요")
         local_set(cfg, "old-version", f"{today} {__version__}", sb_home)  # 이 버전으로는 오늘 깨우지 않음 (리뷰 3-10)

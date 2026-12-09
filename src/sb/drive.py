@@ -135,12 +135,13 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
     # 로컬 기록(probe-judged, 기다림)을 쓰지 못해도 판정은 그대로 돌려주고, 실패는 reason에 남긴다 (리뷰 5-4).
     # 부르는 쪽(루틴은 로그에, doctor는 줄에)이 reason을 보여 준다. 판정 결과를 예외로 바꾸지 않는다.
     def finish(state: str, reason: str) -> Access:  # 이 probe의 판정을 끝낸다
-        if record:
-            try:
-                local_set(cfg, "probe-judged", ts, sb_home)
-                waits.clear(cfg, [PROBE_WAIT], sb_home=sb_home)
-            except OSError as e:
-                reason += f" (로컬 기록 실패: {type(e).__name__}: {e})"
+        if record:  # 둘은 따로 한다: 하나가 실패해도 다른 하나는 한다 (리뷰 6-7)
+            for what, write in (("probe-judged", lambda: local_set(cfg, "probe-judged", ts, sb_home)),
+                                ("기다림 지우기", lambda: waits.clear(cfg, [PROBE_WAIT], sb_home=sb_home))):
+                try:
+                    write()
+                except OSError as e:
+                    reason += f" (로컬 기록 실패, {what}: {type(e).__name__}: {e})"
         return Access(state, reason)
 
     def pending(reason: str) -> Access:
@@ -148,8 +149,8 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         if record:
             try:
                 w = waits.observe(cfg, PROBE_WAIT, now, reason, sb_home=sb_home, ident=ts)
-            except OSError as e:
-                return Access(PENDING, f"{reason} (로컬 기록 실패: {type(e).__name__}: {e})")
+            except OSError as e:  # 기한을 잴 수 없다. 루틴의 access 기다림이 이어진 시간을 재고 알린다 (리뷰 6-6)
+                return Access(PENDING, f"{reason} (로컬 기록 실패, 기다림: {type(e).__name__}: {e})")
         else:
             w = waits.peek(cfg, PROBE_WAIT, sb_home=sb_home)
             w = w if w is not None and w.ident == ts else None

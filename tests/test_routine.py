@@ -905,3 +905,33 @@ def test_failure_alert_once_and_accurate(env, steps_mod, monkeypatch, finish, mi
     assert len(alerts) == 1, alerts
     for name in ("보고 노트", "last-run"):
         assert (name in alerts[0].split("깨짐)")[1]) == (name in missing), alerts[0]
+
+
+# ---- 리뷰 6-6 불변식: 기다림을 기록하지 못해 기한을 잴 수 없으면 하루 한 번 알린다 ----
+
+def test_unwritable_wait_record_alerts_once_per_day(env, monkeypatch):
+    from sb import waits
+
+    def boom(*a, **kw):
+        raise PermissionError("로컬 쓰기 거부")
+    monkeypatch.setattr(waits, "observe", boom)
+    env.access_result = Access("pending", "업로드되지 않음(x 쓴 probe)")
+    for day in (0, 1):
+        for i in range(5):
+            assert env.run(now=NOW + timedelta(days=day, minutes=5 * i)).status == "no-access"
+        alerts = [m for m in env.messages() if "로컬 기록을 쓰지 못해" in m.get("text", "")]
+        assert len(alerts) == day + 1
+
+
+def test_unwritable_notice_marks_do_not_crash_or_spam(env, monkeypatch):
+    """하루 한 번 표시조차 못 쓰면 알리지 않고 로그에 남긴다(매번 알리지 않음). 실행은 그대로 끝난다."""
+    from sb import waits
+
+    def boom(*a, **kw):
+        raise PermissionError("로컬 쓰기 거부")
+    monkeypatch.setattr(waits, "observe", boom)
+    monkeypatch.setattr(routine, "once_per_day", boom)
+    env.access_result = Access("pending", "업로드되지 않음(x 쓴 probe)")
+    for i in range(3):
+        assert env.run(now=NOW + timedelta(minutes=5 * i)).status == "no-access"
+    assert env.messages() == [] and "알림 표시(wait-record)를 쓰지 못해" in env.log_text()

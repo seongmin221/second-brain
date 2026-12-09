@@ -340,3 +340,20 @@ def test_local_record_failure_keeps_decision(env, monkeypatch, cause, failing):
         assert acc.state == expected
     touched = (failing == "observe" and acc.state == "pending") or (failing != "observe" and acc.state != "pending")
     assert ("로컬 기록 실패" in acc.reason) == touched, (cause, failing, acc)
+
+
+@pytest.mark.parametrize("failing", ["local_set", "clear"])
+def test_finish_writes_are_independent(env, monkeypatch, failing):
+    """리뷰 6-7: 판정을 끝낼 때 probe-judged와 기다림 지우기는 따로 한다. 하나가 실패해도 다른 하나는 된다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(minutes=5), home)
+    check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(False))  # 기다림 기록이 생김
+    target = (drive, "local_set") if failing == "local_set" else (waits, "clear")
+    monkeypatch.setattr(*target, _boom)
+    acc = check_access(cfg, T0 + timedelta(minutes=10), home, uploaded=Rec(True))
+    assert acc.state == "ok" and "로컬 기록 실패" in acc.reason
+    if failing == "local_set":
+        assert waits.peek(cfg, drive.PROBE_WAIT, sb_home=home) is None  # 지우기는 됐다
+    else:
+        assert local_get(cfg, "probe-judged", home) is not None  # probe-judged는 써졌다
