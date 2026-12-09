@@ -192,7 +192,8 @@ def install(app: Path, cfg: Config, home: Path, now: datetime, force_config: boo
     done.append(launchd.install_agent(launchd.routine_plist(home, cfg.purpose, app), home, run=launchctl_run))
     messenger = new_conf.get("messenger")
     if isinstance(messenger, dict) and messenger.get("type") == "slack":
-        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose, app), home, run=launchctl_run))
+        done.append(launchd.install_agent(launchd.bot_plist(home, cfg.purpose, app), home, run=launchctl_run,
+                                          restart=True))  # 봇은 새 코드로 다시 띄운다 (리뷰 3-1)
     else:
         removed = launchd.remove_agent(launchd.bot_label(cfg.purpose), home, run=launchctl_run)
         if removed:

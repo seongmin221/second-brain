@@ -81,10 +81,11 @@ def plist_path(home: Path, label: str) -> Path:
 
 
 def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
-                  sleep: Callable[[float], None] = time.sleep) -> str:
+                  sleep: Callable[[float], None] = time.sleep, restart: bool = False) -> str:
     """plist를 쓰고 다시 올린다(bootout → bootstrap). bootstrap 실패는 예외가 아니라 "경고: …" 줄이다.
     plist 내용이 같고 이미 올라가 있으면 아무것도 하지 않는다. 같은데 내려가 있으면 bootstrap만 한다.
-    설치·갱신이 도는 중인 루틴을 죽이지 않게 한다 (리뷰 2-9)."""
+    설치·갱신이 도는 중인 루틴을 죽이지 않게 한다 (리뷰 2-9).
+    restart(봇처럼 오래 도는 agent)면 plist가 같아도 `kickstart -k`로 다시 띄워 새 코드를 쓰게 한다 (리뷰 3-1)."""
     run = run or RUN
     label = plist["Label"]
     path = plist_path(home, label)
@@ -97,7 +98,12 @@ def install_agent(plist: dict, home: Path, run: Optional[Callable] = None,
     (Path(home) / ".second-brain" / "run").mkdir(parents=True, exist_ok=True)
     if same:
         if is_loaded(label, run=run):
-            return f"LaunchAgent 그대로: {label}"
+            if not restart:
+                return f"LaunchAgent 그대로: {label}"
+            r = run(["launchctl", "kickstart", "-k", f"{_domain()}/{label}"], capture_output=True, text=True)
+            if r.returncode != 0:
+                return f"경고: LaunchAgent를 다시 띄우지 못함 ({label}, 종료 코드 {r.returncode}): {(r.stderr or '').strip()}"
+            return f"LaunchAgent 다시 띄움: {label}"
     else:
         atomic_write_text(path, text)
         run(["launchctl", "bootout", f"{_domain()}/{label}"], capture_output=True, text=True)
@@ -142,6 +148,11 @@ def kick_if_due(cfg: Config, now: datetime, sb_home: Optional[Path] = None, pope
     sb_home = Path(sb_home) if sb_home is not None else SB_HOME
     today = now.date().isoformat()
     if local_get(cfg, "done", sb_home) == today:
+        return False
+    if local_get(cfg, "failed", sb_home) == today:  # 오늘 실패: 루틴이 어차피 failed-today로 끝난다 (리뷰 3-10)
+        return False
+    from sb import __version__
+    if local_get(cfg, "old-version", sb_home) == f"{today} {__version__}":  # sb를 갱신하면 다시 깨운다
         return False
     last = local_get(cfg, "last-kick", sb_home)
     if last:

@@ -479,3 +479,16 @@ def test_install_agent_uses_app_path(env):
     install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
     plist = plistlib.loads((home / "Library/LaunchAgents/dev.second-brain.personal.routine.plist").read_bytes())
     assert plist["ProgramArguments"][1] == str(app / "bin" / "sb")
+
+
+
+def test_install_again_relaunches_bot(env):
+    """리뷰 3-1: install을 다시 돌리면 같은 plist여도 봇을 다시 띄운다(루틴은 그대로)."""
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    cfg = Config(cfg.purpose, cfg.device, cfg.brain_root, {"type": "slack"})
+    install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
+    rec = LaunchctlRecorder()
+    install(app, cfg, home, NOW, launchctl_run=rec)
+    assert [c[1:3] for c in rec.calls if c[1] == "kickstart"] == [["kickstart", "-k"]]
+    assert all("routine" not in c[-1] for c in rec.calls if c[1] in ("kickstart", "bootout"))

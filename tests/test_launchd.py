@@ -165,3 +165,29 @@ def test_install_agent_same_plist_keeps_running_job(tmp_path):
     plist["EnvironmentVariables"]["LANG"] = "ko_KR.UTF-8"
     install_agent(plist, tmp_path, run=rec)
     assert [c[1] for c in rec.calls] == ["bootout", "bootstrap"]
+
+
+
+def test_install_agent_restart_relaunches_same_plist(tmp_path):
+    """리뷰 3-1: 봇처럼 오래 도는 agent는 plist가 같아도 kickstart -k로 다시 띄운다."""
+    rec = LaunchctlRecorder()
+    install_agent(bot_plist(tmp_path, "personal"), tmp_path, run=rec, restart=True)
+    rec.calls.clear()
+    line = install_agent(bot_plist(tmp_path, "personal"), tmp_path, run=rec, restart=True)
+    assert rec.calls == [["launchctl", "print", f"gui/{UID}/dev.second-brain.personal.bot"],
+                         ["launchctl", "kickstart", "-k", f"gui/{UID}/dev.second-brain.personal.bot"]]
+    assert line.startswith("LaunchAgent 다시 띄움:")
+
+
+def test_kick_skipped_when_failed_or_old_version_today(kenv):
+    """리뷰 3-10: 오늘 실패했거나 오래된 버전으로 멈춘 날에는 깨우지 않는다."""
+    from sb import __version__
+    cfg, home = kenv
+    rec = LaunchctlRecorder()
+    local_set(cfg, "failed", "2026-12-07", home)
+    assert kick_if_due(cfg, NOW, home, popen=rec) is False
+    local_set(cfg, "failed", "2026-12-06", home)
+    local_set(cfg, "old-version", f"2026-12-07 {__version__}", home)
+    assert kick_if_due(cfg, NOW, home, popen=rec) is False and rec.calls == []
+    local_set(cfg, "old-version", "2026-12-07 0.0.1", home)  # 그 뒤 sb를 갱신했으면 깨운다
+    assert kick_if_due(cfg, NOW, home, popen=rec) is True
