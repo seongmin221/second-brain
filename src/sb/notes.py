@@ -159,10 +159,10 @@ class NoteStore:
 
     def create(self, op: CreateOp) -> Applied:
         self._ensure_scanned()
-        _check_create(op)
+        fields = _create_fields(op)  # 최종 meta에 들어갈 LLM 필드 전체를 한 번에 검사한다 (리뷰 4-6)
         names = self.names()
         if op.type == "project":
-            stem = sanitize_title(op.project or op.meta.get("project") or "")
+            stem = sanitize_title(str(fields.get("project") or ""))
             if not stem:
                 raise OpError("project 노트에 쓸 이름(project)이 없음")
             path = self.root / "projects" / f"{stem}.md"
@@ -175,11 +175,8 @@ class NoteStore:
             path = self._free_name(self.root / "base", stem, names)
         note_id = self._new_id()
         today = self._today()
-        meta = {"id": note_id, "type": op.type, "tier": "base", "summary": op.summary,
-                "created": today, "modified": today}
-        meta.update({k: v for k, v in op.meta.items() if v is not None})
-        if op.type == "project" or op.project:
-            meta["project"] = op.project or op.meta.get("project")
+        meta = {"id": note_id, "tier": "base", "created": today, "modified": today,
+                **{k: v for k, v in fields.items() if v is not None}}  # 스크립트 필드 + 검사한 필드뿐
         text = _dump_op(meta, op.body)
         atomic_write_text(path, text)
         self.ids[note_id] = path
@@ -189,16 +186,9 @@ class NoteStore:
         self._ensure_scanned()
         note, text = self._load(op.id)
         note_type = note.meta.get("type")
-        allowed = ALLOWED_FIELDS.get(str(note_type))
-        if allowed is None:
+        if str(note_type) not in ALLOWED_FIELDS:
             raise OpError(f"모르는 type의 노트는 고치지 않음: {note_type!r}")
-        for k, v in op.meta.items():
-            if k not in allowed or k == "type":
-                raise OpError(f"{note_type} 노트에서 고칠 수 없는 필드: {k}")
-            if v is None and k == "summary":
-                raise OpError("summary는 지울 수 없음")
-        if op.meta.get("summary") is not None and not str(op.meta["summary"]).strip():
-            raise OpError("summary가 비어 있음")
+        _check_fields(str(note_type), op.meta, creating=False)
         meta = dict(note.meta)
         for k, v in op.meta.items():
             if v is None:
@@ -440,16 +430,44 @@ def _check_value(key: str, v: object) -> None:
         raise OpError(f"meta.{key}: 유한한 수가 아님 ({v!r})")
 
 
-def _check_meta(meta: object, allowed: Tuple[str, ...]) -> dict:
-    if not isinstance(meta, dict):
+def _check_fields(note_type: Optional[str], fields: object, *, creating: bool) -> dict:
+    """LLM이 정하는 노트 필드를 검사하는 유일한 곳 (리뷰 4-6). create는 최상위 필드(type·summary·project)까지
+    합친 최종 필드를, update는 바꿀 필드를 넘긴다. note_type이 None이면(모양만 보는 parse_op update) 모든 type의
+    필드를 허용 범위로 본다. 값이 None이면 그 키를 지운다는 뜻이다(update)."""
+    if not isinstance(fields, dict):
         raise OpError("meta가 객체가 아님")
-    for k, v in meta.items():
+    if note_type is not None and note_type not in ALLOWED_FIELDS:
+        raise OpError(f"모르는 type: {note_type!r}")
+    allowed = ALLOWED_FIELDS[note_type] if note_type is not None else tuple(_ALL_FIELDS)
+    for k, v in fields.items():
         if k in SCRIPT_FIELDS:
             raise OpError(f"스크립트 전용 필드: {k}")
         if k not in allowed:
-            raise OpError(f"허용하지 않는 필드: {k}")
+            raise OpError(f"{note_type or '이'} 노트에 쓸 수 없는 필드: {k}")
+        if k == "type" and (not creating or v != note_type):
+            raise OpError("type은 바꿀 수 없음")
+        if k == "summary" and (v is None or not str(v).strip()):
+            raise OpError("summary가 비어 있음 (지울 수 없음)")
         _check_value(k, v)
-    return meta
+    return fields
+
+
+def _create_fields(op: "CreateOp") -> dict:
+    """create의 최종 LLM 필드: 최상위 type·summary·project + meta. 같은 필드를 두 곳에 두지 못한다."""
+    if not isinstance(op.meta, dict):
+        raise OpError("meta가 객체가 아님")
+    for k in ("type", "summary"):
+        if k in op.meta:
+            raise OpError(f"{k}는 meta가 아니라 최상위에 둔다")
+    fields = {"type": op.type, "summary": op.summary, **op.meta}
+    if op.project is not None:
+        if op.meta.get("project") not in (None, op.project):
+            raise OpError("project가 최상위와 meta에 다르게 있음")
+        fields["project"] = op.project
+    _check_fields(op.type, fields, creating=True)
+    if op.type == "project" and not sanitize_title(str(fields.get("project") or "")):
+        raise OpError("project 노트에 project 이름이 없음")
+    return fields
 
 
 def _str_field(obj: dict, key: str, blank_ok: bool = True) -> str:
@@ -459,12 +477,6 @@ def _str_field(obj: dict, key: str, blank_ok: bool = True) -> str:
     if not blank_ok and not v.strip():
         raise OpError(f"{key}가 비어 있음")
     return v
-
-
-def _check_create(op: CreateOp) -> None:
-    if op.type not in TYPES:
-        raise OpError(f"모르는 type: {op.type!r}")
-    _check_meta(op.meta, tuple(k for k in ALLOWED_FIELDS[op.type] if k not in ("type", "summary")))
 
 
 def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
@@ -485,20 +497,16 @@ def parse_op(obj: object) -> Union[CreateOp, UpdateOp]:
         op = CreateOp(note_type, _str_field(obj, "title", False), _str_field(obj, "summary", False),
                       _str_field(obj, "body"), obj.get("meta") if obj.get("meta") is not None else {},
                       _str_field(obj, "reason"), project)
-        _check_create(op)
+        _create_fields(op)
         if not sanitize_title(op.title):
             raise OpError(f"파일 이름으로 쓸 수 없는 title: {op.title!r}")
-        if note_type == "project" and not sanitize_title(project or op.meta.get("project") or ""):
-            raise OpError("project 노트에 project 이름이 없음")
         return op
     if kind == "update":
         extra = set(obj) - {"op", "id", "meta", "body", "reason"}
         if extra:
             raise OpError(f"모르는 키: {sorted(extra)}")
         note_id = _str_field(obj, "id", False)
-        meta = _check_meta(obj.get("meta") if obj.get("meta") is not None else {}, tuple(_ALL_FIELDS))
-        if "type" in meta:
-            raise OpError("type은 바꿀 수 없음")
+        meta = _check_fields(None, obj.get("meta") if obj.get("meta") is not None else {}, creating=False)
         body = obj.get("body")
         if body is not None and not isinstance(body, str):
             raise OpError("body가 글이 아님")

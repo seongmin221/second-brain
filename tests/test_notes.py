@@ -373,3 +373,65 @@ def test_every_note_write_goes_through_dump_op(store, brain, monkeypatch, action
         run()
     assert _snapshot(brain) == before
 
+
+
+# ---- 리뷰 4-6 불변식: LLM이 정하는 모든 필드(최상위 포함)는 같은 검사 하나를 거친다 ----
+
+from sb.notes import ALLOWED_FIELDS, SCRIPT_FIELDS, TYPES  # noqa: E402
+
+_SAMPLE = {"tags": ["x"], "supersedes": ["y"], "keywords": ["k"], "source": "s", "pinned": True, "kind": "k",
+           "project": "proj", "sessions": ["s1"], "signals": ["g"], "explicit": True, "supports": ["n"],
+           "weight": 0.5, "evidence": ["e"], "counter_evidence": ["c"], "confidence": 0.7,
+           **{f: "x" for f in SCRIPT_FIELDS}, "unknown_field": "u"}
+
+
+def _create_obj(note_type, field, value):
+    obj = {"op": "create", "type": note_type, "title": f"t {field}", "summary": "s", "body": "", "meta": {},
+           "reason": "r"}
+    if note_type == "project":
+        obj["project"] = "proj"
+    if field == "project":
+        obj["project"] = value  # 최상위 project도 같은 검사를 받는다
+    else:
+        obj["meta"] = {field: value}
+    return obj
+
+
+@pytest.mark.parametrize("note_type", TYPES)
+def test_create_field_table(tmp_path, note_type):
+    """모든 type × 모든 필드: parse_op와 NoteStore.create가 같은 결과(허용 목록에 있을 때만 받음)를 낸다."""
+    for field, value in _SAMPLE.items():
+        expected = field in ALLOWED_FIELDS[note_type] and field not in SCRIPT_FIELDS
+        obj = _create_obj(note_type, field, value)
+        try:
+            op = parse_op(obj)
+            parsed = True
+        except OpError:
+            parsed = False
+        assert parsed == expected, (note_type, field)
+        direct = CreateOp(note_type, obj["title"], "s", "", obj["meta"], "r", obj.get("project"))
+        store = NoteStore(tmp_path / f"b-{note_type}-{field}", "run", NOW)
+        try:
+            a = store.create(direct)
+            created = True
+        except OpError:
+            created = False
+        assert created == expected, (note_type, field)
+        if created:
+            meta = parse((store.root / a.path).read_text())[0]
+            extra = set(meta) - set(SCRIPT_FIELDS) - set(ALLOWED_FIELDS[note_type])
+            assert not extra, (note_type, field, extra)  # 최종 meta에 허용 밖 필드가 없다
+
+
+@pytest.mark.parametrize("note_type", [t for t in TYPES if t != "project"])
+def test_update_field_table(tmp_path, note_type):
+    store = NoteStore(tmp_path / "b", "run", NOW)
+    a = store.create(CreateOp(note_type, "t", "s", "", {}, "r", None))
+    for field, value in _SAMPLE.items():
+        expected = field in ALLOWED_FIELDS[note_type] and field not in SCRIPT_FIELDS and field != "type"
+        try:
+            store.update(UpdateOp(a.note_id, {field: value}, None, "r"))
+            ok = True
+        except OpError:
+            ok = False
+        assert ok == expected, (note_type, field)
