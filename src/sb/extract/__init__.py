@@ -9,7 +9,7 @@ close_sessions: 완료되고 끝까지 추출된 수집함 파일을 archive/inb
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Set, Tuple
 
 from sb.config import usage_file
 from sb.extract.journal import PendingAborted, apply_pending, make_pending
