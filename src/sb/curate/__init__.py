@@ -22,7 +22,8 @@ def usage_and_archive(ctx: RunContext) -> StepResult:
 
 def promote(ctx: RunContext) -> StepResult:
     """장기 승급 (D74, D81)."""
-    return StepResult("skipped", "아직 없음")
+    from sb.curate.promotion import promote as run
+    return run(ctx)
 
 
 def rebuild_indexes(ctx: RunContext) -> StepResult:
