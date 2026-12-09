@@ -13,7 +13,7 @@ import signal
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Set
 
 from sb.config import SB_HOME
 
@@ -55,16 +55,23 @@ def build_argv(schema: dict, brain_root: Path, model: str, max_turns: int) -> Li
 
 
 KILL_WAIT = 5.0  # 그룹을 죽인 뒤 출력 파이프가 닫히기를 기다리는 시간
+_RUNNING: Set[int] = set()  # 돌고 있는 claude 그룹(pid = pgid)
 
 
 def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: float) -> subprocess.CompletedProcess:
-    """subprocess.run과 같지만, 기다림이 어떤 까닭으로든 끝나면 프로세스 그룹 전체를 죽인다. 시간 초과는
-    subprocess.TimeoutExpired. claude는 새 세션(그룹)에서 띄우므로, 부른 프로세스만 죽으면 claude가 남는다.
-    그래서 시간 초과뿐 아니라 부른 쪽이 끝날 때(launchd의 SIGTERM → SystemExit, Ctrl-C)도 그룹을 죽인다.
-    claude가 띄운 자식이 출력 파이프를 붙잡고 있어도 기다리지 않는다."""
+    """subprocess.run과 같지만, 기다림이 어떤 까닭으로든 끝나면(시간 초과, 예외) 프로세스 그룹 전체를 죽인다.
+    시간 초과는 subprocess.TimeoutExpired. claude는 새 세션(그룹)에서 띄우므로 부른 프로세스만 끝나면 claude가 남는다.
+    돌고 있는 동안은 _RUNNING에 올려, 멈춤 신호(sb.stop)가 바로 죽일 수 있게 한다.
+    claude가 띄운 자식이 출력 파이프를 붙잡고 있어도 오래 기다리지 않는다."""
+    from sb import stop
+    if stop.requested():
+        raise LlmError("멈춤 신호를 받아 claude를 띄우지 않음")
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, cwd=cwd, env=env, start_new_session=True)
+    _RUNNING.add(proc.pid)
     try:
+        if stop.requested():  # 띄우는 사이에 신호가 왔으면 처리기가 이 그룹을 몰랐다
+            _kill_group(proc.pid)
         out, err = proc.communicate(input, timeout=timeout)
     except BaseException:
         try:
@@ -79,7 +86,23 @@ def run_group(argv: List[str], *, input: str, cwd: str, env: dict, timeout: floa
                     f.close()
             proc.wait()
         raise
+    finally:
+        _RUNNING.discard(proc.pid)
     return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def _kill_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def kill_running() -> None:
+    """돌고 있는 claude 그룹을 모두 죽인다. 멈춤 신호 처리기(sb.stop)가 부른다. 기다리던 run_group은 claude가
+    죽어 곧 돌아오고, 부른 쪽은 오류를 받는다."""
+    for pid in list(_RUNNING):
+        _kill_group(pid)
 
 
 def _parse(stdout: str) -> dict:

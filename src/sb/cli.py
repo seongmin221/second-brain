@@ -215,18 +215,6 @@ def _exit_if_reads_pending(code: int) -> None:
         os._exit(code)
 
 
-def _exit_on_sigterm() -> None:
-    """launchd가 job을 내리거나 지울 때 보내는 SIGTERM(sb-launcher가 넘기는 SIGHUP도)을 SystemExit으로 바꾼다.
-    기본 동작(바로 죽음)이면 finally가 돌지 않아, 새 그룹에서 띄운 claude가 남고 lock도 풀리지 않는다
-    (llm.run_group, routine.run). SIGINT는 원래 KeyboardInterrupt라 finally가 돈다."""
-    import signal
-
-    def stop(signum, frame):
-        raise SystemExit(128 + signum)
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
-
-
 def main(argv: List[str]) -> int:
     _utf8_stdio()
     from sb import fsio
@@ -250,16 +238,14 @@ def main(argv: List[str]) -> int:
         _exit_if_reads_pending(code)  # 끝의 refresh_longterm_cache가 읽기 스레드를 남길 수 있다
         return code
     if cmd == "routine":
-        _exit_on_sigterm()
-        try:
-            code = _routine(args)
-        except SystemExit as e:  # 멈춤 신호로 끝나도 막힌 읽기 스레드를 기다리지 않는다
-            _exit_if_reads_pending(e.code if isinstance(e.code, int) else 1)
-            raise
+        from sb import stop
+        stop.install()  # launchd가 내리면 claude를 죽이고 단계 사이에서 멈춘다
+        code = _routine(args)
         _exit_if_reads_pending(code)  # 멈춘 마운트에 막힌 읽기 스레드를 기다리지 않는다
         return code
     if cmd == "bot":
-        _exit_on_sigterm()
+        from sb import stop
+        stop.install()  # 봇(2b)은 stop.requested()를 보고 연결을 닫고 끝낸다
         return _bot(args)
     sys.stderr.write(USAGE)
     return 2

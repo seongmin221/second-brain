@@ -15,7 +15,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from sb import __version__, drive, fetch, llm, waits
+from sb import __version__, drive, fetch, llm, stop, waits
 from sb.conflicts import COPY, looks_like_copy
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
@@ -89,8 +89,16 @@ class RunContext:
 
 @dataclass
 class RunOutcome:
-    status: str  # "ran" | "done-today" | "old-version" | "failed-today" | "no-access" | "busy" | "failed"
+    status: str  # "ran" | "done-today" | "old-version" | "failed-today" | "no-access" | "busy" | "failed" | "stopped"
     reason: str
+
+
+class _Stopped(Exception):
+    """멈춤 신호를 받음 (sb.stop). 단계 사이·claude 호출 뒤에만 낸다: lock 잡기·갱신·풀기 도중에는 끊지 않는다."""
+
+    def __init__(self, step: str):
+        super().__init__(step)
+        self.step = step
 
 
 class StorageTimeout(TimeoutError):
@@ -336,7 +344,14 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
     if not acc.ok:
         return retry("access", acc.reason)
 
+    def stopped(step: str) -> RunOutcome:
+        """멈춤 신호로 끝냄. 그날 실패도, 다시 볼 상태도 아니다: 기록 없이 다음 깨우기에 처음부터 다시 한다."""
+        log(f"결과: stopped (멈춤 신호, {step})")
+        return RunOutcome("stopped", f"멈춤 신호 ({step})")
+
     # 5: lock
+    if stop.requested():
+        return stopped("lock 전")
     try:
         lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep, sb_home=sb_home), "lock 잡기",
                        on_late=lambda late: late.release())  # 포기한 뒤 잡힌 lock은 worker가 바로 푼다
@@ -389,6 +404,8 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             pong = ping(cfg.brain_root, log=log)
             log(f"ping: ok ({pong.num_turns} turns)")
         except llm.LlmError as e:
+            if stop.requested():  # 멈춤 신호가 claude를 죽였다: ping 실패가 아니다
+                raise _Stopped("ping") from e
             raise _Failed("ping", str(e)) from e
 
         store = NoteStore(cfg.brain_root, run_id, now)
@@ -407,6 +424,8 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         ctx = RunContext(cfg, now, today, run_id, store, report, lock, messenger, llm_call, log)
 
         for name, target in steps:
+            if stop.requested():
+                raise _Stopped(name)
             try:
                 if name == "lint":
                     due, why = _within(lambda: _lint_due(cfg, today), "last-lint 읽기")  # type: ignore[misc]
@@ -419,16 +438,17 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
                     _within(lambda: write_json(state_dir(cfg) / "last-lint.json", {"v": 1, "date": today}),
                             "last-lint 쓰기")
             except Exception as e:  # LockLost 포함
+                if stop.requested():  # 멈춤 신호가 claude를 죽여 생긴 오류는 단계 실패가 아니다
+                    raise _Stopped(name) from e
                 raise _Failed(name, f"{type(e).__name__}: {e}", isinstance(e, StorageTimeout)) from e
             log(f"단계 {name}: {result.status} {result.message}".rstrip())
+    except _Stopped as e:  # 끝내기(보고·last-run·실패 알림)는 하지 않고 lock만 정상 경로로 푼다
+        release(lock)
+        return stopped(e.step)
     except _Failed as e:
         failed = e
     except Exception as e:  # 준비 중 예외(보고 JSON 깨짐, 드라이브 오류 등)
         failed = _Failed("prepare", f"{type(e).__name__}: {e}", isinstance(e, StorageTimeout))
-    except BaseException:  # launchd SIGTERM(SystemExit)·Ctrl-C: 끝내기는 건너뛰어도 lock은 푼다
-        log("멈춤 신호를 받아 끝냄 (lock을 풂)")
-        release(lock)
-        raise
     storage_ok: Optional[bool] = None
     try:
         if failed is not None:

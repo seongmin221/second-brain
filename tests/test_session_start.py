@@ -182,37 +182,3 @@ def test_call_within_late_error_is_dropped():
     import time
     time.sleep(0.05)
     assert called == []
-
-
-@pytest.mark.parametrize("worker_first", [True, False])
-def test_call_within_interrupted_caller_hands_result_to_on_late(monkeypatch, worker_first):
-    """기다리던 쪽이 예외(launchd SIGTERM → SystemExit)로 끝나도 결과는 on_late가 꼭 한 번 받는다.
-    worker가 먼저 끝났으면 부른 쪽이 넘기고, 아직이면 worker가 끝난 뒤 넘긴다. 전에는 둘 다 놓쳐 lock이 남았다."""
-    import threading
-
-    from sb import session_start
-    gate, late, done = threading.Event(), [], threading.Event()
-    real_join = threading.Thread.join
-
-    def interrupted_join(self, timeout=None):
-        if worker_first:
-            gate.set()
-            real_join(self)  # worker가 결과를 낸 뒤에 끊긴다
-        raise SystemExit(143)
-    monkeypatch.setattr(threading.Thread, "join", interrupted_join)
-
-    def fn():
-        gate.wait(5)
-        return "lock"
-
-    def on_late(v):
-        late.append(v)
-        done.set()
-    with pytest.raises(SystemExit):
-        session_start.call_within(fn, 10, name="t", on_late=on_late)
-    monkeypatch.setattr(threading.Thread, "join", real_join)
-    gate.set()
-    assert done.wait(5)
-    import time
-    time.sleep(0.05)
-    assert late == ["lock"]
