@@ -129,3 +129,11 @@ def test_find_by_message_ref(tmp_path):
     assert find_by_message_ref(cfg, "file-1") == DATE
     assert find_by_message_ref(cfg, "file-2") is None
     assert Report(cfg, DATE, None, None).message_ref == "file-1"
+
+
+def test_notes_only_not_empty(tmp_path):
+    """리뷰 1-1: 그날 항목이 없어도 충돌 사본 줄이 있으면 보고 노트·메시지를 만든다."""
+    r = _report(tmp_path)
+    r.note("충돌 사본 1개: base/a 2.md")
+    assert r.is_empty() is False
+    assert "⚠️ 충돌 사본 1개: base/a 2.md" in r.summary_text(0)

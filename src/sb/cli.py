@@ -162,16 +162,22 @@ def _routine(args: List[str]) -> int:
 def _routine_status(cfg) -> int:
     import json as _json
 
+    from sb.routine import IO_BUDGET, StorageTimeout, _within
     from sb.state import StateError, local_get, read_json, read_last_run, state_dir
     out = []
+    stuck = f"{IO_BUDGET:g}초 안에 읽지 못함 (멈춘 마운트?)"  # 리뷰 1-4: 멈춘 마운트에 붙잡히지 않는다
     try:
-        lr = read_last_run(cfg)
+        lr = _within(lambda: read_last_run(cfg), "last-run 읽기")
         out.append(f"last-run: {_json.dumps(lr.__dict__, ensure_ascii=False) if lr else '없음'}")
+    except StorageTimeout:
+        out.append(f"last-run: {stuck}")
     except (StateError, OSError) as e:
         out.append(f"last-run: 읽지 못함 ({e})")
     try:
-        lock = read_json(state_dir(cfg) / "lock")
+        lock = _within(lambda: read_json(state_dir(cfg) / "lock"), "lock 읽기")
         out.append(f"lock: {_json.dumps(lock, ensure_ascii=False) if lock else '없음'}")
+    except StorageTimeout:
+        out.append(f"lock: {stuck}")
     except (StateError, OSError) as e:
         out.append(f"lock: 깨짐 ({e})")
     for name in ("done", "failed", "last-kick", "probe-slot", "probe-ts-a", "probe-ts-b", "probe-pending-since"):

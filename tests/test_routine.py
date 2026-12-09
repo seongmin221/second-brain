@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from types import ModuleType
 
@@ -11,7 +12,7 @@ from sb import routine
 from sb.config import Config
 from sb.drive import Access
 from sb.llm import LlmError, LlmResult
-from sb.messenger import MessengerError, Question, save_question
+from sb.messenger import MessengerError, NullMessenger, Question, save_question
 from sb.messenger.file import FileMessenger
 from sb.notes import Applied
 from sb.routine import StepResult, check_conflicts, find_conflicts, run
@@ -262,15 +263,18 @@ def test_lint_weekly(env, steps_mod):
 
 def test_conflict_copies_found(tmp_path):
     brain = tmp_path / "brain"
-    for rel in ("base/a 2.md", "inbox/x 2.jsonl", "base/Conflict_b.md", "reports/2026-12-07.md", "base/a2.md",
-                "base/note (2).md", "archive/z 2.md"):
+    for rel in ("base/a 2.md", "base/a.md", "inbox/x 2.jsonl", "inbox/x.jsonl", "base/Conflict_b.md",
+                "reports/2026-12-07.md", "base/a2.md", "base/note (2).md", "archive/z 2.md", "archive/z.md",
+                "base/Python 3.md", "important/Swift 6.md", "base/Untitled 1.md", "state/lock 2", "state/lock"):
         (brain / rel).parent.mkdir(parents=True, exist_ok=True)
         (brain / rel).write_text("x")
-    assert find_conflicts(brain) == ["base/Conflict_b.md", "base/a 2.md", "inbox/x 2.jsonl"]
+    # 리뷰 1-2: " N"을 뗀 원본이 같은 폴더에 있을 때만 사본이다 ("Python 3.md"는 정상 노트)
+    assert find_conflicts(brain) == ["base/Conflict_b.md", "base/a 2.md", "inbox/x 2.jsonl", "state/lock 2"]
 
 
 def test_conflicts_step_notes_report(env):
     (env.brain / "base" / "a 2.md").write_text("x")
+    (env.brain / "base" / "a.md").write_text("x")
     lines = []
 
     class Ctx:
@@ -365,3 +369,143 @@ def test_launchd_ping_timeout(tmp_path, monkeypatch):
         return SimpleNamespace(returncode=0, stdout="", stderr="")
     line = routine._launchd_ping(cfg, run=fake_run, sleep=lambda _: None, monotonic=lambda: next(clock))
     assert line.startswith("FAIL launchd") and calls[-1][1] == "remove"
+
+
+# ---- 리뷰 1 ----
+
+def test_conflict_only_run_writes_report(env):
+    """리뷰 1-1: 다른 단계가 모두 비어도 충돌 사본은 보고 노트와 메시지로 나간다."""
+    (env.brain / "base" / "a 2.md").write_text("x")
+    (env.brain / "base" / "a.md").write_text("x")
+    assert env.run(steps=routine.STEPS).status == "ran"
+    md = (env.brain / "reports" / f"{TODAY}.md").read_text()
+    assert "충돌 사본 1개: base/a 2.md" in md
+    texts = [m["text"] for m in env.messages() if m["op"] == "text"]
+    assert len(texts) == 1 and "⚠️ 충돌 사본 1개: base/a 2.md" in texts[0]
+
+
+@pytest.fixture
+def stuck(monkeypatch):
+    """멈춘 마운트 흉내: gate.wait()에서 테스트가 끝날 때까지 막힌다. 저장소 I/O 예산을 0.2초로 줄인다."""
+    gate = threading.Event()
+    monkeypatch.setattr(routine, "IO_BUDGET", 0.2)
+    yield gate
+    gate.set()
+
+
+def _second_read_blocks(monkeypatch, gate, exc=None):
+    real = routine.read_last_run
+    calls = []
+
+    def fake(cfg):
+        calls.append(1)
+        if len(calls) >= 2:
+            if exc is not None:
+                raise exc
+            gate.wait()
+        return real(cfg)
+    monkeypatch.setattr(routine, "read_last_run", fake)
+
+
+@pytest.mark.parametrize("exc", [None, OSError("Resource deadlock avoided")])
+def test_second_last_run_read_stuck(env, steps_mod, monkeypatch, stuck, exc):
+    """리뷰 1-3: lock을 잡은 뒤 last-run을 못 읽으면 lock을 풀고 no-access. 저장소에 더 쓰지 않는다."""
+    _second_read_blocks(monkeypatch, stuck, exc)
+    r = env.run(steps=[steps_mod.make("one")])
+    assert r.status == "no-access" and "last-run" in r.reason
+    assert steps_mod.calls == [] and not env.lock_exists()
+    assert not (env.brain / "state" / "last-run.json").exists()
+    assert list((env.brain / "reports").iterdir()) == [] and not (env.brain / "state" / "reports").exists()
+    assert local_get(env.cfg, "failed", env.home) is None and local_get(env.cfg, "done", env.home) is None
+
+
+def test_acquire_stuck(env, steps_mod, monkeypatch, stuck):
+    """리뷰 1-3: lock 잡기도 시간 제한 안에서 한다."""
+    monkeypatch.setattr(routine, "acquire", lambda *a, **kw: stuck.wait())
+    r = env.run(steps=[steps_mod.make("one")])
+    assert r.status == "no-access" and "lock" in r.reason and steps_mod.calls == []
+    assert local_get(env.cfg, "failed", env.home) is None
+
+
+def test_finish_stops_writing_when_storage_stuck(env, steps_mod, monkeypatch, stuck):
+    """리뷰 1-3: 끝내기 중 저장소가 멈추면 남은 저장소 쓰기를 건너뛰고 로컬 로그만 남긴다."""
+    def add(ctx):
+        ctx.report.add("extract", _applied("A"), "r")
+        return StepResult("ok")
+    monkeypatch.setattr(routine.Report, "write", lambda self: stuck.wait())
+    wrote = []
+    monkeypatch.setattr(routine, "write_last_run", lambda cfg, lr: wrote.append(lr))
+    r = env.run(steps=[steps_mod.make("one", add)])
+    assert r.status == "failed" and "저장소" in r.reason
+    assert wrote == [] and env.messages() == []
+    assert local_get(env.cfg, "failed", env.home) is None and local_get(env.cfg, "done", env.home) is None
+    assert "저장소가 응답하지 않아" in env.log_text()
+
+
+def test_step_storage_timeout_skips_finish_writes(env, steps_mod, monkeypatch, stuck):
+    """단계 사이 lock 갱신이 멈추면 끝내기에서 저장소에 쓰지 않는다."""
+    wrote = []
+    monkeypatch.setattr(routine, "write_last_run", lambda cfg, lr: wrote.append(lr))
+    monkeypatch.setattr(routine.Lock, "refresh", lambda self, now: stuck.wait())
+    r = env.run(steps=[steps_mod.make("one")])
+    assert r.status == "failed" and steps_mod.calls == [] and wrote == []
+    assert local_get(env.cfg, "failed", env.home) is None
+
+
+def test_null_messenger_ref_not_used(env, steps_mod, tmp_path):
+    """리뷰 1-8: NullMessenger의 ref ""를 진짜 ref로 쓰지 않는다."""
+    def add(ctx):
+        ctx.report.add("extract", _applied("A"), "r")
+        return StepResult("ok")
+    log_dir = tmp_path / "nm"
+    assert env.run(steps=[steps_mod.make("one", add)], messenger=NullMessenger(log_dir)).status == "ran"
+    data = json.loads((env.brain / "state" / "reports" / f"{TODAY}.json").read_text())
+    assert data["message_ref"] is None
+    ops = [l.split(" ", 2)[1] for l in (log_dir / "messenger.log").read_text().splitlines()]
+    assert ops == ["text"]
+
+
+def test_last_lint_write_failure_is_lint_failure(env, steps_mod, monkeypatch):
+    """리뷰 1-9: last-lint.json 쓰기 실패는 prepare가 아니라 lint 실패다."""
+    real = routine.write_json
+
+    def fake(path, data):
+        if path.name == "last-lint.json":
+            raise OSError("쓰지 못함")
+        real(path, data)
+    monkeypatch.setattr(routine, "write_json", fake)
+    r = env.run(steps=[steps_mod.make("lint")])
+    assert r.status == "failed" and r.reason.startswith("lint:")
+
+
+def test_upload_unknown_alert_names_cause(env):
+    """리뷰 1-5: 클라우드 파일이 아니면 알림이 업로드 멈춤이라고 하지 않는다."""
+    env.access_result = Access(False, "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)", stuck=True, not_cloud=True)
+    assert env.run().status == "no-access"
+    msgs = env.messages()
+    assert len(msgs) == 1 and "클라우드 파일이 아님" in msgs[0]["text"] and "멈추거나" not in msgs[0]["text"]
+    lines = routine.doctor(env.cfg, NOW, sb_home=env.home, access=env.access, ping=env.ping,
+                           run=lambda *a, **kw: __import__("types").SimpleNamespace(returncode=0))
+    line = [l for l in lines if "접근 판정" in l][0]
+    assert "클라우드 파일이 아님" in line and "3시간" not in line
+
+
+def test_doctor_stuck_reads(env, monkeypatch, stuck):
+    """리뷰 1-4: lock·last-run 읽기가 막혀도 doctor는 FAIL 줄을 내고 끝난다."""
+    from types import SimpleNamespace
+    monkeypatch.setattr(routine, "read_json", lambda path: stuck.wait())
+    monkeypatch.setattr(routine, "read_last_run", lambda cfg: stuck.wait())
+    lines = routine.doctor(env.cfg, NOW, sb_home=env.home, access=env.access, ping=env.ping,
+                           run=lambda *a, **kw: SimpleNamespace(returncode=0))
+    assert any(l.startswith("FAIL lock을") and "0.2초" in l for l in lines)
+    assert any(l.startswith("FAIL last-run을") and "0.2초" in l for l in lines)
+
+
+def test_status_stuck_reads(env, monkeypatch, stuck, capsys):
+    import sb.state
+    from sb import cli
+    monkeypatch.setattr(sb.state, "read_json", lambda path: stuck.wait())
+    monkeypatch.setattr(sb.state, "read_last_run", lambda cfg: stuck.wait())
+    assert cli._routine_status(env.cfg) == 0
+    out = capsys.readouterr().out
+    assert "last-run: 0.2초 안에 읽지 못함" in out and "lock: 0.2초 안에 읽지 못함" in out

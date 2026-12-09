@@ -102,7 +102,7 @@ def test_check_unknown(env):
     write_probe(cfg, T0, home)
     write_probe(cfg, T0 + timedelta(minutes=5), home)
     acc = check_access(cfg, T0 + timedelta(minutes=6), home, uploaded=Rec(None))
-    assert not acc.ok and "알 수 없음" in acc.reason
+    assert not acc.ok and "업로드 상태를 읽을 수 없음" in acc.reason
 
 
 def test_check_ts_mismatch(env):
@@ -157,3 +157,15 @@ def test_is_uploaded_local_file_is_none(tmp_path):
     f = tmp_path / "x.txt"
     f.write_text("x")
     assert is_uploaded(f) is None
+
+
+def test_check_not_cloud_reason(env):
+    """리뷰 1-5: isUploaded가 None이면 원인(클라우드 파일이 아님)을 말한다. ok로 바꾸지 않는다."""
+    cfg, home = env
+    write_probe(cfg, T0, home)
+    write_probe(cfg, T0 + timedelta(hours=3, minutes=1), home)
+    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(None))
+    assert not acc.ok and acc.not_cloud and acc.stuck
+    assert acc.reason == "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)"
+    acc = check_access(cfg, T0 + timedelta(hours=3, minutes=2), home, uploaded=Rec(False))
+    assert not acc.not_cloud

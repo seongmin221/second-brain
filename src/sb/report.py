@@ -101,7 +101,7 @@ class Report:
         self.notes.append({"run_id": self.run_id, "text": text})
 
     def is_empty(self) -> bool:
-        return not self.items and not self.failures
+        return not self.items and not self.failures and not self.notes
 
     # ---- 번호와 저장 ----
 
@@ -200,6 +200,7 @@ class Report:
         total = sum(c for _, c in curate)
         if total:
             out.append(f"정리 {total}건 ({' · '.join(f'{label} {c}' for label, c in curate if c)})")
+        out += [f"⚠️ {n.get('text', '')}" for n in self.notes]
         out.append(f"수집함 {inbox_bytes / 1_000_000:.1f}MB")
         out.append(f"📎 {self.date}.md")
         return "\n".join(out)

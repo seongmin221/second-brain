@@ -75,11 +75,15 @@ def is_uploaded(path: Path, timeout: float = 10.0, run: Callable = subprocess.ru
     return {"true": True, "false": False}.get(word)
 
 
+NOT_CLOUD = "클라우드 파일이 아님(업로드 상태를 읽을 수 없음)"
+
+
 @dataclass(frozen=True)
 class Access:
     ok: bool
     reason: str  # 로그용 한 줄
     stuck: bool = False
+    not_cloud: bool = False  # isUploaded가 None: 업로드가 늦은 것이 아니라 값을 읽을 수 없다
 
 
 def _stuck(cfg: Config, now: datetime, sb_home: Path) -> bool:
@@ -104,8 +108,8 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         return Access(False, "앞 probe 없음")
     path = probe_path(cfg, other)
 
-    def not_ok(reason: str) -> Access:
-        return Access(False, reason, _stuck(cfg, now, sb_home))
+    def not_ok(reason: str, not_cloud: bool = False) -> Access:
+        return Access(False, reason, _stuck(cfg, now, sb_home), not_cloud)
 
     try:
         finished, data = call_within(lambda: read_json(path), READ_BUDGET, name="sb-probe-read")
@@ -123,4 +127,5 @@ def check_access(cfg: Config, now: datetime, sb_home: Path = SB_HOME,
         return Access(True, f"업로드됨({ts} 쓴 probe)")
     if result is False:
         return not_ok(f"업로드되지 않음({ts} 쓴 probe)")
-    return not_ok("업로드 상태를 알 수 없음")
+    # 결정 A는 유지한다(ok로 보지 않는다). 알림·doctor가 원인을 맞게 말하도록 표시만 한다 (리뷰 1-5)
+    return not_ok(NOT_CLOUD, not_cloud=True)

@@ -29,10 +29,11 @@ from sb.state import (LastRun, StateError, local_get, local_set, new_run_id, new
 
 FETCH_BUDGET = 300
 LINT_EVERY_DAYS = 7
-READ_BUDGET = 10.0  # last-run 읽기. 멈춘 마운트에서 루틴이 영원히 붙잡히지 않게
+IO_BUDGET = 10.0  # 저장소 I/O 한 번(last-run·lock·보고). 멈춘 마운트에서 루틴이 영원히 붙잡히지 않게
+SCAN_BUDGET = 120.0  # 노트 전체 읽기
 FETCH_DIRS = ("base", "important", "projects", "inbox", "state", "reports")
 CONFLICT_DIRS = FETCH_DIRS
-_ICLOUD_COPY = re.compile(r"^.+ \d+(\.[^.]+)?$")
+_ICLOUD_COPY = re.compile(r"^(?P<stem>.+) \d+(?P<ext>\.[^.]+)?$")
 _WORKS_COPY = re.compile(r"^Conflict_")
 
 STEPS: Tuple[Tuple[str, str], ...] = (
@@ -76,6 +77,19 @@ class RunOutcome:
     reason: str
 
 
+class StorageTimeout(TimeoutError):
+    """저장소 I/O가 시간 안에 끝나지 않음 (멈춘 마운트). 남은 스레드는 cli가 os._exit로 버린다 (reads_pending)."""
+
+
+def _within(fn: Callable[[], object], what: str, budget: Optional[float] = None) -> object:
+    """저장소 I/O를 시간 제한 안에서 한다. fn의 예외는 그대로, 시간이 지나면 StorageTimeout."""
+    budget = IO_BUDGET if budget is None else budget
+    finished, value = call_within(fn, budget, name="sb-routine-io")
+    if not finished:
+        raise StorageTimeout(f"{what}: {budget:g}초 안에 끝나지 않음 (클라우드 드라이브가 멈췄을 수 있음)")
+    return value
+
+
 def resolve(target: str) -> Callable[[RunContext], StepResult]:
     module, _, name = target.partition(":")
     return getattr(importlib.import_module(module), name)
@@ -101,6 +115,12 @@ def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]
 
 # ---- 2: 충돌 사본 점검 (D14, D61) ----
 
+def _is_icloud_copy(name: str, names: set) -> bool:
+    """`a 2.md`는 같은 폴더에 `a.md`가 있을 때만 사본이다. `Python 3.md`·`Untitled 1.md` 같은 정상 이름을 거른다."""
+    m = _ICLOUD_COPY.match(name)
+    return bool(m) and f"{m.group('stem')}{m.group('ext') or ''}" in names
+
+
 def find_conflicts(brain_root: Path) -> List[str]:
     found = []
     for top in CONFLICT_DIRS:
@@ -109,8 +129,9 @@ def find_conflicts(brain_root: Path) -> List[str]:
             continue
         for dirpath, dirnames, files in os.walk(str(base)):
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            names = set(files)
             for name in sorted(files):
-                if _ICLOUD_COPY.match(name) or _WORKS_COPY.match(name):
+                if _is_icloud_copy(name, names) or _WORKS_COPY.match(name):
                     found.append((Path(dirpath) / name).relative_to(brain_root).as_posix())
     return found
 
@@ -155,10 +176,31 @@ def _lint_due(cfg: Config, today: str) -> Tuple[bool, str]:
 
 
 class _Failed(Exception):
-    def __init__(self, step: str, reason: str):
+    def __init__(self, step: str, reason: str, stuck: bool = False):
         super().__init__(f"{step}: {reason}")
         self.step = step
         self.reason = reason
+        self.stuck = stuck  # 저장소가 응답하지 않아 실패함: 끝내기에서 저장소에 더 쓰지 않는다
+
+
+class _Io:
+    """끝내기의 저장소 I/O. 한 번 시간이 지나면 그 뒤로는 저장소(와 메신저)에 손대지 않고 로컬 로그만 남긴다."""
+
+    def __init__(self, log: Callable[[str], None], ok: bool = True):
+        self.log = log
+        self.ok = ok
+        if not ok:
+            log("저장소가 응답하지 않아 남은 저장소 쓰기를 건너뜀")
+
+    def __call__(self, fn: Callable[[], object], what: str, default: object = None) -> object:
+        if not self.ok:
+            return default
+        try:
+            return _within(fn, what)
+        except StorageTimeout as e:
+            self.ok = False
+            self.log(f"저장소가 응답하지 않아 남은 저장소 쓰기를 건너뜀: {e}")
+            return default
 
 
 def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=drive.check_access,
@@ -180,7 +222,7 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
 
     def notify(text: str, thread: Optional[str] = None) -> Optional[str]:
         try:
-            return messenger.send_text(text, thread=thread)
+            return messenger.send_text(text, thread=thread) or None  # NullMessenger의 ""는 ref가 아니다 (리뷰 1-8)
         except (MessengerError, OSError) as e:
             log(f"메신저 오류(무시): {type(e).__name__}: {e}")
             return None
@@ -190,10 +232,13 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
         return RunOutcome(status, reason)
 
     def last_run() -> Optional[LastRun]:
-        finished, lr = call_within(lambda: read_last_run(cfg), READ_BUDGET, name="sb-last-run")
-        if not finished:
-            raise TimeoutError(f"last-run을 {READ_BUDGET:g}초 안에 읽지 못함")
-        return lr  # type: ignore[return-value]
+        return _within(lambda: read_last_run(cfg), "last-run 읽기")  # type: ignore[return-value]
+
+    def release(lock: Lock) -> None:
+        try:
+            _within(lock.release, "lock 풀기")
+        except Exception as e:
+            log(f"lock을 풀지 못함 (만료되면 다음 실행이 넘겨받음): {type(e).__name__}: {e}")
 
     # 1–3: last-run과 로컬 표시
     try:
@@ -219,15 +264,21 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
     log(f"접근 판정: {'ok' if acc.ok else '안 됨'} ({acc.reason})")
     if not acc.ok:
         if acc.stuck and once_per_day(cfg, "upload-stuck", today, sb_home):
-            notify(f"Second Brain: 이 기기({cfg.device})의 클라우드 업로드가 3시간 넘게 멈추거나 늦음"
-                   f" ({acc.reason}). 추출을 미룸")
+            if acc.not_cloud:
+                notify(f"Second Brain: 이 기기({cfg.device})에서 저장소의 업로드 상태를 3시간 넘게 읽지 못함"
+                       f" ({acc.reason}). brain 경로가 클라우드 드라이브 안인지 확인하세요. 추출을 미룸")
+            else:
+                notify(f"Second Brain: 이 기기({cfg.device})의 클라우드 업로드가 3시간 넘게 멈추거나 늦음"
+                       f" ({acc.reason}). 추출을 미룸")
         return outcome("no-access", acc.reason)
 
     # 5: lock
     try:
-        lock = acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep)
+        lock = _within(lambda: acquire(cfg, "routine", ROUTINE_TTL, now, sleep=sleep), "lock 잡기")
     except LockBusy as e:
         return outcome("busy", str(e))
+    except (TimeoutError, OSError) as e:  # 저장소가 멈춤: 그날 실패로 두지 않고 다음 깨우기에 다시 본다
+        return outcome("no-access", f"lock을 잡지 못함 ({e})")
     if lock.took_over:
         log(f"만료된 lock을 넘겨받음: {lock.took_over}")
 
@@ -240,15 +291,19 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             lr = last_run()
         except StateError:
             lr = None
+        except (TimeoutError, OSError) as e:  # 첫 읽기와 같다: 저장소가 멈춤 → lock을 풀고 다음 깨우기에 다시 본다
+            release(lock)
+            return outcome("no-access", f"lock을 잡은 뒤 last-run을 읽지 못함 ({e})")
         if not force and ran_today(lr, today):
             local_set(cfg, "done", today, sb_home)
-            lock.release()
+            release(lock)
             return outcome("done-today", "lock을 잡은 뒤 보니 오늘 끝남")
 
-        report = Report(cfg, today, cfg.device, run_id)
+        report = _within(lambda: Report(cfg, today, cfg.device, run_id), "보고 JSON 읽기")  # type: ignore[assignment]
 
         # 7: 내려받기 (D85)
-        roots = [cfg.brain_root / d for d in FETCH_DIRS if (cfg.brain_root / d).is_dir()]
+        roots = _within(lambda: [cfg.brain_root / d for d in FETCH_DIRS if (cfg.brain_root / d).is_dir()],
+                        "저장소 폴더 확인")
         fetched, fetch_failed, finished = fetch_tree(roots, FETCH_BUDGET, suffix=(".md", ".jsonl", ".json"))
         log(f"내려받기: {fetched}개, 실패 {fetch_failed}개, {'끝남' if finished else '시간 초과'}")
         if fetch_failed or not finished:
@@ -263,13 +318,13 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
             raise _Failed("ping", str(e)) from e
 
         store = NoteStore(cfg.brain_root, run_id, now)
-        store.scan()
+        _within(store.scan, "노트 읽기", SCAN_BUDGET)
         log(f"노트 {len(store.ids)}개, 문제 {len(store.problems)}개")
         for p in store.problems:
             log(f"노트 문제: {p}")
 
         def llm_call(prompt: str, schema: dict, **kw) -> "llm.LlmResult":
-            lock.refresh(clock())
+            _within(lambda: lock.refresh(clock()), "lock 갱신")
             return llm.run_json(prompt, schema, brain_root=cfg.brain_root, log=log, **kw)
 
         ctx = RunContext(cfg, now, today, run_id, store, report, lock, messenger, llm_call, log)
@@ -281,35 +336,46 @@ def run(cfg: Config, now: datetime, *, force: bool = False, steps=STEPS, access=
                     log(f"단계 {name}: 건너뜀 (lint {why})")
                     continue
             try:
-                lock.refresh(clock())
+                _within(lambda: lock.refresh(clock()), "lock 갱신")
                 result = resolve(target)(ctx)
+                if name == "lint":  # 쓰기 실패도 lint 실패다 (리뷰 1-9)
+                    _within(lambda: write_json(state_dir(cfg) / "last-lint.json", {"v": 1, "date": today}),
+                            "last-lint 쓰기")
             except Exception as e:  # LockLost 포함
-                raise _Failed(name, f"{type(e).__name__}: {e}") from e
+                raise _Failed(name, f"{type(e).__name__}: {e}", isinstance(e, StorageTimeout)) from e
             log(f"단계 {name}: {result.status} {result.message}".rstrip())
-            if name == "lint":
-                write_json(state_dir(cfg) / "last-lint.json", {"v": 1, "date": today})
     except _Failed as e:
         failed = e
     except Exception as e:  # 준비 중 예외(보고 JSON 깨짐, 드라이브 오류 등)
-        failed = _Failed("prepare", f"{type(e).__name__}: {e}")
+        failed = _Failed("prepare", f"{type(e).__name__}: {e}", isinstance(e, StorageTimeout))
+    storage_ok: Optional[bool] = None
     try:
         if failed is not None:
             log(f"실패: {failed.step} ({failed.reason})")
-        _finish(cfg, now, today, run_id, lock, report, ctx, messenger, failed, sb_home, log, notify)
+        storage_ok = _finish(cfg, now, today, run_id, lock, report, ctx, messenger, failed, sb_home, log, notify)
     finally:
-        lock.release()
+        if storage_ok is False:  # 멈춘 저장소에 또 붙잡히지 않는다. lock은 만료되면 다음 실행이 넘겨받는다
+            log("저장소가 응답하지 않아 lock을 풀지 않음 (만료되면 다음 실행이 넘겨받음)")
+        else:
+            release(lock)
+    reason = f"{failed.step}: {failed.reason}" if failed is not None else ""
+    if not storage_ok:
+        return outcome("failed", (reason + " " if reason else "") + "(저장소가 응답하지 않아 기록을 남기지 못함)")
     if failed is not None:
-        return outcome("failed", f"{failed.step}: {failed.reason}")
+        return outcome("failed", reason)
     return outcome("ran", "끝남")
 
 
 def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, report: Optional[Report],
             ctx: Optional[RunContext], messenger: Messenger, failed: Optional[_Failed], sb_home: Path,
-            log: Callable[[str], None], notify: Callable[..., Optional[str]]) -> None:
-    """끝(성공·실패 공통): 보고 노트 → 보내기 → 실패 알림 → last-run → 로컬 표시. 하나가 실패해도 다음을 한다."""
+            log: Callable[[str], None], notify: Callable[..., Optional[str]]) -> bool:
+    """끝(성공·실패 공통): 보고 노트 → 보내기 → 실패 알림 → last-run → 로컬 표시. 하나가 실패해도 다음을 한다.
+    저장소 I/O는 시간 제한 안에서 하고, 한 번 시간이 지나면 저장소·메신저에 더 손대지 않고 로컬 로그만 남긴다
+    (로컬 표시도 남기지 않아 다음 깨우기에 다시 본다). 저장소가 끝까지 응답했으면 True."""
+    io = _Io(log, ok=not (failed is not None and failed.stuck))
     if report is None and failed is not None:
         try:
-            report = Report(cfg, today, cfg.device, run_id)
+            report = io(lambda: Report(cfg, today, cfg.device, run_id), "보고 JSON 읽기")  # type: ignore[assignment]
         except Exception as e:
             log(f"보고를 만들지 못함: {type(e).__name__}: {e}")
     if report is not None and failed is not None:
@@ -319,55 +385,67 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
     path: Optional[Path] = None
     if report is not None and not report.is_empty():
         try:
-            path = report.write()
-            log(f"보고 노트: {path.relative_to(cfg.brain_root).as_posix()}")
+            path = io(report.write, "보고 노트 쓰기")  # type: ignore[assignment]
+            if path is not None:
+                log(f"보고 노트: {path.relative_to(cfg.brain_root).as_posix()}")
         except Exception as e:
             log(f"보고 노트를 쓰지 못함: {type(e).__name__}: {e}")
 
     # 12: 보내기
     ref: Optional[str] = None
-    if report is not None and path is not None:
-        ref = notify(report.summary_text(_inbox_bytes(cfg.brain_root)))
+    if report is not None and path is not None and io.ok:
+        inbox_bytes = io(lambda: _inbox_bytes(cfg.brain_root), "수집함 크기", 0)
+        ref = notify(report.summary_text(inbox_bytes)) if io.ok else None  # type: ignore[arg-type]
         if ref is not None:
             try:
-                messenger.send_file(path, thread=ref)
+                messenger.send_file(path, thread=ref)  # 네트워크: 저장소 멈춤으로 보지 않는다
             except (MessengerError, OSError) as e:
                 log(f"메신저 오류(무시): {type(e).__name__}: {e}")
             try:
-                report.set_message_ref(ref)
+                io(lambda: report.set_message_ref(ref), "message_ref 쓰기")  # type: ignore[union-attr]
             except Exception as e:
                 log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
-    _send_questions(cfg, today, ctx, messenger, ref, log)
-    if failed is not None:
+    _send_questions(cfg, today, ctx, messenger, ref, log, io)
+    if failed is not None and io.ok:
         notify(f"Second Brain: 오늘 정리가 {failed.step}에서 멈춤 ({failed.reason})")
 
     try:
-        write_last_run(cfg, LastRun(today, cfg.device, __version__, run_id, now.isoformat(), _now().isoformat(),
-                                    "failed" if failed else "ok", failed.step if failed else None))
+        io(lambda: write_last_run(cfg, LastRun(today, cfg.device, __version__, run_id, now.isoformat(),
+                                               _now().isoformat(), "failed" if failed else "ok",
+                                               failed.step if failed else None)), "last-run 쓰기")
     except Exception as e:
         log(f"last-run을 쓰지 못함: {type(e).__name__}: {e}")
+    if not io.ok:
+        return False
     try:
         local_set(cfg, "failed" if failed else "done", today, sb_home)
     except OSError as e:
         log(f"로컬 표시를 쓰지 못함: {e}")
+    return True
 
 
 def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenger: Messenger,
-                    thread: Optional[str], log: Callable[[str], None]) -> None:
+                    thread: Optional[str], log: Callable[[str], None], io: Optional[_Io] = None) -> None:
     """새 질문과 답 없는 질문을 보낸다. 오늘 이미 보낸 질문은 다시 보내지 않는다 (설계 12)."""
+    io = io or _Io(log)
+    if not io.ok:
+        return
     try:
         pending = list(ctx.questions) if ctx is not None else []
         seen = {q.qid for q in pending}
-        pending += [q for q in open_questions(cfg) if q.qid not in seen]
+        pending += [q for q in io(lambda: open_questions(cfg), "질문 읽기", []) if q.qid not in seen]  # type: ignore
     except Exception as e:
         log(f"질문을 읽지 못함: {type(e).__name__}: {e}")
         return
     for q in pending:
+        if not io.ok:
+            return
         try:
-            if today in question_asked(cfg, q.qid):
+            asked = io(lambda: question_asked(cfg, q.qid), "질문 기록 읽기")
+            if not io.ok or today in (asked or []):  # type: ignore[operator]
                 continue
             messenger.ask(q, thread=thread)
-            save_question(cfg, q, today)
+            io(lambda: save_question(cfg, q, today), "질문 기록 쓰기")
             log(f"질문 보냄: {q.qid}")
         except (MessengerError, OSError, StateError) as e:
             log(f"질문을 보내지 못함 ({q.qid}): {type(e).__name__}: {e}")
@@ -383,29 +461,34 @@ def doctor(cfg: Config, now: datetime, launchd_check: bool = False, *, sb_home: 
            access=drive.check_access, ping=llm.ping, run=subprocess.run) -> List[str]:
     """설정·접근 판정·lock·last-run·LaunchAgent·ping을 한 줄씩 본다. launchd_check면 launchd 아래 ping도."""
     lines = [_ok(True, f"설정: {cfg.purpose}/{cfg.device}, brain {cfg.brain_root}")]
-    finished, exists = call_within(lambda: cfg.brain_root.is_dir(), READ_BUDGET, name="sb-doctor")
+    finished, exists = call_within(lambda: cfg.brain_root.is_dir(), IO_BUDGET, name="sb-doctor")
     lines.append(_ok(bool(finished and exists), "저장소 있음" if finished and exists
                      else ("저장소를 확인하지 못함 (멈춘 마운트?)" if not finished else "저장소가 없음")))
     slot = local_get(cfg, "probe-slot", sb_home)
     acc = access(cfg, now, sb_home)
     lines.append(_ok(acc.ok, f"접근 판정: {acc.reason} (지금 칸 {slot or '-'}"
-                             f"{', 업로드 3시간 넘게 늦음' if acc.stuck else ''})"))
+                             f"{', 업로드 3시간 넘게 늦음' if acc.stuck and not acc.not_cloud else ''})"))
+    stuck_text = f"{IO_BUDGET:g}초 안에 읽지 못함 (멈춘 마운트?)"
     try:
-        lock_info = read_json(state_dir(cfg) / "lock")
+        lock_info = _within(lambda: read_json(state_dir(cfg) / "lock"), "lock 읽기")
         if lock_info is None:
             lines.append(_ok(True, "lock 없음"))
         else:
-            lines.append(_ok(True, f"lock: {lock_info.get('holder')}@{lock_info.get('device')}"
-                                   f" 만료 {lock_info.get('expires_at')}"))
+            lines.append(_ok(True, f"lock: {lock_info.get('holder')}@{lock_info.get('device')}"  # type: ignore
+                                   f" 만료 {lock_info.get('expires_at')}"))  # type: ignore[union-attr]
+    except StorageTimeout:
+        lines.append(_ok(False, f"lock을 {stuck_text}"))
     except (StateError, OSError) as e:
         lines.append(_ok(True, f"lock 깨짐 (다음 실행이 넘겨받음): {e}"))
     try:
-        lr = read_last_run(cfg)
+        lr = _within(lambda: read_last_run(cfg), "last-run 읽기")  # type: ignore[assignment]
         if lr is None:
             lines.append(_ok(True, "last-run 없음"))
         else:
             lines.append(_ok(not newer_than_me(lr), f"last-run: {lr.date} {lr.status}"
                              f"{' (' + lr.failed_step + ')' if lr.failed_step else ''} {lr.device} sb {lr.sb_version}"))
+    except StorageTimeout:
+        lines.append(_ok(False, f"last-run을 {stuck_text}"))
     except (StateError, OSError) as e:
         lines.append(_ok(False, f"last-run을 읽지 못함: {e}"))
     marks = ", ".join(f"{k}={local_get(cfg, k, sb_home) or '-'}" for k in ("done", "failed", "last-kick"))
