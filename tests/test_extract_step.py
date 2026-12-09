@@ -224,3 +224,42 @@ def test_mark_left_after_move_is_harmless(cfg):
     write_inbox(cfg, "s1", [entry("user", "CREATE lesson 뒤", minute=30)])
     X.extract(make_ctx(cfg, run_id="run-2"))
     assert _notes(cfg) == ["base/뒤.md", "base/앞.md"]
+
+
+# ---- 제외 기록 → 관찰 판단 (D76, 결정 4) ----
+
+def _exclusion(n, title="틀린 노트"):
+    return {"v": 1, "op": "exclude", "date": "2026-12-08", "n": n, "stage": "extract", "action": "create",
+            "note_id": f"id{n}", "title": title, "type": "lesson", "reason": "틀려서", "at": f"2026-12-08T22:0{n}:00+09:00"}
+
+
+@pytest.fixture
+def excl(monkeypatch):
+    items = []
+    import sb.extract as X_
+    monkeypatch.setattr(X_, "exclusions", lambda cfg: list(items))
+    return items
+
+
+def test_new_exclusion_offered_once(cfg, excl):
+    excl.append(_exclusion(1))
+    write_inbox(cfg, "s1", [entry("user", "말")])
+    llm = FakeLlm()
+    X.extract(make_ctx(cfg, llm))
+    assert "### 새로 제외된 것" in llm.prompts[0] and "틀린 노트" in llm.prompts[0]
+    assert _notes(cfg) == ["base/제외 관찰 틀린 노트.md"]
+    write_inbox(cfg, "s1", [entry("user", "더", minute=3)])
+    llm2 = FakeLlm()
+    X.extract(make_ctx(cfg, llm2, run_id="run-2"))
+    assert "### 새로 제외된 것" not in llm2.prompts[0] and "틀린 노트" in llm2.prompts[0]  # 예시로는 계속 줌
+    assert _notes(cfg) == ["base/제외 관찰 틀린 노트.md"]
+
+
+def test_exclusion_only_chunk_when_no_inbox(cfg, excl):
+    excl.append(_exclusion(2, "다른 노트"))
+    ctx = make_ctx(cfg)
+    r = X.extract(ctx)
+    assert r.counts["calls"] == 1 and _notes(cfg) == ["base/제외 관찰 다른 노트.md"]
+    assert [(i.stage, i.type) for i in ctx.report.items] == [("extract", "observation")]
+    assert read_marks(cfg).exclusions_seen == [X.exclusion_key(_exclusion(2))]
+    assert X.extract(make_ctx(cfg, run_id="run-2")).message == "새 수집함 없음"
