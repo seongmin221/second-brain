@@ -500,3 +500,80 @@ def test_archived_note_not_updated(store, brain):
     store.archive(a.note_id, "제외")
     with pytest.raises(OpError, match="보관된"):
         store.update(UpdateOp(a.note_id, {"summary": "x"}, None, "r"))
+
+
+# ---- 리뷰 5-1 불변식: 고유한 id를 가진 노트는 이름 때문에 정본에서 빠지지 않는다 ----
+
+import random  # noqa: E402
+
+from sb.conflicts import looks_like_copy  # noqa: E402
+
+
+@pytest.mark.parametrize("layout,copies", [
+    ({"base/Python.md": "n1", "base/Python 3.md": "n2"}, set()),          # 이름만 사본 모양인 정상 노트
+    ({"projects/iOS.md": "n1", "projects/iOS 17.md": "n2"}, set()),
+    ({"base/Conflict_plan.md": "n1"}, set()),
+    ({"base/a.md": "n1", "base/a 2.md": "n2"}, set()),
+    ({"base/a.md": "n1", "base/a 2.md": "n1"}, {"base/a 2.md"}),          # 진짜 iCloud 사본(원본과 id가 같음)
+    ({"base/a.md": "n1", "base/Conflict_a.md": "n1"}, {"base/Conflict_a.md"}),
+    ({"base/a.md": None, "base/a 2.md": None}, {"base/a 2.md"}),          # id 없는 .md는 이름으로
+])
+def test_copy_needs_same_id(tmp_path, layout, copies):
+    from sb.routine import find_conflicts
+    for rel, note_id in layout.items():
+        _w(tmp_path / rel, _note(note_id) if note_id else "frontmatter 없음\n")
+    store = NoteStore(tmp_path, RUN, NOW)
+    store.scan()
+    assert {store.rel(p) for p in store.conflict_copies} == copies
+    assert set(find_conflicts(tmp_path, store)) == copies
+    assert set(find_conflicts(tmp_path)) == copies
+    ids = [i for i in layout.values() if i]
+    for note_id in {i for i in ids if ids.count(i) == 1}:
+        assert note_id in store.ids
+
+
+_POOL = ["a", "a 2", "a 3", "b", "Conflict_b", "Python", "Python 3", "iOS 17", "c (2)", "Untitled 1"]
+
+
+def test_unique_ids_never_dropped_random(tmp_path):
+    """무작위 배치 400개: 고유한 id는 늘 ids에 있고, 사본은 늘 id가 겹치며, 루틴과 NoteStore가 같은 사본을 본다."""
+    from sb.routine import find_conflicts
+    rng = random.Random(5)
+    for k in range(400):
+        root = tmp_path / str(k)
+        layout = {}
+        for _ in range(rng.randint(1, 6)):
+            rel = f"{rng.choice(['base', 'important', 'projects'])}/{rng.choice(_POOL)}.md"
+            layout[rel] = rng.choice(["n1", "n2", "n3", "n4", None])
+        for rel, note_id in layout.items():
+            _w(root / rel, _note(note_id) if note_id else "글만\n")
+        store = NoteStore(root, RUN, NOW)
+        store.scan()
+        ids = [i for i in layout.values() if i]
+        for note_id in {i for i in ids if ids.count(i) == 1}:
+            assert note_id in store.ids, (layout, note_id)
+        for p in store.conflict_copies:
+            note_id = layout[store.rel(p)]
+            assert note_id is None or ids.count(note_id) > 1, layout
+        assert set(find_conflicts(root, store)) == {store.rel(p) for p in store.conflict_copies}, layout
+
+
+@pytest.mark.parametrize("existing,title,project", [
+    ("base/Python.md", "Python 3", None),
+    ("base/a.md", "a 2", None),
+    (None, "Conflict_plan", None),
+    ("projects/iOS.md", None, "iOS 17"),
+])
+def test_create_never_makes_copy_shaped_name(tmp_path, existing, title, project):
+    if existing:
+        _w(tmp_path / existing, _note("old"))
+    store = NoteStore(tmp_path, RUN, NOW)
+    if project:
+        a = store.create(CreateOp("project", project, "s", "", {}, "r", project))
+    else:
+        a = store.create(CreateOp("lesson", title, "s", "", {}, "r", None))
+    path = tmp_path / a.path
+    assert not looks_like_copy(path.name, {p.name for p in path.parent.iterdir()}), a.path
+    again = NoteStore(tmp_path, RUN, NOW)
+    again.scan()
+    assert again.ids[a.note_id] == path

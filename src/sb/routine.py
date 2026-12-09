@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from sb import __version__, drive, fetch, llm, waits
-from sb.conflicts import is_conflict_copy
+from sb.conflicts import looks_like_copy
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
 from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
@@ -131,7 +131,15 @@ def make_logger(log_dir: Path, today: str, run_id: str) -> Callable[[str], None]
 
 # ---- 2: 충돌 사본 점검 (D14, D61) ----
 
-def find_conflicts(brain_root: Path) -> List[str]:
+def find_conflicts(brain_root: Path, store: Optional[NoteStore] = None) -> List[str]:
+    """CONFLICT_DIRS 아래 충돌 사본. 노트 파일은 NoteStore.scan이 정한 것(sb.conflicts.find_copies, id 기준)을
+    그대로 쓰고, 노트가 아닌 파일만 이름 모양으로 본다 (리뷰 5-1). 그래서 루틴이 알리는 사본과 NoteStore가
+    정본에서 뺀 사본이 같다."""
+    if store is None:
+        store = NoteStore(brain_root, "conflicts", datetime.now())
+        store.scan()
+    note_files = set(store.files)
+    note_copies = set(store.conflict_copies)
     found = []
     for top in CONFLICT_DIRS:
         base = Path(brain_root) / top
@@ -141,14 +149,16 @@ def find_conflicts(brain_root: Path) -> List[str]:
             dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
             names = set(files)
             for name in sorted(files):
-                if is_conflict_copy(name, names):
-                    found.append((Path(dirpath) / name).relative_to(brain_root).as_posix())
+                path = Path(dirpath) / name
+                copy = path in note_copies if path in note_files else looks_like_copy(name, names)
+                if copy:
+                    found.append(path.relative_to(brain_root).as_posix())
     return found
 
 
 def check_conflicts(ctx: RunContext) -> StepResult:
     """iCloud(`a 2.md`)·WORKS(`Conflict_…`) 충돌 사본을 찾아 알리기만 한다. 고치거나 지우지 않는다."""
-    found = _within(lambda: find_conflicts(ctx.cfg.brain_root), "충돌 사본 찾기", SCAN_BUDGET)
+    found = _within(lambda: find_conflicts(ctx.cfg.brain_root, ctx.store), "충돌 사본 찾기", SCAN_BUDGET)
     for rel in found:
         ctx.log(f"충돌 사본: {rel}")
     if not found:

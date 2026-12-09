@@ -14,7 +14,7 @@ from sb.drive import Access
 from sb.llm import LlmError, LlmResult
 from sb.messenger import MessengerError, NullMessenger, Question, save_question
 from sb.messenger.file import FileMessenger
-from sb.notes import Applied
+from sb.notes import Applied, NoteStore
 from sb.routine import StepResult, check_conflicts, find_conflicts, run
 from sb.state import LastRun, local_get, local_set, read_last_run, write_json, write_last_run
 
@@ -281,6 +281,7 @@ def test_conflicts_step_notes_report(env):
 
     class Ctx:
         cfg = env.cfg
+        store = NoteStore(env.brain, "run", NOW)
         log = staticmethod(lines.append)
 
         class report:
@@ -533,7 +534,7 @@ def test_inbox_size_timeout_does_not_fail(env, steps_mod, monkeypatch, stuck):
 def test_conflict_scan_stuck(env, monkeypatch, stuck):
     """리뷰 2-5: 충돌 사본 찾기(os.walk)가 막히면 stuck 경로(저장소에 더 쓰지 않음)를 탄다."""
     monkeypatch.setattr(routine, "SCAN_BUDGET", 0.2)
-    monkeypatch.setattr(routine, "find_conflicts", lambda root: stuck.wait())
+    monkeypatch.setattr(routine, "find_conflicts", lambda root, store=None: stuck.wait())
     wrote = []
     monkeypatch.setattr(routine, "write_last_run", lambda cfg, lr: wrote.append(lr))
     r = env.run(steps=[("conflicts", "sb.routine:check_conflicts")])

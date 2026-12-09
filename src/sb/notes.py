@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple, Union
 
-from sb.conflicts import is_conflict_copy
+from sb.conflicts import find_copies, looks_like_copy
 from sb.fsio import atomic_write_text, move
 from sb.frontmatter import FrontmatterError, dump, parse
 
@@ -43,7 +43,8 @@ class NoteStore:
         self.now = now
         self.ids: Dict[str, Path] = {}  # id → 정본 파일 (후보가 꼭 하나일 때만)
         self.duplicates: Dict[str, List[Path]] = {}  # 정본 후보가 둘 이상인 id: 고치지 않는다
-        self.conflict_copies: List[Path] = []  # 충돌 사본: 정본이 될 수 없다
+        self.conflict_copies: List[Path] = []  # 충돌 사본(sb.conflicts.find_copies): 정본이 될 수 없다
+        self.files: List[Path] = []  # 마지막 scan이 본 노트 파일 전부
         self.problems: List[str] = []
         self._scanned = False
 
@@ -70,29 +71,29 @@ class NoteStore:
         return parse(path.read_text(encoding="utf-8"))
 
     def scan(self) -> Dict[str, Path]:
-        """id → 정본 파일을 정한다 (리뷰 4-2).
-        - 정본 후보: NOTE_DIRS 아래 .md 중 충돌 사본(sb.conflicts)이 아닌 파일.
+        """id → 정본 파일을 정한다 (리뷰 4-2, 5-1).
+        - 충돌 사본은 sb.conflicts.find_copies로 가린다(id가 겹치고 이름도 사본 모양일 때만). 고유한 id의 노트는
+          이름이 어떻든 정본 후보다.
         - 후보가 꼭 하나인 id만 ids에 둔다. 둘 이상이면 추측하지 않고 duplicates에 두며, 그 id는 고치지 않는다.
         해석 실패·중복은 problems에 남기고 계속한다."""
         self.ids, self.duplicates, self.conflict_copies, self.problems = {}, {}, [], []
-        files = self._note_files()
-        siblings: Dict[Path, Set[str]] = {}
-        for path in files:
-            siblings.setdefault(path.parent, set()).add(path.name)
-        found: Dict[str, List[Path]] = {}
-        for path in files:
-            if is_conflict_copy(path.name, siblings[path.parent]):
-                self.conflict_copies.append(path)
-                continue
+        self.files = self._note_files()
+        file_ids: Dict[Path, Optional[str]] = {}
+        for path in self.files:
             try:
                 meta, _ = self._read(path)
             except (FrontmatterError, OSError, UnicodeDecodeError) as e:
+                file_ids[path] = None
                 self.problems.append(f"{self.rel(path)}: {e}")
                 continue
             note_id = meta.get("id")
-            if note_id is None or note_id == "":
-                continue
-            found.setdefault(str(note_id), []).append(path)
+            file_ids[path] = None if note_id is None or note_id == "" else str(note_id)
+        copies = find_copies(self.files, file_ids)
+        self.conflict_copies = [p for p in self.files if p in copies]
+        found: Dict[str, List[Path]] = {}
+        for path in self.files:
+            if path not in copies and file_ids[path] is not None:
+                found.setdefault(file_ids[path], []).append(path)  # type: ignore[arg-type]
         for note_id, paths in found.items():
             if len(paths) == 1:
                 self.ids[note_id] = paths[0]
@@ -139,13 +140,28 @@ class NoteStore:
                 return note_id
 
     def _free_name(self, folder: Path, stem: str, taken: Set[str]) -> Path:
-        """taken(소문자 이름)과 folder 안 파일과 겹치지 않는 이름. 겹치면 " (2)", " (3)"…을 붙인다."""
+        """taken(소문자 이름)과 folder 안 파일과 겹치지 않고 충돌 사본 모양도 아닌 이름. 아니면 " (2)", " (3)"…을
+        붙인다. iCloud 사본(`… 2.md`)과 헷갈리지 않게 괄호를 쓴다 (리뷰 5-1)."""
+        stem = _not_works_copy(stem)
+        siblings = _folder_names(folder)
         n = 1
         while True:
             name = stem if n == 1 else f"{stem} ({n})"
             path = folder / f"{name}.md"
-            if name.lower() not in taken and not path.exists():
+            if name.lower() not in taken and not path.exists() and not looks_like_copy(path.name, siblings):
                 return path
+            n += 1
+
+    @staticmethod
+    def _project_path(folder: Path, stem: str) -> Path:
+        """작업 일지 파일 이름: project 이름 그대로. 충돌 사본 모양이면 " (2)"…을 붙인다(늘 같은 결과)."""
+        stem = _not_works_copy(stem)
+        siblings = _folder_names(folder)
+        n = 1
+        while True:
+            name = stem if n == 1 else f"{stem} ({n})"
+            if not looks_like_copy(f"{name}.md", siblings):
+                return folder / f"{name}.md"
             n += 1
 
     def _save_version(self, note_id: str, action: str, path: Path, content: str) -> str:
@@ -190,9 +206,9 @@ class NoteStore:
             stem = sanitize_title(str(fields.get("project") or ""))
             if not stem:
                 raise OpError("project 노트에 쓸 이름(project)이 없음")
-            path = self.root / "projects" / f"{stem}.md"
-            if stem.lower() in names or path.exists():
-                raise OpError(f"이미 있는 작업 일지 (update를 써야 함): projects/{stem}.md")
+            path = self._project_path(self.root / "projects", stem)
+            if stem.lower() in names or path.stem.lower() in names or path.exists():
+                raise OpError(f"이미 있는 작업 일지 (update를 써야 함): {self.rel(path)}")
         else:
             stem = sanitize_title(op.title)
             if not stem:
@@ -436,6 +452,18 @@ OP_SCHEMA: dict = {"anyOf": [
 ]}
 
 _FORBIDDEN_CHARS = re.compile(r'[/\\:*?"<>|#^\[\]\x00-\x1f\x7f]')
+
+
+def _folder_names(folder: Path) -> Set[str]:
+    try:
+        return set(os.listdir(folder))
+    except OSError:
+        return set()
+
+
+def _not_works_copy(stem: str) -> str:
+    """WORKS 사본 모양(`Conflict_…`)은 이름 앞을 `Conflict `로 바꾼다. 괄호를 붙여도 사본 모양이 남기 때문이다."""
+    return "Conflict " + stem[len("Conflict_"):] if stem.startswith("Conflict_") else stem
 
 
 def sanitize_title(title: str) -> str:
