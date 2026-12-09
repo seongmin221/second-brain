@@ -93,6 +93,7 @@ function run(argv) {
 - **판정할 앞 칸이 판정되기 전에는 새 probe를 쓰지 않는다.** 판정이 끝나는 것은 올라간 것을 봤거나, 파일이 없거나 `ts`가 달라 쓸모없을 때다.
   로컬 `probe-judged`에 판정을 마친 `ts`를 둔다.
 - 3시간 알림은 이 기기가 그 probe를 "안 올라감"으로 처음 본 시각(로컬 `probe-first-miss`)부터 잰다(리뷰 3-5, 잠자기 뒤 거짓 알림 방지).
+  - 리뷰 4-A에서 바뀜: 판정은 ok/pending/unusable이다. pending의 이어진 시간은 `sb.waits`로 재고(관찰 사이 틈은 30분까지만), 3시간을 넘기면 unusable로 판정을 끝내 새 probe를 쓴다. 깨진 probe는 바로 unusable이다. 알림은 루틴의 `access` 기다림이 맡는다.
 - 올라갔어도 3시간보다 오래된 probe는 통과시키지 않고 새 probe를 쓰게 한다(다음 날 어제 probe로 통과하지 않게).
 
-`tests/test_drive.py::test_continuous_work_passes`: 5분마다 깨우고 업로드에 30분 걸리면, 35분 안에 통과하고 stuck이 아니다.
+`tests/test_drive.py::test_continuous_work_passes`: 5분마다 깨우고 업로드에 30분 걸리면, 35분 안에 통과하고 unusable로 버리지 않는다.
