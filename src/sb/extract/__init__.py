@@ -13,7 +13,7 @@ from typing import Dict, List, Set, Tuple
 
 from sb.config import usage_file
 from sb.extract.journal import PendingAborted, apply_pending, make_pending
-from sb.extract.prompt import (RESPONSE_SCHEMA, Chunk, build_prompt, exclusions, make_chunks, prepare)
+from sb.extract.prompt import RESPONSE_SCHEMA, build_prompt, exclusions, make_chunks, prepare
 from sb.extract.sessions import (Marks, archive_target, archived_paths, is_complete, list_sessions, read_marks, read_session,
                                  start_line, write_marks)
 from sb.fsio import append_jsonl, move
@@ -88,15 +88,10 @@ def extract(ctx: RunContext) -> StepResult:
         ctx.log("추출: 앞 실행이 남긴 판단을 다시 적용")
         _commit(ctx, marks, marks.pending, stats)
     sessions = [read_session(p) for p in list_sessions(cfg.brain_root)]
-    chunks = make_chunks([(s, start_line(marks, s)) for s in sessions])
     examples = exclusions(cfg)
     seen: Set[str] = set(marks.exclusions_seen)
-    new_ex = [x for x in examples if exclusion_key(x) not in seen]
-    if new_ex:  # 새로 제외된 항목은 첫 묶음에서 관찰로 판단한다 (D76)
-        if chunks:
-            chunks[0].new_exclusions = new_ex
-        else:
-            chunks = [Chunk([], new_ex)]
+    new_ex = [x for x in examples if exclusion_key(x) not in seen]  # 관찰로 판단한다 (D76). 세션과 따로 묶인다
+    chunks = make_chunks([(s, start_line(marks, s)) for s in sessions], cfg, ctx.today, examples, new_ex)
     for chunk in chunks[:MAX_CALLS]:
         result = ctx.llm(build_prompt(chunk, cfg, ctx.today, examples), RESPONSE_SCHEMA)
         stats["calls"] += 1

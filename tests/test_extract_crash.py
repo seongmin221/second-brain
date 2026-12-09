@@ -60,7 +60,7 @@ EXCLUSION = {"v": 1, "op": "exclude", "date": "2026-12-08", "n": 3, "stage": "ex
 @pytest.fixture
 def template(tmp_path_factory, monkeypatch):
     """기준 저장소: 있는 노트 하나, 세션 둘(완료 하나), 제외 하나. 묶음이 여럿이 되게 예산을 줄인다."""
-    monkeypatch.setattr(P, "CHUNK_CHARS", 300)
+    monkeypatch.setattr(P, "PROMPT_CHARS", 1)
     monkeypatch.setattr(X, "exclusions", lambda cfg: [EXCLUSION])
     root = tmp_path_factory.mktemp("template")
     cfg = make_cfg(root)

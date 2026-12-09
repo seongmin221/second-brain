@@ -23,7 +23,7 @@ def env(tmp_path):
     old = store.create(CreateOp("lesson", "있는 노트", "요약", "옛 본문\n", {}, "r")).note_id
     store = NoteStore(cfg.brain_root, RUN, NOW)
     store.scan()
-    chunk = make_chunks([(read_session(write_inbox(cfg, "s1", [entry("user", "a")])), 0)])[0]
+    chunk = make_chunks([(read_session(write_inbox(cfg, "s1", [entry("user", "a")])), 0)], cfg)[0]
     return cfg, store, old, chunk
 
 

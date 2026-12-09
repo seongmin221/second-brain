@@ -1,6 +1,7 @@
 """추출 묶음, 프롬프트 글, 응답 스키마와 검사 (D34, D42, D68–D71, D76, D79).
 
-묶음(Chunk)은 LLM 호출 한 번의 단위다. 여러 세션의 새 줄 구간(Segment)을 글자 예산까지 담는다.
+묶음(Chunk)은 LLM 호출 한 번의 단위다. 여러 세션의 새 줄 구간(Segment)을, 렌더한 프롬프트 전체가
+PROMPT_CHARS를 넘지 않을 만큼 담는다(리뷰 1-3). 새로 제외된 항목은 세션 줄과 섞지 않고 따로 묶는다(리뷰 1-1).
 응답 검사(prepare)는 op를 parse_op로 거르고, 같은 노트의 update를 하나로 접고, applied·marked 이벤트를 만든다.
 이벤트의 ts는 근거 줄의 ts다: 다시 적용해도 같은 usage 줄이 된다 (2a 결정 3).
 """
@@ -16,8 +17,13 @@ from sb.extract.sessions import Line, Session, archived_paths
 from sb.notes import OP_SCHEMA, NoteStore, OpError, UpdateOp, parse_op
 from sb.project import project_name
 
-CHUNK_CHARS = 60_000
-CONTEXT_CHARS = 15_000
+# 프롬프트 전체(지시문·제외 예시·맥락·새 줄)의 상한. 아래 조각 상한의 최악 합이 이 안에 들어오므로
+# 어떤 세션도 혼자 상한을 넘지 않는다(그 세션 때문에 추출이 매일 실패하지 않게). tests가 최악 합을 확인한다
+PROMPT_CHARS = 80_000
+CONTEXT_CHARS = 15_000  # 구간 하나의 맥락(이미 추출한 앞 줄)
+LINE_CHARS = 20_000  # 줄 하나. 넘는 뒷부분은 생략하고 파일을 Read로 보게 한다
+EXCLUSION_CHARS = 500  # 제외 항목 하나
+ARCHIVED_SHOWN = 5  # 같은 세션의 끝난 앞부분 파일 목록
 EXCLUDED_EXAMPLES = 20
 TEMPLATE = Path(__file__).resolve().parent.parent / "prompts" / "extract.md"
 
@@ -99,34 +105,59 @@ def render_entry(e: Optional[dict]) -> str:
     return f"{ts} {head}: {e.get('text', '')}"
 
 
+def _clip(text: str, limit: int, hint: str) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f" …(뒤 {len(text) - limit}자 생략{hint})"
+
+
 def _line_text(seg_no: int, line: Line) -> str:
-    return f"[{seg_no}.{line.n}] {render_entry(line.entry)}"
-
-
-def _size(line: Line) -> int:
-    return len(render_entry(line.entry)) + 12
+    return f"[{seg_no}.{line.n}] " + _clip(render_entry(line.entry), LINE_CHARS, ". 위 파일에서 Read로 볼 수 있음")
 
 
 # ---- 묶음 ----
 
-def make_chunks(sessions: List[Tuple[Session, int]], budget: Optional[int] = None) -> List[Chunk]:
-    """(세션, 시작 줄) 목록 → 묶음. 새 줄이 없는 세션은 뺀다. 한 세션이 예산보다 크면 줄 단위로 나눈다."""
-    budget = CHUNK_CHARS if budget is None else budget
+_NO_SESSIONS = "(새 줄 없음)"
+
+
+def make_chunks(sessions: List[Tuple[Session, int]], cfg: Config, today: str = "", examples: List[dict] = (),
+                new_exclusions: List[dict] = (), limit: Optional[int] = None) -> List[Chunk]:
+    """(세션, 시작 줄) 목록 → 묶음. 묶음마다 build_prompt 글자 수가 limit 이하다(리뷰 1-3).
+
+    크기는 실제로 보낼 글로 잰다: 고정 부분(지시문·제외 예시) + 구간마다 머리·맥락 + 새 줄. 한 세션이 크면 줄
+    단위로 나눈다. 새 줄이 없는 세션은 뺀다. 새로 제외된 항목은 세션이 없는 묶음으로 앞에 둔다.
+    """
+    limit = PROMPT_CHARS if limit is None else limit
+    fixed = len(build_prompt(Chunk([]), cfg, today, examples)) - len(_NO_SESSIONS)
     chunks: List[Chunk] = []
+    ex: List[dict] = []
+    for x in new_exclusions:
+        if ex and len(build_prompt(Chunk([], ex + [x]), cfg, today, examples)) > limit:
+            chunks.append(Chunk([], ex))
+            ex = []
+        ex.append(x)
+    if ex:
+        chunks.append(Chunk([], ex))
     current: List[Segment] = []
-    used = 0
+    used = fixed
     for s, start in sessions:
         i = start
         while i < len(s.lines):
-            j, size = i, 0
-            while j < len(s.lines) and (j == i and not current or used + size + _size(s.lines[j]) <= budget):
-                size += _size(s.lines[j])
+            no = len(current) + 1
+            sep = 2 if current else 0  # 구간 사이 "\n\n"
+            head = len(_render_segment(Segment(no, s, i, i), cfg.brain_root))  # 머리·맥락·"새 줄" 제목
+            j, size = i, sep + head
+            while j < len(s.lines):
+                add = 1 + len(_line_text(no, s.lines[j]))
+                if used + size + add > limit and not (j == i and not current):
+                    break
+                size += add  # 빈 묶음의 첫 줄은 넘어도 넣는다(조각 상한 때문에 실제로는 넘지 않음)
                 j += 1
             if j == i:  # 지금 묶음에 자리가 없음 → 새 묶음
                 chunks.append(Chunk(current))
-                current, used = [], 0
+                current, used = [], fixed
                 continue
-            current.append(Segment(len(current) + 1, s, i, j))
+            current.append(Segment(no, s, i, j))
             used += size
             i = j
     if current:
@@ -171,7 +202,9 @@ def _render_segment(seg: Segment, brain_root: Path) -> str:
            f"- 파일: {s.path}"]
     archived = archived_paths(brain_root, s.sid)
     if archived:
-        out.append("- 같은 세션의 끝난 앞부분(Read로 볼 수 있음): " + ", ".join(str(p) for p in archived))
+        shown = archived[-ARCHIVED_SHOWN:]
+        more = f" 외 {len(archived) - len(shown)}개는 같은 폴더" if len(archived) > len(shown) else ""
+        out.append("- 같은 세션의 끝난 앞부분(Read로 볼 수 있음): " + ", ".join(str(p) for p in shown) + more)
     context = _context(seg)
     if context:
         out += ["", "#### 맥락 (이미 추출함)"] + context
@@ -190,8 +223,8 @@ def exclusions(cfg: Config) -> List[dict]:
 
 
 def _render_exclusion(x: dict) -> str:
-    return (f"- [{x.get('stage')}/{x.get('action')}] {x.get('title')} ({x.get('type')}): "
-            f"{x.get('reason') or '이유 없음'}")
+    return "- " + _clip(f"[{x.get('stage')}/{x.get('action')}] {x.get('title')} ({x.get('type')}): "
+                        f"{x.get('reason') or '이유 없음'}", EXCLUSION_CHARS, "")
 
 
 def build_prompt(chunk: Chunk, cfg: Config, today: str, examples: List[dict]) -> str:
@@ -203,7 +236,7 @@ def build_prompt(chunk: Chunk, cfg: Config, today: str, examples: List[dict]) ->
                   "사용자가 보고에서 아래 항목을 뺐다. 이유가 사용자의 선택·성향을 드러내면 observation으로 만들거나 "
                   "기존 관찰을 고친다. 단순 오탐·중복이면 만들지 않는다.\n\n"
                   + "\n".join(_render_exclusion(x) for x in chunk.new_exclusions) + "\n")
-    sessions = "\n\n".join(_render_segment(seg, cfg.brain_root) for seg in chunk.segments) or "(새 줄 없음)"
+    sessions = "\n\n".join(_render_segment(seg, cfg.brain_root) for seg in chunk.segments) or _NO_SESSIONS
     text = TEMPLATE.read_text(encoding="utf-8")
     for key, value in (("today", today), ("brain", str(cfg.brain_root)), ("exclusions", ex_text),
                        ("new_exclusions", new_ex), ("sessions", sessions)):

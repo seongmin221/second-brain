@@ -12,7 +12,7 @@
 프롬프트의 판단 기준은 데이터가 쌓인 뒤 맞춘다. 2a는 뼈대, 프롬프트 초안, 가짜 LLM 응답 테스트까지 한다.
 
 **Architecture:** `src/sb/extract/` 패키지 안에서 끝낸다. 진입점 `extract`·`close_sessions`는 이름을 유지한다.
-- 한 번의 LLM 호출 단위를 **묶음**이라 한다. 묶음은 여러 세션의 새 줄 구간(segment)을 글자 예산까지 모은 것이다.
+- 한 번의 LLM 호출 단위를 **묶음**이라 한다. 묶음은 여러 세션의 새 줄 구간(segment)을, 렌더한 프롬프트 전체가 상한을 넘지 않을 만큼 모은 것이다(리뷰 1-3).
 - 묶음마다 **판단을 먼저 저장하고(write-ahead) 저장한 판단을 적용한다.**
   1. LLM 판단을 받는다(아무것도 쓰지 않음).
   2. 판단을 `state/extract/marks.json`의 `pending`에 적는다. 이때 새 노트 id를 미리 정해 함께 적는다.
@@ -42,7 +42,7 @@
 - 2a는 `state/excluded.jsonl`(2b)을 직접 해석하지 않는다. 2b 계획서(`feature/stage2b-slack`, 커밋 77d385e)가 정한 `sb.exclude.active_exclusions(cfg) -> list[dict]`로만 읽는다(아래 "2b 의존").
 - 실행 로그에는 노트 id·상대 경로·세션 id·줄 번호·건수만 남긴다. 수집함 글과 노트 내용은 남기지 않는다 (D25, D49).
 - 숫자 시작값(운영하며 조정, D9):
-  - 묶음 하나의 새 줄 글자 예산 `CHUNK_CHARS = 60_000`
+  - 프롬프트 전체(지시문·제외 예시·맥락·새 줄) 상한 `PROMPT_CHARS = 80_000`. 조각 상한(맥락 `CONTEXT_CHARS`, 줄 하나 `LINE_CHARS = 20_000`, 제외 항목 하나 `EXCLUSION_CHARS = 500`, 끝난 앞부분 파일 목록 5개)의 최악 합이 이 안에 들어와, 어떤 세션도 혼자 상한을 넘지 않는다(리뷰 1-3)
   - 세션 앞부분 맥락 `CONTEXT_CHARS = 15_000`(세션마다, 끝에서부터)
   - 한 실행의 LLM 호출 상한 `MAX_CALLS = 20`. 남은 줄은 다음 날 이어서 하고, 보고에 "남은 수집함 n세션"을 적는다(첫 실행에 쌓인 수집함이 한꺼번에 돌지 않게).
   - 제외 예시 `EXCLUDED_EXAMPLES = 20`(최근 줄)
@@ -311,7 +311,7 @@ def test_archived_paths_order(tmp_path)          # <sid>.jsonl, <sid>.2.jsonl, <
 - Create: `src/sb/extract/prompt.py`, `src/sb/prompts/extract.md`
 - Test: `tests/test_extract_prompt.py`
 
-**묶음:** 세션 이름순으로, 각 세션의 `start_line`부터 끝까지를 구간(segment)으로 만든다. 구간의 새 줄 글자 수를 더해 `CHUNK_CHARS`를 넘기 전까지 한 묶음에 담는다. 한 세션의 새 줄이 예산보다 크면 줄 단위로 나눠 여러 묶음에 담는다(줄 하나가 예산보다 크면 그 줄만으로 한 묶음).
+**묶음:** 세션 이름순으로, 각 세션의 `start_line`부터 끝까지를 구간(segment)으로 만든다. 크기는 실제로 보낼 글로 잰다: 고정 부분(지시문·제외 예시) + 구간마다 머리·맥락·새 줄. `build_prompt` 길이가 `PROMPT_CHARS`를 넘기 전까지 한 묶음에 담고, 한 세션이 크면 줄 단위로 나눈다. 줄 하나가 `LINE_CHARS`를 넘으면 뒷부분을 생략하고 파일을 Read로 보게 한다. 새로 제외된 항목은 세션 줄과 섞지 않고 따로 묶는다(리뷰 1-1·3).
 
 **프롬프트 글** (`extract.md` 틀에 채움):
 - 규칙: 설계 "추출 기준" 표, D34(같은 내용의 노트가 있으면 update), 작업 일지 규칙("현재 상태"는 고쳐 쓰고, 일지는 날짜 아래 3–5줄 덧붙이며, update의 body는 **전체 본문**이므로 먼저 Read), 관찰의 weight 기준, 다른 에이전트(`kind: agent`) 글은 사용자 결정이 아님, 같은 sb-note 메모가 여러 번이면 한 노트로.
@@ -502,7 +502,7 @@ def test_mark_left_after_move_is_harmless(ctx)   # 옮긴 뒤 끊겨 남은 표�
 
 **흐름:**
 - 새로 제외된 항목: `exclusions(cfg)` 중 키 `(date, n, at)`가 `marks.json`의 `exclusions_seen`에 없는 것.
-- 첫 묶음 프롬프트에 "새로 제외된 것" 절로 준다(수집함에 새 줄이 없으면 그것만으로 한 묶음). LLM은 관찰로 남길지 판단해 같은 `ops`(observation create, 또는 기존 관찰 update)로 돌려준다. 회사 규칙을 따른 제외처럼 내 선택이 아닌 것은 만들지 않는다.
+- 세션 줄이 없는 따로 묶음의 "새로 제외된 것" 절로 준다(리뷰 1-1: 세션과 섞으면 관계없는 세션이 관찰의 근거로 붙는다). 많으면 상한 안에서 여러 묶음으로 나눈다. LLM은 관찰로 남길지 판단해 같은 `ops`(observation create, 또는 기존 관찰 update)로 돌려준다. 회사 규칙을 따른 제외처럼 내 선택이 아닌 것은 만들지 않는다.
 - 그 묶음의 `pending`에 처리한 키를 적고, 표시를 옮기는 같은 쓰기에서 `exclusions_seen`에 더한다. 그래서 끊겨도 한 번만 판단한다(다시 적용 규칙 그대로).
 - 제외 뒤 되돌린(undo) 항목은 `active_exclusions`에서 빠지므로 새로 판단하지 않는다. 이미 만든 관찰은 그대로 둔다(그때의 결정 기록).
 - 보고에는 다른 추출 항목처럼 `extract` 단계로 올라간다.
@@ -553,8 +553,19 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
 | 추출 표시 형식 | `state/extract/marks.json`: 세션마다 완전한 줄 수와 첫 줄 지문, 그리고 적용 중인 판단(`pending`) 하나 |
 | 수집함 읽기 | 줄바꿈으로 끝난 줄만. 깨진 줄은 건너뛰되 센다 |
 | 끝난 수집함 이름 | `archive/inbox/<sid>.jsonl`, 겹치면 `<sid>.<n>.jsonl` |
-| LLM 호출 단위 | 여러 세션의 새 줄을 글자 예산(60,000자)까지 묶어 한 번. 한 실행 20번까지 |
+| LLM 호출 단위 | 여러 세션의 새 줄을, 렌더한 프롬프트가 80,000자를 넘지 않게 묶어 한 번. 새 제외 항목은 따로 묶음. 한 실행 20번까지 |
 | 이벤트 | `applied`는 LLM이 줄 번호와 함께, `marked`는 스크립트가 sb-note mark 줄에서. `ts`는 근거 줄의 `ts` |
 | 같은 노트 두 번 고침 | 한 판단 안에서는 하나로 접는다 |
 | 관찰의 `sessions` | LLM이 근거 세션을 밝힌다. 스크립트는 채우지 않는다(리뷰 1-1) |
 | 프롬프트 | `src/sb/prompts/extract.md` 초안. 판단 기준은 데이터가 쌓인 뒤 맞춘다 |
+
+## 리뷰 1에서 넘긴 것
+
+사용자 결정(2026-12-09): 리뷰 1의 1·3·4·6은 고치고, 아래는 고치지 않고 넘긴다.
+
+| 지적 | 내용 | 넘기는 곳 |
+| --- | --- | --- |
+| 2 `extract/__init__.py:133` | 보관한 세션이 다른 기기 동기화로 inbox에 되살아나면(같은 첫 줄) 표시가 없어 0부터 다시 추출해 중복이 생긴다. 보관과 다른 기기의 이어 쓰기가 겹쳐야 생긴다. 대책 예: 표시 대신 tombstone | 2c 계획이 받는다 |
+| 5 `extract/__init__.py:74` | 결과의 세션 수가 묶음마다 더해져 많게 나온다(표시만) | 넘김 |
+| 7 `extract/__init__.py:116` | `archive/` 아래를 내려받지 않고 읽는다(끊긴 뒤 복구 경로만) | 넘김 |
+| 8 `extract/prompt.py:186` | `exclusions()`가 `sb.exclude` 안의 ImportError도 삼킨다 | 2b 병합 때 매니저가 정리 |

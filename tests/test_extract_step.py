@@ -86,7 +86,7 @@ def test_events_written_with_line_ts(cfg):
 
 def test_report_items_saved_per_chunk(cfg, monkeypatch):
     import sb.extract.prompt as P
-    monkeypatch.setattr(P, "CHUNK_CHARS", 10)  # 줄마다 한 묶음
+    monkeypatch.setattr(P, "PROMPT_CHARS", 1)  # 줄마다 한 묶음
     write_inbox(cfg, "s1", [entry("user", "CREATE lesson 하나"), entry("user", "CREATE lesson 둘", minute=1)])
     llm = FakeLlm(fail_at=2)
     ctx = make_ctx(cfg, llm)
@@ -134,7 +134,7 @@ def test_apply_aborted_reports_and_reraises(cfg, monkeypatch):
 
 def test_max_calls_leaves_rest(cfg, monkeypatch):
     import sb.extract.prompt as P
-    monkeypatch.setattr(P, "CHUNK_CHARS", 10)
+    monkeypatch.setattr(P, "PROMPT_CHARS", 1)
     monkeypatch.setattr(X, "MAX_CALLS", 1)
     write_inbox(cfg, "a", [entry("user", "CREATE lesson 하나", sid="a")])
     write_inbox(cfg, "b", [entry("user", "CREATE lesson 둘", sid="b")])
@@ -309,7 +309,7 @@ def test_routine_runs_extract_with_fake_claude(tmp_path, monkeypatch):
 
 def test_exclusion_observation_has_no_guessed_session(cfg, excl):
     excl.append(_exclusion(1))
-    write_inbox(cfg, "s1", [entry("user", "말")])  # 세션 하나 + 제외 검토가 한 묶음
+    write_inbox(cfg, "s1", [entry("user", "말")])  # 세션이 하나뿐인 날 (리뷰 1-1의 흔한 경우)
     ctx = make_ctx(cfg)
     r = X.extract(ctx)
     meta = parse((cfg.brain_root / "base" / "제외 관찰 틀린 노트.md").read_text())[0]

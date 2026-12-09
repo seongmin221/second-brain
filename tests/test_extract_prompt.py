@@ -18,30 +18,91 @@ def _shape(chunks):
     return [[(s.sid, s.start, s.end) for s in c.segments] for c in chunks]
 
 
-def test_chunks_respect_budget(tmp_path):
+def _fixed(cfg, examples=()):
+    return len(P.build_prompt(P.Chunk([]), cfg, TODAY, list(examples))) - len(P._NO_SESSIONS)
+
+
+def _seg_cost(cfg, s, i, j, no=1):
+    """구간 하나가 프롬프트에 더하는 글자 수 (머리·맥락·새 줄)."""
+    return len(P._render_segment(P.Segment(no, s, i, j), cfg.brain_root))
+
+
+def test_chunks_split_by_rendered_size(tmp_path):
     cfg = make_cfg(tmp_path)
     a, b, c = _sess(cfg, "a", 3), _sess(cfg, "b", 2), _sess(cfg, "c", 1)
-    size = P._size(a.lines[0])
-    chunks = P.make_chunks([(a, 1), (b, 0), (c, 0)], budget=size * 3)
-    assert _shape(chunks) == [[("a", 1, 3), ("b", 0, 1)], [("b", 1, 2), ("c", 0, 1)]]
-    assert [s.no for s in chunks[1].segments] == [1, 2]
-    assert P.make_chunks([(a, 3), (b, 2)]) == []  # 새 줄 없음
+    # a의 1–3, b의 0–1이 꼭 들어가는 크기: 실제 렌더 길이로 잰다
+    limit = _fixed(cfg) + _seg_cost(cfg, a, 1, 3) + 2 + _seg_cost(cfg, b, 0, 1, no=2)
+    chunks = P.make_chunks([(a, 1), (b, 0), (c, 0)], cfg, TODAY, limit=limit)
+    assert _shape(chunks)[0] == [("a", 1, 3), ("b", 0, 1)]
+    assert [s.no for c_ in chunks for s in c_.segments][:2] == [1, 2] and chunks[1].segments[0].no == 1
+    assert all(len(P.build_prompt(c_, cfg, TODAY, [])) <= limit for c_ in chunks)
+    assert P.make_chunks([(a, 3), (b, 2)], cfg) == []  # 새 줄 없음
 
 
-def test_big_session_split_and_huge_line_alone(tmp_path):
+# ---- 리뷰 1-3 불변식: 렌더한 프롬프트 전체가 상한 안이고, 새 줄은 어느 묶음엔가 정확히 한 번 ----
+
+def _check(chunks, cfg, sessions, examples, limit):
+    seen = []
+    for c in chunks:
+        assert len(P.build_prompt(c, cfg, TODAY, examples)) <= limit
+        seen += [(seg.sid, n) for seg in c.segments for n in range(seg.start, seg.end)]
+    want = [(s.sid, n) for s, start in sessions for n in range(start, len(s.lines))]
+    assert sorted(seen) == sorted(want) and len(seen) == len(set(seen))
+
+
+_BIG_EX = [{"stage": "extract", "action": "create", "title": "t" * 300, "type": "lesson", "reason": "r" * 3000}
+           for _ in range(30)]
+
+
+@pytest.mark.parametrize("n_sessions", [1, 4, 25])
+@pytest.mark.parametrize("context_chars", [0, 3_000, 60_000])  # 이미 추출한 앞 줄의 길이
+@pytest.mark.parametrize("line_chars,n_new", [(40, 3), (6_000, 6), (50_000, 2)])  # 새 줄 길이 × 개수
+def test_prompt_never_over_limit_table(tmp_path, n_sessions, context_chars, line_chars, n_new):
     cfg = make_cfg(tmp_path)
-    a = _sess(cfg, "a", 5)
-    size = P._size(a.lines[0])
-    assert _shape(P.make_chunks([(a, 0)], budget=size * 2)) == [[("a", 0, 2)], [("a", 2, 4)], [("a", 4, 5)]]
-    big = read_session(write_inbox(cfg, "big", [entry("user", "x" * 500, sid="big"), entry("user", "y", sid="big")]))
-    assert _shape(P.make_chunks([(big, 0)], budget=100)) == [[("big", 0, 1)], [("big", 1, 2)]]
+    n_ctx = 0 if not context_chars else 6
+    sessions = []
+    for k in range(n_sessions):
+        sid = f"s{k}"
+        lines = [entry("user", "c" * (context_chars // n_ctx), sid=sid, minute=i) for i in range(n_ctx)]
+        lines += [entry("user", "n" * line_chars, sid=sid, minute=n_ctx + i) for i in range(n_new)]
+        sessions.append((read_session(write_inbox(cfg, sid, lines)), n_ctx))
+    chunks = P.make_chunks(sessions, cfg, TODAY, _BIG_EX)
+    _check(chunks, cfg, sessions, _BIG_EX, P.PROMPT_CHARS)
+
+
+def test_worst_single_line_fits_alone(tmp_path):
+    """조각 상한의 최악 합: 큰 제외 예시 + 끝난 앞부분 파일 여럿 + 꽉 찬 맥락 + 아주 긴 줄 하나 ≤ 상한."""
+    cfg = make_cfg(tmp_path)
+    arch = cfg.brain_root / "archive" / "inbox"
+    arch.mkdir(parents=True)
+    for n in range(40):
+        (arch / f"{'w' * 100}.{n}.jsonl").write_text("", encoding="utf-8")
+    sid = "w" * 100
+    lines = [entry("assistant", "c" * 9_000, sid=sid, minute=i) for i in range(5)]
+    lines.append(entry("user", "n" * 500_000, sid=sid, minute=9))
+    s = read_session(write_inbox(cfg, sid, lines))
+    chunks = P.make_chunks([(s, 5)], cfg, TODAY, _BIG_EX)
+    assert len(chunks) == 1
+    text = P.build_prompt(chunks[0], cfg, TODAY, _BIG_EX)
+    assert len(text) <= P.PROMPT_CHARS and "생략" in text
+
+
+def test_new_exclusions_get_own_chunks(tmp_path):
+    cfg = make_cfg(tmp_path)
+    s = _sess(cfg, "a", 2)
+    ex = [dict(_BIG_EX[0], n=i) for i in range(300)]  # 한 묶음에 다 안 들어감
+    chunks = P.make_chunks([(s, 0)], cfg, TODAY, [], ex)
+    ex_chunks = [c for c in chunks if c.new_exclusions]
+    assert len(ex_chunks) > 1 and all(not c.segments for c in ex_chunks)  # 세션 줄과 섞지 않음
+    assert sum((c.new_exclusions for c in ex_chunks), []) == ex
+    _check(chunks, cfg, [(s, 0)], [], P.PROMPT_CHARS)
 
 
 def test_prompt_contains_numbered_lines_and_context(tmp_path, monkeypatch):
     cfg = make_cfg(tmp_path)
     s = _sess(cfg, "s1", 4)
     monkeypatch.setattr(P, "CONTEXT_CHARS", len(P._line_text(1, s.lines[0])) * 2 + 5)
-    chunk = P.make_chunks([(s, 3)])[0]
+    chunk = P.make_chunks([(s, 3)], cfg)[0]
     examples = [{"stage": "extract", "action": "create", "title": f"t{i}", "type": "lesson", "reason": f"r{i}"}
                 for i in range(25)]
     text = P.build_prompt(chunk, cfg, TODAY, examples)
@@ -58,7 +119,7 @@ def test_prompt_marks_agent_and_note_lines(tmp_path):
     s = read_session(write_inbox(cfg, "s1", [
         entry("agent", "지시", **{"from": "t10"}), entry("note", "A로 결정", note_kind="decision"),
         entry("qa", items=[{"question": "어느 쪽?", "options": ["A", "B"], "answer": "A"}])]))
-    text = P.build_prompt(P.make_chunks([(s, 0)])[0], cfg, TODAY, [])
+    text = P.build_prompt(P.make_chunks([(s, 0)], cfg)[0], cfg, TODAY, [])
     assert "다른 에이전트(t10), 사용자 글 아님: 지시" in text
     assert "메모(decision): A로 결정" in text and "어느 쪽?" in text and "→ 답 A" in text
 
@@ -66,7 +127,7 @@ def test_prompt_marks_agent_and_note_lines(tmp_path):
 def test_project_falls_back_to_cwd(tmp_path):
     cfg = make_cfg(tmp_path)
     s = read_session(write_inbox(cfg, "s1", [entry("user", "a", project=None, cwd=str(tmp_path / "w" / "proj"))]))
-    assert P.segment_project(P.make_chunks([(s, 0)])[0].segments[0]) == "proj"
+    assert P.segment_project(P.make_chunks([(s, 0)], cfg)[0].segments[0]) == "proj"
 
 
 def test_archived_paths_offered(tmp_path):
@@ -74,7 +135,7 @@ def test_archived_paths_offered(tmp_path):
     (cfg.brain_root / "archive" / "inbox").mkdir(parents=True)
     (cfg.brain_root / "archive" / "inbox" / "s1.jsonl").write_text("", encoding="utf-8")
     s = _sess(cfg, "s1", 1)
-    text = P.build_prompt(P.make_chunks([(s, 0)])[0], cfg, TODAY, [])
+    text = P.build_prompt(P.make_chunks([(s, 0)], cfg)[0], cfg, TODAY, [])
     assert str(cfg.brain_root / "archive" / "inbox" / "s1.jsonl") in text
 
 
@@ -104,7 +165,7 @@ def setup(tmp_path):
     s = read_session(write_inbox(cfg, "s1", [entry("user", "a"), entry("assistant", "b", minute=1),
                                              entry("note", "중요", minute=2, note_kind="mark", note_id=known),
                                              entry("note", "중요", minute=3, note_kind="mark", note_id="없음")]))
-    chunk = P.make_chunks([(s, 1)])[0]
+    chunk = P.make_chunks([(s, 1)], cfg)[0]
     return store, chunk, known, s
 
 
@@ -174,7 +235,7 @@ def test_observation_sessions_never_guessed(tmp_path, layout, given):
     store = NoteStore(cfg.brain_root, RUN, NOW)
     sessions = {"one": [("a", 1)], "multi": [("a", 1), ("b", 1)], "exclusion_only": [],
                 "one_with_exclusion": [("a", 1)]}[layout]
-    chunks = P.make_chunks([(_sess(cfg, sid, n), 0) for sid, n in sessions])
+    chunks = P.make_chunks([(_sess(cfg, sid, n), 0) for sid, n in sessions], cfg)
     chunk = chunks[0] if chunks else P.Chunk([])
     if "exclusion" in layout:
         chunk.new_exclusions = [_EXCL]
