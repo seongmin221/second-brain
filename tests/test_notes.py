@@ -351,3 +351,25 @@ def test_apply_stops_on_write_error_keeping_applied(store, brain, monkeypatch):
         store.apply(ops)
     assert [a.title for a in e.value.applied] == ["t0"] and e.value.errors[0].startswith("2: OSError")
     assert len(calls) == 2
+
+
+# ---- 리뷰 4-4 불변식: 노트를 쓰는 모든 길이 같은 dump 경로를 거친다 ----
+
+@pytest.mark.parametrize("action", ["create", "update", "move_tier", "archive"])
+def test_every_note_write_goes_through_dump_op(store, brain, monkeypatch, action):
+    """dump가 ValueError를 내면 어느 변경이든 OpError이고, 저장소는 그대로다."""
+    import sb.notes
+    a = store.create(_lesson())
+    before = _snapshot(brain)
+
+    def broken(meta, body):
+        raise ValueError("쓸 수 없는 값")
+    monkeypatch.setattr(sb.notes, "dump", broken)
+    run = {"create": lambda: store.create(_lesson("다른 제목")),
+           "update": lambda: store.update(UpdateOp(a.note_id, {"summary": "새"}, None, "r")),
+           "move_tier": lambda: store.move_tier(a.note_id, "important"),
+           "archive": lambda: store.archive(a.note_id, "제외")}[action]
+    with pytest.raises(OpError):
+        run()
+    assert _snapshot(brain) == before
+

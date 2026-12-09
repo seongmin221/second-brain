@@ -246,8 +246,9 @@ class NoteStore:
         if dst.exists():
             raise OpError(f"옮길 곳에 이미 파일이 있음: {self.rel(dst)}")
         meta = {**note.meta, "tier": to_tier, "modified": self._today()}
+        new_text = _dump_op(meta, note.body)  # 바꾸기 전에 쓸 글을 만든다: 실패하면 아무것도 바뀌지 않는다
         version = self._save_version(note.id, "move_tier", note.path, text)
-        self._move_then_write(note.path, dst, dump(meta, note.body))
+        self._move_then_write(note.path, dst, new_text)
         self.ids[note.id] = dst
         return self._applied("move_tier", Note(note.id, dst, meta, note.body), dst, note.path, version)
 
@@ -260,8 +261,9 @@ class NoteStore:
             raise OpError(f"이미 보관됨: {self.rel(note.path)}")
         dst = self._free_name(self.root / "archive", note.path.stem, set())
         meta = {**note.meta, "archived_at": self._today(), "archived_reason": reason}
+        new_text = _dump_op(meta, note.body)
         version = self._save_version(note.id, "archive", note.path, text)
-        self._move_then_write(note.path, dst, dump(meta, note.body))
+        self._move_then_write(note.path, dst, new_text)
         self.ids[note.id] = dst
         return self._applied("archive", Note(note.id, dst, meta, note.body), dst, note.path, version)
 
@@ -361,7 +363,8 @@ class ApplyAborted(Exception):
 
 
 def _dump_op(meta: dict, body: str) -> str:
-    """dump의 ValueError(쓸 수 없는 값)는 그 op만의 문제이므로 OpError로 바꾼다 (리뷰 3-8)."""
+    """노트 글을 만드는 유일한 길. NoteStore의 모든 노트 쓰기(create·update·move_tier·archive)가 거친다.
+    dump의 ValueError(쓸 수 없는 값)는 그 op만의 문제이므로 OpError로 바꾼다 (리뷰 3-8, 4-4)."""
     try:
         return dump(meta, body)
     except ValueError as e:

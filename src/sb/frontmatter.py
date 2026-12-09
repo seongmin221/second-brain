@@ -74,7 +74,19 @@ def _split_flow(inner: str, lineno: int) -> List[str]:
     return items
 
 
+def _value(raw: str, lineno: int) -> Any:
+    """키 바로 뒤의 값. 리스트(흐름 리스트)는 여기서만 만든다. 리스트의 항목은 _scalar라 리스트가 될 수 없다.
+    그래서 parse가 내는 값은 모두 dump가 쓸 수 있다(스칼라, 또는 스칼라의 리스트) (리뷰 4-4)."""
+    v = raw.strip()
+    if v[:1] == "[":
+        if not v.endswith("]"):
+            raise _err(lineno, "닫히지 않은 흐름 리스트")
+        return [_scalar(item, lineno, in_flow=True) for item in _split_flow(v[1:-1], lineno)]
+    return _scalar(raw, lineno)
+
+
 def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
+    """스칼라 하나(None·bool·int·유한한 float·str). 리스트를 내지 않는다."""
     v = raw.strip()
     if v == "" or v in ("~", "null", "Null", "NULL"):
         return None
@@ -96,11 +108,7 @@ def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
             raise _err(lineno, "작은따옴표 값 안의 ' 는 ''로 써야 함")
         return inner.replace("''", "'")
     if v[0] == "[":
-        if in_flow:
-            raise _err(lineno, "흐름 리스트 안의 중첩은 지원하지 않음")
-        if not v.endswith("]"):
-            raise _err(lineno, "닫히지 않은 흐름 리스트")
-        return [_scalar(item, lineno, in_flow=True) for item in _split_flow(v[1:-1], lineno)]
+        raise _err(lineno, "리스트 안의 리스트는 지원하지 않음")
     if v[0] in _RESERVED_START:
         raise _err(lineno, f"지원하지 않는 형식: {v[:20]!r}")
     if not in_flow:
@@ -114,7 +122,8 @@ def _scalar(raw: str, lineno: int, in_flow: bool = False) -> Any:
     if _INT_RE.match(v):
         return int(v)
     if _FLOAT_RE.match(v):
-        return float(v)
+        f = float(v)
+        return f if math.isfinite(f) else v  # 너무 큰 수(inf)는 dump가 쓸 수 없으므로 글로 둔다
     return v
 
 
@@ -161,7 +170,7 @@ def parse(text: str) -> Tuple[dict, str]:
         name, raw = m.group(1).strip(), m.group(2)
         if name in meta:
             raise _err(lineno, f"키가 두 번 나옴: {name}")
-        meta[name] = _scalar(raw or "", lineno)
+        meta[name] = _value(raw or "", lineno)
         key = name if (raw is None or raw.strip() == "") else None
         key_line = lineno
     body = "\n".join(lines[end + 1:])
