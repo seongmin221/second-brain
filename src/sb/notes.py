@@ -6,6 +6,7 @@ LLM은 판단만 하고 JSON op를 돌려준다. 노트 만들기·고치기·�
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import re
@@ -179,7 +180,8 @@ class NoteStore:
         meta.update({k: v for k, v in op.meta.items() if v is not None})
         if op.type == "project" or op.project:
             meta["project"] = op.project or op.meta.get("project")
-        atomic_write_text(path, dump(meta, op.body))
+        text = _dump_op(meta, op.body)
+        atomic_write_text(path, text)
         self.ids[note_id] = path
         return self._applied("create", Note(note_id, path, meta, op.body), path, None, None)
 
@@ -205,7 +207,7 @@ class NoteStore:
                 meta[k] = v
         meta["modified"] = self._today()
         body = note.body if op.body is None else op.body
-        new_text = dump(meta, body)
+        new_text = _dump_op(meta, body)
         version = self._save_version(note.id, "update", note.path, text)
         atomic_write_text(note.path, new_text)
         return self._applied("update", Note(note.id, note.path, meta, body), note.path, None, version)
@@ -297,7 +299,10 @@ class NoteStore:
         return self._applied("restore", Note(note_id, target, meta, body), target, current, new_version)
 
     def apply(self, ops: list) -> Tuple[List[Applied], List[str]]:
-        """LLM op(dict) 목록을 하나씩 적용한다. 한 op의 OpError는 "<번호>: <이유>"로 남기고 계속한다."""
+        """LLM op(dict) 목록을 하나씩 적용한다. 한 op의 OpError는 "<번호>: <이유>"로 남기고 계속한다.
+        쓰기 OSError(디스크·드라이브 문제)는 다음 op도 실패할 가능성이 크므로 남은 op를 하지 않고 멈춘다.
+        이미 적용한 것을 잃지 않게 ApplyAborted(applied, errors)로 알린다. 부르는 쪽은 applied를 보고에 넣고
+        다시 낸다(단계 실패) (리뷰 3-8)."""
         applied: List[Applied] = []
         errors: List[str] = []
         for i, obj in enumerate(ops, 1):
@@ -306,6 +311,11 @@ class NoteStore:
                 applied.append(self.create(op) if isinstance(op, CreateOp) else self.update(op))
             except OpError as e:
                 errors.append(f"{i}: {e}")
+            except OSError as e:
+                errors.append(f"{i}: {type(e).__name__}: {e}")
+                if i < len(ops):
+                    errors.append(f"{i + 1}–{len(ops)}: 앞 쓰기 실패로 하지 않음")
+                raise ApplyAborted(applied, errors) from e
         return applied, errors
 
 
@@ -339,6 +349,23 @@ _ALL_FIELDS = sorted({k for v in ALLOWED_FIELDS.values() for k in v})
 
 class OpError(Exception):
     pass
+
+
+class ApplyAborted(Exception):
+    """apply 중 쓰기 OSError로 멈춤. applied는 이미 적용한 것, errors는 번호별 이유."""
+
+    def __init__(self, applied: List["Applied"], errors: List[str]):
+        super().__init__(errors[-1] if errors else "적용을 멈춤")
+        self.applied = applied
+        self.errors = errors
+
+
+def _dump_op(meta: dict, body: str) -> str:
+    """dump의 ValueError(쓸 수 없는 값)는 그 op만의 문제이므로 OpError로 바꾼다 (리뷰 3-8)."""
+    try:
+        return dump(meta, body)
+    except ValueError as e:
+        raise OpError(str(e)) from e
 
 
 @dataclass
@@ -402,8 +429,12 @@ def _check_value(key: str, v: object) -> None:
     if isinstance(v, list):
         if not all(isinstance(x, ok) and not isinstance(x, list) for x in v):
             raise OpError(f"meta.{key}: 리스트 안에는 글·숫자·참거짓만")
+        for x in v:
+            _check_value(key, x)
     elif not isinstance(v, ok):
         raise OpError(f"meta.{key}: 쓸 수 없는 값 ({type(v).__name__})")
+    elif isinstance(v, float) and not math.isfinite(v):
+        raise OpError(f"meta.{key}: 유한한 수가 아님 ({v!r})")
 
 
 def _check_meta(meta: object, allowed: Tuple[str, ...]) -> dict:

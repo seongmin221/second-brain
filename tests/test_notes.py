@@ -320,3 +320,34 @@ def test_move_tier_keeps_subfolder(store, brain):
     assert m.path == "important/swift/옵셔널.md" and (brain / m.path).exists()
     with pytest.raises(OpError):
         store.move_tier("20261201-sw01", "important")
+
+
+
+def test_non_finite_float_rejected():
+    """리뷰 3-8: inf·nan은 parse_op에서 OpError다(쓰기 단계의 ValueError로 남은 op를 버리지 않게)."""
+    for v in (float("inf"), float("nan")):
+        with pytest.raises(OpError):
+            parse_op({"op": "create", "type": "observation", "title": "t", "summary": "s", "body": "",
+                      "meta": {"weight": v}, "reason": "r"})
+
+
+def test_apply_stops_on_write_error_keeping_applied(store, brain, monkeypatch):
+    """리뷰 3-8: 쓰기 OSError면 남은 op는 하지 않고, 이미 적용한 것은 ApplyAborted로 돌려준다."""
+    import sb.notes
+    from sb.notes import ApplyAborted
+    real = sb.notes.atomic_write_text
+    calls = []
+
+    def flaky(path, text):
+        if str(path).endswith(".md"):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("디스크 가득")
+        real(path, text)
+    monkeypatch.setattr(sb.notes, "atomic_write_text", flaky)
+    ops = [{"op": "create", "type": "lesson", "title": f"t{i}", "summary": "s", "body": "", "meta": {},
+            "reason": "r"} for i in range(3)]
+    with pytest.raises(ApplyAborted) as e:
+        store.apply(ops)
+    assert [a.title for a in e.value.applied] == ["t0"] and e.value.errors[0].startswith("2: OSError")
+    assert len(calls) == 2
