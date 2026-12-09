@@ -303,3 +303,24 @@ def test_routine_runs_extract_with_fake_claude(tmp_path, monkeypatch):
     assert "--json-schema" in got["argv"] and got["argv"][got["argv"].index("--allowedTools") + 1] == "Read,Grep,Glob"
     assert "[1.0]" in got["stdin"] and "되돌리기 쉬운 쪽으로 하자" in got["stdin"] and got["env_sb_disable"] == "1"
     assert "단계 extract: ok 세션 1개, 만듦 1 · 고침 0 · 거부 0" in env.log_text()
+
+
+# ---- 리뷰 1-1·4: 제외 검토가 든 묶음의 관찰에 세션을 붙이지 않고, 경고는 거부로 세지 않는다 ----
+
+def test_exclusion_observation_has_no_guessed_session(cfg, excl):
+    excl.append(_exclusion(1))
+    write_inbox(cfg, "s1", [entry("user", "말")])  # 세션 하나 + 제외 검토가 한 묶음
+    ctx = make_ctx(cfg)
+    r = X.extract(ctx)
+    meta = parse((cfg.brain_root / "base" / "제외 관찰 틀린 노트.md").read_text())[0]
+    assert "sessions" not in meta
+    assert r.counts["rejected"] == 0 and r.counts["warnings"] == 1
+    assert ctx.report.notes == [] and any(l.startswith("추출 경고: ") for l in ctx.logs)
+
+
+def test_warning_not_counted_as_rejection(cfg):
+    write_inbox(cfg, "s1", [entry("user", "OBS-NOSESS 세션 빠뜨림"), entry("user", "BAD", minute=1)])
+    ctx = make_ctx(cfg)
+    r = X.extract(ctx)
+    assert (r.counts["rejected"], r.counts["warnings"], r.counts["created"]) == (1, 1, 1)
+    assert ctx.report.notes[-1]["text"] == "추출: 거부 1건 (로그 참고)"

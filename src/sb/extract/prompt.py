@@ -217,7 +217,8 @@ def build_prompt(chunk: Chunk, cfg: Config, today: str, examples: List[dict]) ->
 class Prepared:
     ops: List[dict]  # parse_op를 지난 op (update는 노트마다 하나로 접음)
     events: List[dict]  # usage 줄 {"ts", "id", "event"}
-    errors: List[str]
+    errors: List[str]  # 거부한 op·이벤트
+    warnings: List[str] = field(default_factory=list)  # 적용했지만 알릴 것
 
 
 def _fold(first: dict, later: dict) -> dict:
@@ -232,10 +233,10 @@ def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
     if not isinstance(data, dict) or not isinstance(data.get("ops"), list) \
             or not isinstance(data.get("applied", []), list):
         raise BadResponse(f"추출 응답 모양이 틀림: {type(data).__name__}")
-    errors: List[str] = []
+    errors: List[str] = []  # 거부: 그 op·이벤트를 적용하지 않음
+    warnings: List[str] = []  # 적용은 하지만 알릴 것 (리뷰 1-4: 거부로 세지 않는다)
     ops: List[dict] = []
     update_at: Dict[str, int] = {}
-    sids = chunk.sids()
     for i, obj in enumerate(data["ops"], 1):
         try:
             op = parse_op(obj)
@@ -250,10 +251,9 @@ def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
                 continue
             update_at[op.id] = len(ops)
         elif op.type == "observation" and not (op.meta or {}).get("sessions"):
-            if len(sids) == 1:  # 근거 세션이 분명할 때만 채운다(2c 패턴 생성이 서로 다른 세션을 센다)
-                raw["meta"] = {**(raw.get("meta") or {}), "sessions": sids}
-            else:
-                errors.append(f"op {i}: 관찰에 sessions가 없음 (적용은 함)")
+            # 근거 세션은 LLM이 밝힌다. 스크립트는 추측해 채우지 않는다: 묶음에는 제외 검토처럼 세션 줄이 아닌
+            # 근거도 들어가므로, 묶음의 세션을 붙이면 관계없는 세션이 패턴 근거로 세어진다 (리뷰 1-1)
+            warnings.append(f"op {i}: 관찰에 sessions가 없음")
         ops.append(raw)
     events: List[dict] = []
 
@@ -282,4 +282,4 @@ def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
                     add(e.get("ts"), str(e["note_id"]), "marked")
                 else:
                     errors.append(f"mark [{seg.no}.{line.n}]: 없는 노트 id ({e['note_id']})")
-    return Prepared(ops, events, errors)
+    return Prepared(ops, events, errors, warnings)

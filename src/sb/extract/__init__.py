@@ -67,9 +67,13 @@ def _commit(ctx: RunContext, marks: Marks, pending: dict, stats: Dict[str, int])
         ctx.log(f"추출 {a.action}: {a.note_id} {a.path}")
     for err in errors:
         ctx.log(f"추출 오류: {err}")
+    warnings = pending.get("warnings") or []
+    for w in warnings:
+        ctx.log(f"추출 경고: {w}")
     stats["created"] += created
     stats["updated"] += updated
     stats["rejected"] += len(errors)
+    stats["warnings"] += len(warnings)
     stats["events"] += len(pending.get("events") or [])
     stats["sessions"] += len({s["sid"] for s in pending.get("segments") or []})
 
@@ -78,7 +82,8 @@ def extract(ctx: RunContext) -> StepResult:
     """수집함 → 단기기억 (D68–D71, D76)."""
     cfg = ctx.cfg
     marks = read_marks(cfg)
-    stats: Dict[str, int] = {"sessions": 0, "created": 0, "updated": 0, "rejected": 0, "events": 0, "calls": 0}
+    stats: Dict[str, int] = {"sessions": 0, "created": 0, "updated": 0, "rejected": 0, "warnings": 0, "events": 0,
+                             "calls": 0}
     if marks.pending is not None:  # 앞 실행이 끊김: LLM을 다시 부르지 않고 저장된 판단부터 끝낸다
         ctx.log("추출: 앞 실행이 남긴 판단을 다시 적용")
         _commit(ctx, marks, marks.pending, stats)

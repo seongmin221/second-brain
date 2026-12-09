@@ -332,7 +332,7 @@ RESPONSE_SCHEMA = {"type": "object", "additionalProperties": False, "required": 
 - `marked`는 LLM에게 묻지 않는다. `sb-note mark --note <id>` 줄(`kind: note`, `note_kind: mark`, `note_id`)을 스크립트가 그대로 이벤트로 바꾼다(D79: 규칙으로 되는 것은 스크립트).
 
 **응답 검사** `prepare(data: dict, chunk, store) -> Prepared(ops, events, errors)`:
-- `ops`: `parse_op`가 거부한 것은 errors에 남기고 뺀다. 같은 노트를 고치는 update는 하나로 접는다. observation create에 `sessions`가 없으면, 묶음에 세션이 하나일 때만 그 sid를 넣는다(2c 패턴 생성이 "서로 다른 세션"을 센다). 세션이 여럿이면 추측하지 않고 적용하되 errors에 남긴다(프롬프트가 `sessions`를 넣으라고 한다).
+- `ops`: `parse_op`가 거부한 것은 errors에 남기고 뺀다. 같은 노트를 고치는 update는 하나로 접는다. observation create의 `sessions`는 LLM이 준 그대로 둔다. 없으면 추측해 채우지 않고 적용하되 warnings(거부가 아님)에 남긴다(리뷰 1-1·4).
 - `applied`: `ref`가 묶음의 새 줄이 아니거나 `note_id`가 `store.ids`에 없으면 errors. 맞으면 `{"ts": 그 줄의 ts, "id", "event": "applied"}`.
 - `marked`: 새 줄 중 mark 메모마다 `{"ts", "id": note_id, "event": "marked"}`. 없는 id면 errors.
 - 같은 이벤트 줄은 한 번만.
@@ -353,7 +353,7 @@ def test_schema_is_json_and_embeds_op_schema()
 def test_prepare_rejects_only_bad(data, errors)
 def test_prepare_folds_updates_same_note()       # 두 update → 하나, meta 합침, 마지막 body, reason 이음
 def test_marked_from_note_lines()                # mark 메모 → marked 이벤트, ts는 그 줄의 ts
-def test_observation_gets_sessions()
+def test_observation_sessions_never_guessed()   # 묶음 모양 × sessions 있음/없음 표
 ```
 
 - [ ] **Step 2–4:** 실패 확인 → 구현 → 통과
@@ -404,7 +404,7 @@ def test_oserror_raises_apply_aborted(store, monkeypatch)   # 두 번째 쓰기 
 7. 구간마다 `sessions[sid] = {"line": to, "head", "updated"}`, `pending = None` → `write_marks`(한 번).
 8. 끝: 거부한 op·이벤트가 있으면 `ctx.report.note("추출: 거부 n건 (로그 참고)")`. `MAX_CALLS`로 남긴 세션이 있으면 `ctx.report.note("추출: 남은 수집함 n세션, 다음 실행에서 이어서")`. 로그에는 묶음마다 세션 id·줄 범위·만듦/고침/거부 건수만.
 - `LlmError`·`StateError`는 그대로 낸다(단계 실패). 이미 끝낸 묶음은 표시가 옮겨져 있다.
-- 결과: `StepResult("ok", "세션 n개, 만듦 a · 고침 b · 거부 c", {"sessions", "created", "updated", "rejected", "events", "calls"})`.
+- 결과: `StepResult("ok", "세션 n개, 만듦 a · 고침 b · 거부 c", {"sessions", "created", "updated", "rejected", "warnings", "events", "calls"})`.
 
 - [ ] **Step 1: 실패하는 테스트** (가짜 `ctx.llm`: 프롬프트의 줄 번호를 보고 정해진 응답을 돌려주는 함수, `LlmResult`로 감쌈)
 
@@ -532,7 +532,7 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
 ## 2c에 넘기는 계약
 
 - usage를 합칠 때 같은 줄(`ts`·`id`·`event`가 같음)은 한 번으로 센다. 2a는 끊긴 뒤 다시 적용하면 같은 이벤트를 다시 덧붙인다(근거 줄의 `ts`를 써서 줄이 같다). 다른 기기에서 다시 돌면 다른 기기 파일에 들어가므로, 파일을 합친 뒤 센다.
-- 2a가 만드는 관찰 노트에는 `sessions`(세션 id 목록)가 있다. LLM이 빠뜨렸고 묶음에 세션이 여럿이면 없을 수 있다(로그에 남음).
+- 2a가 만드는 관찰 노트의 `sessions`는 LLM이 밝힌 근거 세션 id다. 스크립트는 추측해 채우지 않는다(리뷰 1-1). 제외 기록에서 나온 관찰처럼 근거가 세션 줄이 아니면 `sessions`가 없다. 2c 패턴 생성은 `sessions`가 없는 관찰을 "서로 다른 세션"으로 세지 않는다.
 - `state/extract/marks.json`은 2a만 쓴다(Task 10을 하면 `exclusions_seen` 키가 더해진다).
 
 ## 결정 (계획 승인, 매니저 경유 사용자 결정 2026-12-09)
@@ -556,5 +556,5 @@ def test_exclusion_observation_created(ctx, monkeypatch)  # 가짜 LLM observati
 | LLM 호출 단위 | 여러 세션의 새 줄을 글자 예산(60,000자)까지 묶어 한 번. 한 실행 20번까지 |
 | 이벤트 | `applied`는 LLM이 줄 번호와 함께, `marked`는 스크립트가 sb-note mark 줄에서. `ts`는 근거 줄의 `ts` |
 | 같은 노트 두 번 고침 | 한 판단 안에서는 하나로 접는다 |
-| 관찰의 `sessions` | 프롬프트가 넣게 한다. 없고 묶음에 세션이 하나면 스크립트가 넣는다 |
+| 관찰의 `sessions` | LLM이 근거 세션을 밝힌다. 스크립트는 채우지 않는다(리뷰 1-1) |
 | 프롬프트 | `src/sb/prompts/extract.md` 초안. 판단 기준은 데이터가 쌓인 뒤 맞춘다 |

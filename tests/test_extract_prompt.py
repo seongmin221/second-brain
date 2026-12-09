@@ -162,19 +162,24 @@ def test_events_applied_and_marked(setup):
     assert any(e.startswith("mark [1.3]: 없는 노트 id") for e in p.errors)
 
 
-def test_observation_gets_sessions(setup, tmp_path):
-    store, chunk, _, _ = setup
-    obs = _create(type="observation", meta={"weight": 2})
-    p = P.prepare({"ops": [obs], "applied": []}, chunk, store)
-    assert p.ops[0]["meta"] == {"weight": 2, "sessions": ["s1"]}
-    given = _create(type="observation", meta={"sessions": ["other"]})
-    assert P.prepare({"ops": [given], "applied": []}, chunk, store).ops[0]["meta"]["sessions"] == ["other"]
+# ---- 리뷰 1-1·4 불변식: 관찰의 sessions는 LLM이 준 그대로다(스크립트가 추측해 채우지 않음). 빠뜨리면 경고이지 거부가 아니다 ----
+
+_EXCL = {"stage": "extract", "action": "create", "title": "틀린 노트", "type": "lesson", "reason": "틀림"}
 
 
-def test_observation_sessions_not_guessed_for_multi_session_chunk(tmp_path):
+@pytest.mark.parametrize("layout", ["one", "multi", "exclusion_only", "one_with_exclusion"])
+@pytest.mark.parametrize("given", [None, ["s9"], ["a"]])
+def test_observation_sessions_never_guessed(tmp_path, layout, given):
     cfg = make_cfg(tmp_path)
     store = NoteStore(cfg.brain_root, RUN, NOW)
-    a, b = _sess(cfg, "a", 1), _sess(cfg, "b", 1)
-    chunk = P.make_chunks([(a, 0), (b, 0)])[0]
-    p = P.prepare({"ops": [_create(type="observation", meta={})], "applied": []}, chunk, store)
-    assert "sessions" not in p.ops[0]["meta"] and p.errors == ["op 1: 관찰에 sessions가 없음 (적용은 함)"]
+    sessions = {"one": [("a", 1)], "multi": [("a", 1), ("b", 1)], "exclusion_only": [],
+                "one_with_exclusion": [("a", 1)]}[layout]
+    chunks = P.make_chunks([(_sess(cfg, sid, n), 0) for sid, n in sessions])
+    chunk = chunks[0] if chunks else P.Chunk([])
+    if "exclusion" in layout:
+        chunk.new_exclusions = [_EXCL]
+    meta = {"weight": 1} if given is None else {"weight": 1, "sessions": given}
+    p = P.prepare({"ops": [_create(type="observation", meta=meta)], "applied": []}, chunk, store)
+    assert p.ops[0]["meta"] == meta  # 묶음의 세션을 붙이지 않는다
+    assert p.errors == []
+    assert p.warnings == ([] if given else ["op 1: 관찰에 sessions가 없음"])

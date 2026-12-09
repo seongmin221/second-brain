@@ -45,7 +45,8 @@ def write_inbox(cfg: Config, sid: str, entries: List[dict], *, tail: str = "") -
 
 
 # ---- 가짜 LLM: 새 줄의 지시 글로 판단을 정한다(같은 입력 → 같은 응답) ----
-#   "CREATE <type> <제목>"  → create (observation이면 sessions를 넣지 않음: 스크립트가 채움)
+#   "CREATE <type> <제목>"  → create (observation이면 그 세션 id를 sessions에: 프롬프트가 시키는 대로)
+#   "OBS-NOSESS <제목>"     → sessions를 빠뜨린 관찰
 #   "UPDATE <id> <본문>"    → update (body 바꿈)
 #   "APPLIED <id>"          → applied 이벤트(그 줄)
 #   "BAD"                   → 형식이 틀린 op
@@ -59,6 +60,7 @@ _NEW = re.compile(r"^\[(\d+)\.(\d+)\] \S+ [^:]+: (.*)$")
 
 def respond(prompt: str) -> dict:
     ops, applied = [], []
+    sids = dict(re.findall(r"^### 세션 (\d+): (\S+)$", prompt, re.M))
     new = prompt.split("#### 새 줄 (추출할 것)")[1:]
     for block in new:
         for line in block.split("\n### 세션")[0].splitlines():
@@ -67,9 +69,13 @@ def respond(prompt: str) -> dict:
                 continue
             ref, words = f"{m.group(1)}.{m.group(2)}", m.group(3).split(" ")
             if words[0] == "CREATE":
+                meta = {"weight": 1, "sessions": [sids[m.group(1)]]} if words[1] == "observation" else {}
                 ops.append({"op": "create", "type": words[1], "title": " ".join(words[2:]), "summary": "요약",
-                            "body": f"근거 {ref}\n", "meta": {"weight": 1} if words[1] == "observation" else {},
+                            "body": f"근거 {ref}\n", "meta": meta,
                             "reason": f"{ref}에서", "project": " ".join(words[2:]) if words[1] == "project" else None})
+            elif words[0] == "OBS-NOSESS":
+                ops.append({"op": "create", "type": "observation", "title": " ".join(words[1:]), "summary": "요약",
+                            "body": "", "meta": {"weight": 1}, "reason": f"{ref}에서", "project": None})
             elif words[0] == "UPDATE":
                 ops.append({"op": "update", "id": words[1], "meta": {"tags": ["고침"]},
                             "body": " ".join(words[2:]) + "\n", "reason": f"{ref}에서 고침"})
@@ -82,7 +88,7 @@ def respond(prompt: str) -> dict:
             if line.startswith("- ["):
                 title = line.split("] ", 1)[1].split(" (")[0]
                 ops.append({"op": "create", "type": "observation", "title": f"제외 관찰 {title}", "summary": "s",
-                            "body": "", "meta": {"weight": 1, "sessions": ["exclusion"]}, "reason": "제외에서",
+                            "body": "", "meta": {"weight": 1}, "reason": "제외에서",
                             "project": None})
     return {"ops": ops, "applied": applied}
 

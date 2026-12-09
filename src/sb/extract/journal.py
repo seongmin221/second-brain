@@ -46,7 +46,7 @@ def make_pending(prepared: Prepared, chunk: Chunk, store: NoteStore, run_id: str
             "segments": [{"sid": s.sid, "head": s.session.head, "from": s.start, "to": s.end}
                          for s in chunk.segments],
             "ops": prepared.ops, "ids": ids, "before": before, "events": prepared.events,
-            "errors": prepared.errors, "exclusions": list(exclusion_keys or [])}
+            "errors": prepared.errors, "warnings": prepared.warnings, "exclusions": list(exclusion_keys or [])}
 
 
 class PendingAborted(ApplyAborted):
