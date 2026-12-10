@@ -16,7 +16,7 @@ from sb.config import Config
 from sb.exclude import active_exclusions
 from sb.extract.sessions import Line, Session, archived_paths
 from sb.frontmatter import FrontmatterError
-from sb.notes import OP_SCHEMA, NoteStore, OpError, UpdateOp, parse_op
+from sb.notes import ALLOWED_FIELDS, OP_SCHEMA, SCRIPT_FIELDS, NoteStore, OpError, UpdateOp, parse_op
 from sb.project import project_name
 
 # 프롬프트 전체(지시문·제외 예시·맥락·새 줄)의 상한. 아래 조각 상한의 최악 합이 이 안에 들어오므로
@@ -225,6 +225,15 @@ def _render_exclusion(x: dict) -> str:
                         f"{x.get('reason') or '이유 없음'}", EXCLUSION_CHARS, "")
 
 
+def _render_fields() -> str:
+    """type별 허용 필드 표. 검증 기준(ALLOWED_FIELDS)에서 만들어 프롬프트와 검증이 어긋나지 않게 한다."""
+    rows = ["| type | 쓸 수 있는 필드 |", "| --- | --- |"]
+    for type_, fields in ALLOWED_FIELDS.items():
+        names = [f"`{f}`(최상위)" if f == "project" else f"`{f}`" for f in fields if f not in ("type", "summary")]
+        rows.append(f"| `{type_}` | {' · '.join(names)} |")
+    return "\n".join(rows)
+
+
 def build_prompt(chunk: Chunk, cfg: Config, today: str, examples: List[dict]) -> str:
     shown = examples[-EXCLUDED_EXAMPLES:]
     ex_text = "\n".join(_render_exclusion(x) for x in shown) if shown else "(없음)"
@@ -237,7 +246,8 @@ def build_prompt(chunk: Chunk, cfg: Config, today: str, examples: List[dict]) ->
     sessions = "\n\n".join(_render_segment(seg, cfg.brain_root) for seg in chunk.segments) or _NO_SESSIONS
     text = TEMPLATE.read_text(encoding="utf-8")
     for key, value in (("today", today), ("brain", str(cfg.brain_root)), ("exclusions", ex_text),
-                       ("new_exclusions", new_ex), ("sessions", sessions)):
+                       ("new_exclusions", new_ex), ("fields", _render_fields()),
+                       ("sessions", sessions)):
         text = text.replace("{{" + key + "}}", value)
     return text
 
@@ -275,6 +285,30 @@ def _fold(first: dict, later: dict) -> dict:
 _SESSION_TYPES = {"observation": "관찰", "correction": "교정"}  # 근거 세션(sessions)을 적는 type
 
 
+def _drop_foreign_fields(obj: object, store: NoteStore) -> Tuple[object, str, List[str]]:
+    """그 type에 없는 meta 필드를 뺀 op와 type, 뺀 키를 돌려준다. LLM이 다른 type의 필드(관찰의 sessions를 fact에,
+    일반 노트의 keywords를 관찰에)를 덧붙였다고 노트 전체를 버리면 내용을 잃는다(2026-12-10 첫 루틴 거부 7건).
+    스크립트 전용 필드·type·summary는 빼지 않는다: 잘못 쓴 것이라 parse_op·적용이 그대로 거부한다.
+    update의 type은 노트의 지금 type이다. 노트를 못 읽으면 건드리지 않는다(적용할 때 같은 이유로 거부된다)."""
+    if not isinstance(obj, dict) or not isinstance(obj.get("meta"), dict):
+        return obj, "", []
+    type_ = obj.get("type")
+    if obj.get("op") == "update":
+        try:
+            type_ = store.get(str(obj.get("id"))).meta.get("type")
+        except (KeyError, OpError, FrontmatterError, OSError, UnicodeDecodeError):
+            return obj, "", []
+    allowed = ALLOWED_FIELDS.get(str(type_))
+    if allowed is None:
+        return obj, "", []
+    keep = ("type", "summary") + SCRIPT_FIELDS
+    dropped = [k for k, v in obj["meta"].items() if k not in allowed and k not in keep and v is not None]
+    if not dropped:
+        return obj, str(type_), []
+    meta = {k: v for k, v in obj["meta"].items() if k not in dropped}
+    return {**obj, "meta": meta}, str(type_), dropped
+
+
 def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
     if not isinstance(data, dict) or not isinstance(data.get("ops"), list) \
             or not isinstance(data.get("applied", []), list):
@@ -284,6 +318,9 @@ def prepare(data: object, chunk: Chunk, store: NoteStore) -> Prepared:
     ops: List[dict] = []
     update_at: Dict[str, int] = {}
     for i, obj in enumerate(data["ops"], 1):
+        obj, type_, dropped = _drop_foreign_fields(obj, store)
+        if dropped:
+            warnings.append(f"op {i}: {type_} 노트에 쓸 수 없는 필드라 뺌: {', '.join(dropped)}")
         try:
             op = parse_op(obj)
         except OpError as e:

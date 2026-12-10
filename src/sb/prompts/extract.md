@@ -35,6 +35,12 @@ brain 저장소: {{brain}}
 - `applied`: 어떤 Claude 답변이 기존 노트의 지식·패턴을 근거로 작업하거나 결정했으면 그 노트 id와 근거 줄 번호(예: `2.15`)를 넣는다. 새 줄만 근거가 된다.
 - `create`의 `meta`에는 `id`·`tier`·`created`·`modified`를 넣지 않는다(스크립트가 정한다). `type`·`summary`는 최상위에 둔다.
 
+## type마다 쓸 수 있는 필드
+
+`meta`에는 그 type 줄의 필드만 넣는다. 다른 type의 필드를 덧붙이지 않는다(예: `sessions`는 관찰·교정에만, `keywords`는 관찰에 없다). 표에 없는 필드는 스크립트가 빼고 경고로 남긴다. `project`는 `meta`가 아니라 최상위에 둔다.
+
+{{fields}}
+
 ## 사용자가 보고에서 뺀 것 (이런 것은 만들지 않는다)
 
 {{exclusions}}

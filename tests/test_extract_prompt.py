@@ -275,3 +275,52 @@ def test_prepare_warns_correction_without_sessions(setup, meta, warn):
     p = P.prepare({"ops": [_create(type="correction", meta=meta)], "applied": []}, chunk, store)
     assert not [e for e in p.errors if not e.startswith("mark")] and p.ops[0]["meta"] == meta
     assert p.warnings == (["op 1: 교정에 sessions가 없음"] if warn else [])
+
+
+# ---- 그 type에 없는 meta 필드: 노트를 버리지 않고 그 필드만 빼고 경고한다 (2026-12-10 MacBook Pro 첫 루틴 거부 7건) ----
+
+@pytest.mark.parametrize("type_,meta,dropped,kept", [
+    ("fact", {"sessions": ["s1"], "tags": ["a"]}, "sessions", {"tags": ["a"]}),
+    ("reference", {"sessions": ["s1"]}, "sessions", {}),
+    ("rejected", {"sessions": ["s1"]}, "sessions", {}),
+    ("observation", {"weight": 1, "sessions": ["s1"], "keywords": ["k"]}, "keywords",
+     {"weight": 1, "sessions": ["s1"]}),
+])
+def test_prepare_drops_field_not_in_type(setup, type_, meta, dropped, kept):
+    store, chunk, _, _ = setup
+    p = P.prepare({"ops": [_create(type=type_, meta=meta)], "applied": []}, chunk, store)
+    assert [e for e in p.errors if not e.startswith("mark")] == []
+    assert p.ops[0]["meta"] == kept
+    assert p.warnings == [f"op 1: {type_} 노트에 쓸 수 없는 필드라 뺌: {dropped}"]
+    store.apply(p.ops)  # 뺀 뒤에는 적용도 거부되지 않는다
+
+
+def test_prepare_drops_field_not_in_type_update(setup):
+    store, chunk, _, _ = setup
+    note_id = store.create(CreateOp("observation", "관찰", "s", "", {"weight": 1, "sessions": ["s0"]}, "r")).note_id
+    p = P.prepare({"ops": [_update(note_id, meta={"keywords": ["k"], "weight": 2})], "applied": []}, chunk, store)
+    assert p.ops[0]["meta"] == {"weight": 2}
+    assert p.warnings == ["op 1: observation 노트에 쓸 수 없는 필드라 뺌: keywords"]
+    applied, errors = store.apply(p.ops)
+    assert errors == [] and store.get(note_id).meta["weight"] == 2
+
+
+@pytest.mark.parametrize("meta", [{"tier": "important"}, {"id": "x"}])
+def test_prepare_still_rejects_script_fields(setup, meta):
+    store, chunk, _, _ = setup
+    p = P.prepare({"ops": [_create(type="fact", meta=meta)], "applied": []}, chunk, store)
+    assert p.ops == [] and any(e.startswith("op 1: 스크립트 전용 필드") for e in p.errors)
+
+
+def test_prompt_lists_allowed_fields_per_type(tmp_path):
+    from sb.notes import ALLOWED_FIELDS, SCRIPT_FIELDS
+    cfg = make_cfg(tmp_path)
+    text = P.build_prompt(P.Chunk([]), cfg, TODAY, [])
+    assert "{{fields}}" not in text
+    for type_, fields in ALLOWED_FIELDS.items():
+        row = next(line for line in text.splitlines() if line.startswith(f"| `{type_}` |"))
+        for f in fields:
+            if f not in ("type", "summary") and f not in SCRIPT_FIELDS:
+                assert f"`{f}`" in row
+    obs = next(line for line in text.splitlines() if line.startswith("| `observation` |"))
+    assert "`keywords`" not in obs
