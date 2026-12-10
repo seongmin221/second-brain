@@ -154,7 +154,7 @@ Mac mini · seongmin(개인용)은 2026-12-09에 마쳤다. 남은 기기는 다
 | MacBook Air · user | | | | | |
 | MacBook Air · seongmin | | | | | |
 | Mac mini · user | | | | | |
-| MacBook Pro (회사) | | | | | |
+| MacBook Pro (회사) | 2026-12-10 (0.5.0, `177447b`) | 데스크탑 | 모두 OK (접근 판정만 앞 probe 없음) | 첫 probe 09:47 → 09:52 이전 확인 | 첫 루틴 10:04 `ran`(세션 35개). MDM 막힘 없음. JXA·`fileproviderctl` 6/6 일치(`false` 표본 없음). PyPI 정상. WORKS 로그아웃 판정은 미확인 |
 
 ## 테스트 환경 메모
 
