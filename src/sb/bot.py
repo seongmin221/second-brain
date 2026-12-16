@@ -28,7 +28,8 @@ from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
 from sb.lock import Lock, LockBusy
-from sb.link import CHECK, EYES, REPLY_SUBTYPES, Link, Reply, SlackLink, pending_replies, user_reply  # noqa: F401
+from sb.link import (CHECK, EYES, REPLY_SUBTYPES, ClaimBusy, Link, Reply, SlackLink,  # noqa: F401
+                     pending_replies, user_reply)
 from sb.messenger import MessengerError
 from sb.messenger.slack import SlackError, SlackMessenger
 from sb.notes import NoteStore
@@ -117,9 +118,16 @@ def link_of(env: Env, channel: Optional[str] = None, user: Optional[str] = None)
     return env.link
 
 
+def tag(key: str) -> str:
+    """로그용 메시지 이름. Works 키(W:<초>:<방>:<번호>)는 방 ID를 빼고 #번호만 (설계 6.2)."""
+    from sb.messenger.works_msg import parse_key
+    parsed = parse_key(key)
+    return f"#{parsed[2]}" if parsed else str(key)
+
+
 def _leave(env: Env, reply: Reply, why: str, result: str) -> str:
     """반영하지 않고 남긴다. 👀는 process_reply가 뗀다. 다음 catch_up·봇 훑기가 처리한다."""
-    env.log(f"답장 {reply.ts}: {result} ({why})")
+    env.log(f"답장 {tag(reply.ts)}: {result} ({why})")
     return result
 
 
@@ -168,7 +176,7 @@ def _apply(env: Env, reply: Reply, date: str, plan: Plan, lock: Optional[Lock]) 
            "errors": [r.text for r in results if r.kind == "error"] + list(plan.rejected),
            "summary": summary_text(results, plan)}
     append_jsonl(applied_path(cfg), row)
-    env.log(f"답장 {reply.ts}: 반영 (보고 {date}, 제외 {row['excluded']}, 되돌림 {row['undone']},"
+    env.log(f"답장 {tag(reply.ts)}: 반영 (보고 {date}, 제외 {row['excluded']}, 되돌림 {row['undone']},"
             f" 못 함 {len(row['errors'])}개)")
     return row
 
@@ -190,7 +198,7 @@ def process_reply(env: Env, reply: Reply) -> str:
         return _attempt(env, reply)
     mine = link.claim(reply)  # 이 시도가 👀를 달았는가
     if not mine and env.holder == "bot":
-        env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")
+        env.log(f"답장 {tag(reply.ts)}: skipped-other (다른 봇이 처리 중)")
         return "skipped-other"
     try:
         result = _attempt(env, reply)
@@ -229,8 +237,12 @@ def _attempt(env: Env, reply: Reply) -> str:
         row = _applied_row(cfg, reply.ts)  # lock 안에서 다시 본다
         result = "repaired" if row is not None else "applied"
         if row is None:
-            if link_of(env).claim_when == "late" and not link_of(env).claim(reply):
-                return _leave(env, reply, "다른 기기가 처리 중", "skipped-other")
+            if link_of(env).claim_when == "late":
+                try:
+                    if not link_of(env).claim(reply):
+                        return _leave(env, reply, "이미 완료 표시가 있음", "skipped-other")
+                except ClaimBusy:
+                    return _leave(env, reply, "다른 기기가 처리 중", "skipped-busy")
             try:
                 plan = interpret(env.llm, _report(env, date), reply.text, thread_history(cfg, reply.thread_ts))
             except LlmError as e:
@@ -271,7 +283,7 @@ def try_reply(env: Env, reply: Reply) -> str:
     try:
         return process_reply(env, reply)
     except MessengerError as e:
-        env.log(f"답장 {reply.ts}: 메신저 오류: {e}")
+        env.log(f"답장 {tag(reply.ts)}: 메신저 오류: {e}")
         return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
 
 
@@ -386,15 +398,25 @@ def handle_answer(env: Env, reply: Reply) -> str:
             env.log(f"질문 답 {q.qid}: skipped-busy")
             return "skipped-busy"
     try:
+        is_done = getattr(link, "is_done", None)
         if q.qid not in {o.qid for o in open_questions(env.cfg, on_error=env.log)}:
+            if callable(is_done) and is_done(reply):  # 이 답은 이미 처리했다(큐에 한 번 더 있었음): 글을 달지 않는다
+                return "already"
             link.notice(reply, "이미 처리됨")
             return "already"
         value = parse_choice(reply.text, q.options)
         if value is None:
+            if callable(is_done) and is_done(reply):
+                return "unclear"
             link.notice(reply, _choice_hint(len(q.options)))
             return "unclear"
-        if link.claim_when == "late" and not link.claim(reply):
-            return "skipped-other"
+        if link.claim_when == "late":
+            try:
+                if not link.claim(reply):
+                    return "already"
+            except ClaimBusy:
+                env.log(f"질문 답 {q.qid}: skipped-busy (다른 기기가 처리 중)")
+                return "skipped-busy"
         try:
             text = dispatch_answer(env.cfg, q.qid, value, by=reply.user, now=env.now())
         except Exception as e:  # 처리기 실패: dispatch_answer가 질문을 open으로 되돌렸다
@@ -417,7 +439,7 @@ def try_answer(env: Env, reply: Reply) -> str:
     try:
         return handle_answer(env, reply)
     except MessengerError as e:
-        env.log(f"질문 답 {reply.ts}: 메신저 오류: {e}")
+        env.log(f"질문 답 {tag(reply.ts)}: 메신저 오류: {e}")
         return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
 
 

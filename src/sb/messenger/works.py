@@ -114,7 +114,8 @@ class WorksMessenger:
         return w
 
     def _lookup(self, plain: str, mentioned: bool, parent_key: Optional[str], sent_at: int) -> Optional[dict]:
-        room = self._channel if parent_key is None else self.thread_rooms.get(parent_key)
+        room = self._channel if parent_key is None else (self.thread_rooms.get(parent_key)
+                                                         or self._room_from_parent(parent_key))
         if room is None:
             return None
         cursor: Optional[str] = None
@@ -134,6 +135,23 @@ class WorksMessenger:
                     return {**m, "channelId": room}
             if not cursor:
                 return None
+        return None
+
+    def _room_from_parent(self, parent_key: str) -> Optional[str]:
+        """원글을 채널에서 시각으로 찾아 threadChannelId (결과 불명인 첫 답글의 방)."""
+        parsed = parse_key(parent_key)
+        if parsed is None:
+            return None
+        try:
+            msgs, _ = self.api.list(self._channel, base_sec=parsed[0], count=50)
+        except WorksError:
+            return None
+        for m in msgs:
+            w = read_msg(m, self._channel)
+            if w is not None and w.id == parsed[2]:
+                if w.thread_room:
+                    self.thread_rooms[parent_key] = w.thread_room
+                return w.thread_room
         return None
 
     def send_text(self, text: str, thread: Optional[str] = None, mention: bool = True) -> str:

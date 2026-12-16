@@ -31,8 +31,41 @@ def test_other_live_marker_wins(works_world):
     w = works_world
     w.fake.says(f"처리 중 · other-mac · {w.reply_id}", thread=w.parent_id, sender="USB")
     llm = FakeLlm(EXCLUDE_1)
-    assert bot.process_reply(works_env(w, llm), works_reply(w)) == "skipped-other"
+    n = len(w.fake.room(w.room))
+    assert bot.process_reply(works_env(w, llm), works_reply(w)) == "skipped-busy"  # 다시 시도할 상태
     assert llm.calls == 0 and not lock_held(w) and applied_rows(w) == []
+    assert len(w.fake.room(w.room)) == n  # 남의 표시가 살아 있으면 내 표시를 달지 않는다
+
+
+def test_dead_device_marker_taken_over_after_stale(works_world):
+    w = works_world
+    w.fake.says(f"처리 중 · dead-mac · {w.reply_id}", thread=w.parent_id, sender="USB")
+    assert bot.process_reply(works_env(w), works_reply(w)) == "skipped-busy"
+    w.fake.advance(305)
+    assert bot.process_reply(works_env(w), works_reply(w)) == "skipped-busy"
+    w.fake.advance(300)
+    assert bot.process_reply(works_env(w), works_reply(w)) == "applied"
+
+
+def test_own_earlier_marker_counts_as_mine(works_world, monkeypatch):
+    """처리 표시를 단 뒤 다시 읽기가 일시 오류로 실패해도, 다음 시도는 내 앞 표시를 내 것으로 보고 처리한다."""
+    from sb.messenger.works_api import WorksError
+    from sb.messenger.works_link import WorksLink
+    w = works_world
+    reply = works_reply(w)
+    real = WorksLink.read_room
+    calls = {"n": 0}
+
+    def flaky(self, *a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:  # 표시를 단 뒤의 다시 읽기
+            raise WorksError("list", "server", 503, "no")
+        return real(self, *a, **k)
+    monkeypatch.setattr(WorksLink, "read_room", flaky)
+    assert bot.try_reply(works_env(w), reply) == "messenger-transient"
+    w.fake.advance(300)
+    assert bot.process_reply(works_env(w), reply) == "applied"
+    assert sum(1 for m in w.fake.room(w.room) if m["content"].startswith("처리 중")) == 2
 
 
 def test_stale_marker_is_taken_over(works_world):
@@ -173,8 +206,10 @@ def test_number_answer_dispatched_once(asked_works):
     last = w.fake.room(w.qroom)[-1]["content"]
     assert "→ 내리기 (내렸음)" in last and last.endswith(f"반영함 · {w.answer_id}")
     assert make_link(w).question_pending(w.q) == []
-    assert bot.handle_answer(works_env(w), w.answer) in ("already", "skipped-other")
+    n = len(w.fake.room(w.qroom))
+    assert bot.handle_answer(works_env(w), w.answer) == "already"  # 같은 답이 큐에 한 번 더 있었음
     assert w.handled == [("demote",)]
+    assert len(w.fake.room(w.qroom)) == n  # 이미 완료 줄이 있으면 "이미 처리됨"을 달지 않는다
 
 
 def test_second_answer_after_answered_says_already(asked_works):
@@ -227,3 +262,16 @@ def test_sweep_questions_skips_unclear_then_answers(tmp_path, asked_works):
     assert [q.qid for q in open_questions(w.cfg)] == []
     assert w.handled == [("keep",)]
     assert "1 또는 2로 답해 주세요" in "\n".join(m["content"] for m in w.fake.room(w.qroom))
+
+
+def test_bot_logs_have_no_room_ids(works_world):
+    w = works_world
+    logs = []
+    env = works_env(w)
+    env.log = logs.append
+    env.link.log = logs.append
+    w.fake.says(f"처리 중 · other-mac · {w.reply_id}", thread=w.parent_id, sender="USB")
+    bot.try_reply(env, works_reply(w))
+    w.fake.advance(700)
+    bot.try_reply(env, works_reply(w))
+    assert logs and not any(w.room in line or "CH" in line for line in logs)

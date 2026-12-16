@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import http.client
 import json
 import subprocess
 import threading
@@ -213,7 +214,7 @@ class WorksApi:
                 if err.fault:
                     self._fault(err)
                 raise err from None
-            except (urllib.error.URLError, OSError) as e:
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
                 reason = getattr(e, "reason", e)
                 refused = isinstance(reason, (ConnectionRefusedError,)) or "gaierror" in type(reason).__name__
                 self._note(op, None, t0, None)

@@ -113,3 +113,26 @@ def test_get_messenger_works(cfg_with, monkeypatch):
     monkeypatch.setattr("sb.messenger.works.read_token", lambda s: "t")
     m = get_messenger(cfg_with(WORKS_CONF))
     assert type(m).__name__ == "WorksMessenger" and m.channel() == "CH"
+
+
+def test_maybe_thread_reply_resolves_room_from_parent(m, fake, cfg_with, tmp_path):
+    parent = m.send_text("요약")
+    m.send_text("본문", thread=parent, mention=False)
+    fresh = WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sb_home=tmp_path / "sbhome")
+    fake.drop_after_create("thread")
+    key = fresh.send_text("되짚기", thread=parent)
+    assert parse_key(key)[1] == fake.thread_room_of(parse_key(parent)[2])
+    assert sum(1 for raw in fake.received if raw.endswith("되짚기")) == 1
+
+
+def test_incomplete_read_is_network_error(fake):
+    import http.client
+    real = fake.http
+
+    def broken(req, timeout=None):
+        real(req, timeout)
+        raise http.client.IncompleteRead(b"")
+    fake.api._opener = broken
+    with pytest.raises(WorksError) as e:
+        fake.api.post("CH", "x")
+    assert (e.value.kind, e.value.sent) == ("network", "maybe")

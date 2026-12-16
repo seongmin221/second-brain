@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 from sb.config import Config
-from sb.link import Reply
+from sb.link import ClaimBusy, Reply
 from sb.messenger import MessengerError
 from sb.messenger.works import WorksMessenger
 from sb.messenger.works_msg import WMsg, parse_key, read_msg
@@ -151,25 +151,46 @@ class WorksLink:
             raise MessengerError("Works 답장 키가 아님")
         return parsed[2]
 
+    def _live_markers(self, msgs: List[WMsg], rid: int) -> List[Tuple[int, int, str]]:
+        now = self.wallclock()
+        out = []
+        for w in msgs:
+            m = parse_marker(w.content) if self._ours(w) else None
+            if m is not None and m[1] == rid and now - w.sec < STALE:
+                out.append((w.sec, w.id, m[0]))
+        return out
+
+    def _thread_of(self, reply: Reply) -> List[WMsg]:
+        return self.read_room(reply.channel, max(0, (parse_key(reply.ts) or (0,))[0]))
+
+    def is_done(self, reply: Reply) -> bool:
+        return self._rid(reply) in self.done_ids(self._thread_of(reply))
+
     def claim(self, reply: Reply) -> bool:
+        """처리 표시를 단다. 완료 줄이 이미 있으면 False(할 일 없음).
+        다른 기기의 살아 있는 표시가 내 표시보다 앞서면 ClaimBusy(다음 훑기가 다시 한다). 같은 기기의 앞 표시는
+        내 것으로 본다(같은 기기 안은 lock이 차례를 정한다): 앞 시도가 끊겨도 이 기기가 이어서 한다."""
         rid = self._rid(reply)
+        msgs = self._thread_of(reply)
+        if rid in self.done_ids(msgs):
+            return False
+        if any(dev != self.device for _, _, dev in self._live_markers(msgs, rid)):
+            self.log(f"답장 {rid}: 다른 기기의 처리 표시가 살아 있음")
+            raise ClaimBusy(rid)
         mine = parse_key(self.messenger.post_in_thread(marker_text(self.device, rid), reply.thread_ts,
                                                        mention=False))
         if mine is None:  # pragma: no cover - post_in_thread는 늘 키를 준다
             return False
-        my_sec, _, my_id = mine
         self.sleep(SETTLE)
-        msgs = self.read_room(reply.channel, max(0, (parse_key(reply.ts) or (0,))[0]))
+        msgs = self._thread_of(reply)
         if rid in self.done_ids(msgs):
             return False
-        now = self.wallclock()
-        live = {(w.sec, w.id) for w in msgs
-                if self._ours(w) and (parse_marker(w.content) or ("", -1))[1] == rid and now - w.sec < STALE}
-        live.add((my_sec, my_id))
-        first = min(live)
-        if first != (my_sec, my_id):
+        live = self._live_markers(msgs, rid)
+        first_own = min([(s, i) for s, i, dev in live if dev == self.device] + [(mine[0], mine[2])])
+        if any((s, i) < first_own for s, i, dev in live if dev != self.device):
             self.log(f"답장 {rid}: 다른 기기의 처리 표시가 먼저 있음")
-        return first == (my_sec, my_id)
+            raise ClaimBusy(rid)
+        return True
 
     def unclaim(self, reply: Reply) -> None:
         """Works 표시는 뗄 수 없다. 완료 줄이 없으면 STALE 뒤 다른 시도가 이어받는다."""
@@ -267,12 +288,18 @@ class WorksPoller:
             if ref:
                 questions.append((ref, room or state["rooms"].get(ref)))
         unknown = [ref for ref, room in questions if not room]
-        if unknown:
-            self._discover(state, unknown)
+        reports = []
         for _, ref in recent_report_refs(self.cfg, today, self.days or CATCH_UP_DAYS):
             if parse_key(ref) is None:
                 continue
             room = self.link.messenger.thread_room(ref) or thread_room_of(self.cfg, ref) or state["rooms"].get(ref)
+            reports.append((ref, room))
+            if not room:  # 본문 보내기가 실패한 보고: 사용자가 답하면 채널에 threadChannelId가 생긴다
+                unknown.append(ref)
+        if unknown:
+            self._discover(state, unknown)
+        for ref, room in reports:
+            room = room or state["rooms"].get(ref)
             if room:
                 out.append(("reply", ref, room))
         for ref, room in questions:

@@ -23,6 +23,10 @@ CHECK = "white_check_mark"
 REPLY_SUBTYPES = ("thread_broadcast",)  # "채널(DM)에도 보내기"로 단 답장. message_changed·deleted 등은 무시 (리뷰 1-5)
 
 
+class ClaimBusy(Exception):
+    """다른 기기의 살아 있는 처리 표시가 먼저 있음. 답장은 남기고(skipped-busy) 다음 훑기가 다시 한다."""
+
+
 @dataclass
 class Reply:
     channel: str

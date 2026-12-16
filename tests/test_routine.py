@@ -1103,3 +1103,14 @@ def test_file_messenger_question_ref_recorded(env, steps_mod):
         return StepResult("ok")
     assert env.run(steps=[steps_mod.make("one", ask)]).status == "ran"
     assert question_ref(env.cfg, "demote-20261207-ab12")[0] == "file-1"
+
+
+def test_switch_to_works_asks_slack_question_fresh(works_env, steps_mod):
+    w = works_env
+    q = _works_question()
+    from sb.messenger import record_question, set_question_ref
+    record_question(w.cfg, q)
+    set_question_ref(w.cfg, q.qid, ref="1765850000.000100")  # Slack 때 보낸 글
+    assert w.run(steps=[steps_mod.make("one")]).status == "ran"
+    ref, _ = question_ref(w.cfg, q.qid)
+    assert parse_key(ref) is not None and "[질문 " in w.fake.room("CH")[-1]["content"]

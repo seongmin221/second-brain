@@ -65,9 +65,18 @@ def test_doctor_short_token_and_missing_member(works_doctor_world):
 def test_doctor_shows_fault_and_how_to_fix(works_doctor_world):
     w = works_doctor_world
     record_fault(w.cfg, WorksError("list", "auth", 401, "no"), NOW, w.sb_home)
+    w.token = "t" * 480  # 아직 고치지 않은 토큰
     bad = [l for l in works_cli.doctor(**w.kw) if l.startswith("FAIL")]
     assert any("auth" in l and "security add-generic-password -U -a second-brain -s "
-               "dev.second-brain.work.works-msg" in l for l in bad)
+               "dev.second-brain.work.works-msg" in l and "sb install" in l for l in bad)
+
+
+def test_doctor_clears_fault_after_token_fixed(works_doctor_world):
+    from sb.messenger.works_api import read_fault
+    w = works_doctor_world
+    record_fault(w.cfg, WorksError("list", "auth", 401, "no"), NOW, w.sb_home)
+    lines = works_cli.doctor(**w.kw)
+    assert all(l.startswith("OK") for l in lines) and read_fault(w.cfg, w.sb_home) is None
 
 
 def test_doctor_missing_fields(works_doctor_world):

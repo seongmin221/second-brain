@@ -563,7 +563,9 @@ def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenge
                 continue
             known = io(lambda: question_ref(cfg, q.qid), "질문 ref 읽기", (None, None))
             reask = getattr(messenger, "reask", None)
-            if callable(reask) and known and known[0]:  # Works: 같은 질문 글의 스레드에서 다시 묻는다 (사용자 결정)
+            from sb.messenger.works_msg import parse_key
+            # Works: 같은 질문 글의 스레드에서 다시 묻는다(사용자 결정). Slack 때 ref면 새로 묻는다
+            if callable(reask) and known and known[0] and parse_key(known[0]) is not None:
                 room = reask(q, known[0])
                 io(lambda: set_question_ref(cfg, q.qid, thread_room=room), "질문 ref 쓰기")
             else:

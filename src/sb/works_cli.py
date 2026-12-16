@@ -24,7 +24,7 @@ def _now() -> datetime:
 def keychain_hint(purpose: str) -> str:
     from sb.messenger.works_api import KEYCHAIN_ACCOUNT, works_service
     return (f'! read -rs T && security add-generic-password -U -a {KEYCHAIN_ACCOUNT} -s {works_service(purpose)} '
-            f'-w "$T"; unset T')
+            f'-w "$T"; unset T — 그다음 sb install을 다시 실행해 봇을 띄운다')
 
 
 def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory: Optional[Callable] = None,
@@ -34,7 +34,7 @@ def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory:
     from sb.bot import ACCESS_KEY, ACCESS_WINDOW
     from sb.config import SB_HOME
     from sb.messenger import MessengerError
-    from sb.messenger.works_api import WorksApi, read_fault, read_token, works_service
+    from sb.messenger.works_api import WorksApi, clear_fault, read_fault, read_token, works_service
     from sb.state import local_get
     token_reader = token_reader or read_token
     api_factory = api_factory or (lambda base, token: WorksApi(base, lambda: token))
@@ -67,6 +67,9 @@ def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory:
             members = api.members(str(conf["channel"]))
             ids = {str(m.get("userId")) for m in members}
             lines.append(ok(True, f"채널: 참여자 목록을 읽음 ({len(members)}명)"))
+            old = read_fault(cfg, sb_home)
+            if old and old.get("kind") in ("auth", "scope", "no-token"):  # 토큰을 고쳤다: 세션 시작 경고를 지운다
+                clear_fault(cfg, sb_home)
             for who, key in (("받는 사용자", "user"), ("보내는 계정", "sender")):
                 lines.append(ok(conf[key] in ids, f"멤버: {who}(messenger.{key})"
                                 + (" 있음" if conf[key] in ids else "가 채널 멤버가 아님 (채널에 초대)")))

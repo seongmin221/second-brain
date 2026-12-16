@@ -150,3 +150,15 @@ def test_failed_room_keeps_cursor(poll_world):
     w.fake.next_status("list", 500)
     assert w.poller.round(TODAY) == []
     assert [r.text for _, r in w.poller.round(TODAY)] == ["1번 제외"]
+
+
+def test_report_with_unknown_room_found_by_round(tmp_path):
+    w = PollWorld.__new__(PollWorld)
+    w.w = make_world(tmp_path, rooms_known=False)  # 요약은 갔지만 보고 JSON에 방이 없음. 사용자가 답함
+    w.fake, w.link = w.w.fake, make_link(w.w)
+    w.poller = WorksPoller(w.link, w.w.cfg)
+    jobs = []
+    for _ in range(2):
+        jobs += w.poller.round(TODAY)
+        w.fake.advance(30)
+    assert [(k, r.text) for k, r in jobs] == [("reply", "1번 제외. 틀림 / 2번 제외")]
