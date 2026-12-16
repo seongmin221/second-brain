@@ -9,7 +9,7 @@ from typing import List
 
 from sb.config import DEFAULT_CONFIG_PATH, LOG_DIR
 
-USAGE = "사용법: sb <hook|note|roots|install|routine|bot> ...\n"
+USAGE = "사용법: sb <hook|note|roots|install|routine|bot|works> ...\n"
 
 
 def _config_path() -> Path:
@@ -243,5 +243,8 @@ def main(argv: List[str]) -> int:
         return code
     if cmd == "bot":
         return _bot(args)
+    if cmd == "works":
+        from sb import works_cli
+        return works_cli.main(args)
     sys.stderr.write(USAGE)
     return 2

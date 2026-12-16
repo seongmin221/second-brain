@@ -288,6 +288,11 @@ def build_context(cfg: Optional[Config], cwd: Optional[Path], collection_off: bo
         ctx = render()
     if original > CONTEXT_LIMIT:
         warns.append(f"Second Brain: 세션 컨텍스트가 {original}자라 {CONTEXT_LIMIT}자에 맞춰 줄임")
+    if isinstance(cfg.messenger, dict) and cfg.messenger.get("type") == "works":
+        from sb.messenger.works_api import fault_warning  # 파일만 읽는다(네트워크 없음, 설계 6.10)
+        fault = fault_warning(cfg, sb_home)
+        if fault:
+            warns.append(fault)
     return ctx, warns
 
 

@@ -774,7 +774,7 @@ def test_members_prints_ids_without_logging(works_cli_world, capsys):
 - [ ] **Step 3:** 구현한다.
 - [ ] **Step 4:** `docs/notes/works-setup.md`를 쓴다. `slack-setup.md`의 모양으로, 설계 7절의 순서를 따른다. 회사 주소와 ID는 `<API 주소>` 같은 자리표시로 둔다. 4절의 Keychain 명령과 "128자 잘림" 주의도 넣는다.
 - [ ] **Step 5:** `.venv/bin/python -m pytest -q`. Expected: 전부 PASS
-- [ ] **Step 6:** `grep -rnE "navercorp|worksmobile|[0-9a-f]{8}-[0-9a-f]{4}-" src tests docs` 결과가 비어 있는지 확인한다(사내 주소·ID가 없음).
+- [ ] **Step 6:** `git diff <브랜치 시작> | grep -nE "https?://"`로 더한 주소가 `example.invalid`·공개 주소뿐인지 확인한다(사내 주소·ID가 없음).
 - [ ] **Step 7:** `git add -A src tests docs && git commit -m "feat: Works 고장 알림(세션 시작·doctor), sb works members·send-test, 설치 안내"`
 
 ---

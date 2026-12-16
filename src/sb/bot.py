@@ -860,7 +860,11 @@ def main(args: List[str]) -> int:
         sys.stderr.write(f"sb bot: {e}\n")
         return 0
     if args[0] == "doctor":
-        lines = doctor(cfg)
+        if isinstance(cfg.messenger, dict) and cfg.messenger.get("type") == "works":
+            from sb import works_cli
+            lines = works_cli.doctor(cfg)
+        else:
+            lines = doctor(cfg)
         sys.stdout.write("\n".join(lines) + "\n")
         return 0 if all(line.startswith("OK") for line in lines) else 1
     kind = cfg.messenger.get("type") if isinstance(cfg.messenger, dict) else None
