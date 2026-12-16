@@ -21,7 +21,7 @@ from sb.frontmatter import FrontmatterError, parse
 from sb.config import SB_HOME, Config
 from sb.lock import ROUTINE_TTL, Lock, LockBusy, acquire
 from sb.messenger import (Messenger, MessengerError, NullMessenger, Question, get_messenger, mark_asked,
-                          open_questions, question_asked, record_question)
+                          open_questions, question_asked, question_ref, record_question, set_question_ref)
 from sb.notes import NoteStore
 from sb.report import Report
 from sb.session_start import call_within
@@ -501,8 +501,10 @@ def _finish(cfg: Config, now: datetime, today: str, run_id: str, lock: Lock, rep
                 messenger.send_file(path, thread=ref)  # 네트워크: 저장소 멈춤으로 보지 않는다
             except (MessengerError, OSError) as e:
                 log(f"메신저 오류(무시): {type(e).__name__}: {e}")
+            room_of = getattr(messenger, "thread_room", None)  # Works: 본문 답글이 만든 스레드 방 (설계 6.3)
+            room = room_of(ref) if callable(room_of) else None
             try:
-                io(lambda: report.add_message_ref(ref), "message_ref 쓰기")  # type: ignore[union-attr]
+                io(lambda: report.add_message_ref(ref, room), "message_ref 쓰기")  # type: ignore[union-attr]
             except Exception as e:
                 log(f"message_ref를 쓰지 못함: {type(e).__name__}: {e}")
     _send_questions(cfg, today, ctx, messenger, ref, log, io)
@@ -559,7 +561,15 @@ def _send_questions(cfg: Config, today: str, ctx: Optional[RunContext], messenge
             asked = io(lambda: question_asked(cfg, q.qid), "질문 기록 읽기")
             if not io.ok or today in (asked or []):  # type: ignore[operator]
                 continue
-            messenger.ask(q, thread=thread)
+            known = io(lambda: question_ref(cfg, q.qid), "질문 ref 읽기", (None, None))
+            reask = getattr(messenger, "reask", None)
+            if callable(reask) and known and known[0]:  # Works: 같은 질문 글의 스레드에서 다시 묻는다 (사용자 결정)
+                room = reask(q, known[0])
+                io(lambda: set_question_ref(cfg, q.qid, thread_room=room), "질문 ref 쓰기")
+            else:
+                ref = messenger.ask(q, thread=thread)
+                if ref:
+                    io(lambda: set_question_ref(cfg, q.qid, ref=ref), "질문 ref 쓰기")
             io(lambda: mark_asked(cfg, q.qid, today), "질문 기록 쓰기")
             log(f"질문 보냄: {q.qid}")
         except (MessengerError, OSError, StateError) as e:

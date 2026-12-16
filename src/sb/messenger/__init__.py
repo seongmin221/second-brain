@@ -199,6 +199,39 @@ def answered_questions(cfg: Config, kinds: Collection[str],
     return out
 
 
+def set_question_ref(cfg: Config, qid: str, ref: Optional[str] = None, thread_room: Optional[str] = None) -> None:
+    """질문 글의 메시지 ref와 (Works) 스레드 방을 적는다. 준 값만 덮어쓴다."""
+    path = _question_path(cfg, qid)
+    data = read_json(path)
+    if data is None:
+        return
+    changed = False
+    for k, v in (("message_ref", ref), ("thread_room", thread_room)):
+        if v and data.get(k) != v:
+            data[k] = v
+            changed = True
+    if changed:
+        write_json(path, data)
+
+
+def question_ref(cfg: Config, qid: str) -> Tuple[Optional[str], Optional[str]]:
+    data = read_json(_question_path(cfg, qid)) or {}
+    ref, room = data.get("message_ref"), data.get("thread_room")
+    return (str(ref) if ref else None, str(room) if room else None)
+
+
+def find_question_by_ref(cfg: Config, ref: str, on_error: Optional[Callable[[str], None]] = None
+                         ) -> Optional[Question]:
+    """질문 글 ref로 질문을 찾는다(status와 상관없이)."""
+    for d in _load_all(cfg, on_error):
+        if ref and d.get("message_ref") == ref:
+            try:
+                return question_from_dict(d)
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
 def load_question(cfg: Config, qid: str) -> Optional[Question]:
     data = read_json(_question_path(cfg, qid))
     return question_from_dict(data) if data else None

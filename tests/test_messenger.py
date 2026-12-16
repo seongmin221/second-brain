@@ -166,3 +166,16 @@ def test_answered_questions(tmp_path):
     assert [(q.qid, a["value"], a["by"]) for q, a in got] == [("demote-20261207-bbbb", "yes", "U1")]
     assert {q.qid for q, _ in m.answered_questions(cfg, ("demote", "promote_full"))} == {
         "demote-20261207-bbbb", "promote_full-20261207-cccc"}
+
+
+def test_question_ref_saved_and_found(tmp_path):
+    from sb.config import Config
+    from sb.messenger import Question, find_question_by_ref, question_ref, record_question, set_question_ref
+    cfg = Config("work", "d", tmp_path / "brain", None)
+    q = Question("demote-20261216-ab12", "demote", "X?", (("demote", "내리기"), ("keep", "유지")))
+    record_question(cfg, q)
+    assert question_ref(cfg, q.qid) == (None, None)
+    set_question_ref(cfg, q.qid, ref="W:1:CH:5")
+    set_question_ref(cfg, q.qid, thread_room="thr2")
+    assert question_ref(cfg, q.qid) == ("W:1:CH:5", "thr2")
+    assert find_question_by_ref(cfg, "W:1:CH:5").qid == q.qid and find_question_by_ref(cfg, "W:9:CH:9") is None
