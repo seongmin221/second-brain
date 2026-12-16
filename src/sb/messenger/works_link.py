@@ -189,6 +189,18 @@ class WorksLink:
         except MessengerError as e:
             self.log(f"안내를 보내지 못함: {e}")
 
+    def question_pending(self, q) -> List[Reply]:
+        """질문 글 스레드의 완료 줄 없는 사용자 글. 방을 모르고 찾지도 못하면 []."""
+        from sb.messenger import question_ref
+        ref, room = question_ref(self.cfg, q.qid)
+        if not ref:
+            return []
+        room = room or self.room_of(ref)
+        if not room:
+            return []
+        parsed = parse_key(ref)
+        return self.replies_in(self.read_room(room, parsed[0] if parsed else 0), ref)
+
     def pending(self, parent_ref: str) -> List[Reply]:
         room = self.room_of(parent_ref)
         if not room:

@@ -340,9 +340,110 @@ def catch_up(ctx: RunContext) -> StepResult:
     return StepResult("ok", text, counts)
 
 
+# ---- 질문 번호 답 (Works, 설계 6.7) ----
+
+def parse_choice(text: str, options) -> Optional[str]:
+    """답 글 → 선택지 value. 1..n 번호 또는 선택지 이름과 똑같은 글. 아니면 None. LLM을 쓰지 않는다."""
+    t = str(text or "").strip()
+    opts = list(options or [])
+    if t.isdigit():
+        n = int(t)
+        return opts[n - 1][0] if 1 <= n <= len(opts) else None
+    for value, label in opts:
+        if t == label:
+            return value
+    return None
+
+
+_RO = {1: "로", 2: "로", 3: "으로", 4: "로", 5: "로", 6: "으로", 7: "로", 8: "로", 9: "로", 0: "으로"}
+
+
+def _choice_hint(n: int) -> str:
+    nums = [str(i) for i in range(1, n + 1)]
+    if n <= 1:
+        return "1로 답해 주세요"
+    head = ", ".join(nums[:-1])
+    return f"{head} 또는 {nums[-1]}{_RO[n % 10]} 답해 주세요"
+
+
+def handle_answer(env: Env, reply: Reply) -> str:
+    """질문 스레드의 번호 답: 질문 찾기 → 접근 → lock → open인가 → 번호 → 처리 표시 → dispatch_answer → 결과 글.
+    결과: answered, unclear, already, ignored, skipped-access, skipped-busy, skipped-other, failed.
+    접근·lock으로 막히면 글을 달지 않는다(완료 줄이 생기면 다시 시도하지 않으므로). 다음 훑기가 다시 한다."""
+    from sb.messenger import dispatch_answer, find_question_by_ref, open_questions
+    link = link_of(env)
+    q = find_question_by_ref(env.cfg, reply.thread_ts)
+    if q is None:
+        return "ignored"
+    if env.access_ok is not None and not env.access_ok():
+        env.log(f"질문 답 {q.qid}: skipped-access")
+        return "skipped-access"
+    owned = None
+    if env.acquire is not None:
+        try:
+            owned = env.acquire()
+        except LockBusy:
+            env.log(f"질문 답 {q.qid}: skipped-busy")
+            return "skipped-busy"
+    try:
+        if q.qid not in {o.qid for o in open_questions(env.cfg, on_error=env.log)}:
+            link.notice(reply, "이미 처리됨")
+            return "already"
+        value = parse_choice(reply.text, q.options)
+        if value is None:
+            link.notice(reply, _choice_hint(len(q.options)))
+            return "unclear"
+        if link.claim_when == "late" and not link.claim(reply):
+            return "skipped-other"
+        try:
+            text = dispatch_answer(env.cfg, q.qid, value, by=reply.user, now=env.now())
+        except Exception as e:  # 처리기 실패: dispatch_answer가 질문을 open으로 되돌렸다
+            env.log(f"질문 답 {q.qid}: failed ({type(e).__name__}: {e})")
+            link.notice(reply, f"처리하지 못함: {type(e).__name__}: {e}. 다시 답해 주세요")
+            return "failed"
+    finally:
+        if owned is not None:
+            owned.release()
+    if text == "이미 처리됨":
+        link.notice(reply, text)
+        return "already"
+    label = dict(q.options).get(value, value)
+    link.finish(reply, f"→ {label} ({text})", repaired=False)
+    env.log(f"질문 답 {q.qid}: answered ({value})")
+    return "answered"
+
+
+def try_answer(env: Env, reply: Reply) -> str:
+    try:
+        return handle_answer(env, reply)
+    except MessengerError as e:
+        env.log(f"질문 답 {reply.ts}: 메신저 오류: {e}")
+        return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
+
+
 def sweep_questions(env: Env, link) -> Tuple[int, int]:
-    """Works 질문 답 훑기 (Task 7에서 채운다)."""
-    return 0, 0
+    """open 질문마다 완료 줄 없는 답을 차례로 본다. 반영되거나 막히면 그 질문은 거기서 멈춘다. (답한 수, 미룬 수)."""
+    from sb.messenger import open_questions
+    answered = deferred = 0
+    for q in open_questions(env.cfg, on_error=env.log):
+        try:
+            replies = link.question_pending(q)
+        except MessengerError as e:
+            env.log(f"질문 {q.qid} 스레드를 읽지 못함: {e}")
+            if getattr(e, "transient", False):
+                deferred += 1
+            continue
+        for reply in replies:
+            result = try_answer(env, reply)
+            if result == "answered":
+                answered += 1
+                break
+            if result in RETRY_STATES:
+                deferred += 1
+                break
+            if result not in ("unclear", "already"):
+                break
+    return answered, deferred
 
 
 # ---- 버튼 답 ----

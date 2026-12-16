@@ -115,3 +115,115 @@ def test_catch_up_works_read_error_continues(works_world):
     w.fake.next_status("list", 500)
     result, _ = run_works_catch_up(w)
     assert result.status == "ok" and result.counts["deferred"] == 1
+
+
+# ---- Task 7: 질문 번호 답 ----
+
+import sys  # noqa: E402
+
+import sb.messenger as messenger_mod  # noqa: E402
+from sb.messenger import Question, open_questions, record_question, set_question_ref  # noqa: E402
+from sb.messenger.works_msg import parse_key  # noqa: E402
+
+QID = "demote-20261207-ab12"
+
+
+@pytest.fixture
+def asked_works(tmp_path, monkeypatch):
+    w = make_world(tmp_path, reply=None)
+    calls = []
+    mod = type(sys)("fake_works_handlers")
+
+    def handler(cfg_, q, value, now):
+        calls.append((value,))
+        if value == "boom":
+            raise RuntimeError("처리기 오류")
+        return "내렸음"
+    mod.h = handler
+    monkeypatch.setitem(sys.modules, "fake_works_handlers", mod)
+    monkeypatch.setitem(messenger_mod.ANSWER_HANDLERS, "demote", "fake_works_handlers:h")
+    q = Question(QID, "demote", "X를 내릴까요?", (("demote", "내리기"), ("keep", "유지")), {})
+    record_question(w.cfg, q)
+    ref = w.m.ask(q)
+    set_question_ref(w.cfg, QID, ref=ref)
+    w.q, w.qref, w.qid_msg = q, ref, parse_key(ref)[2]
+    w.handled = calls
+
+    def answer(text):
+        msg = w.fake.says(text, thread=w.qid_msg)
+        w.qroom = w.fake.thread_room_of(w.qid_msg)
+        w.answer_id = int(msg["messageId"])
+        w.fake.advance(3)
+        (w.answer,) = [r for r in make_link(w).question_pending(q) if r.ts.endswith(f"{w.answer_id:010d}")]
+        return w
+    w.with_answer = answer
+    return answer("1")
+
+
+@pytest.mark.parametrize("text,value", [("1", "demote"), (" 2 ", "keep"), ("유지", "keep"), ("3", None),
+                                        ("음", None), ("0", None)])
+def test_parse_choice(text, value):
+    assert bot.parse_choice(text, (("demote", "내리기"), ("keep", "유지"))) == value
+
+
+def test_number_answer_dispatched_once(asked_works):
+    w = asked_works
+    assert bot.handle_answer(works_env(w), w.answer) == "answered"
+    assert w.handled == [("demote",)]
+    last = w.fake.room(w.qroom)[-1]["content"]
+    assert "→ 내리기 (내렸음)" in last and last.endswith(f"반영함 · {w.answer_id}")
+    assert make_link(w).question_pending(w.q) == []
+    assert bot.handle_answer(works_env(w), w.answer) in ("already", "skipped-other")
+    assert w.handled == [("demote",)]
+
+
+def test_second_answer_after_answered_says_already(asked_works):
+    w = asked_works
+    bot.handle_answer(works_env(w), w.answer)
+    w.with_answer("2")
+    assert bot.handle_answer(works_env(w), w.answer) == "already"
+    assert "이미 처리됨" in w.fake.room(w.qroom)[-1]["content"] and w.handled == [("demote",)]
+
+
+def test_unclear_answer_asks_again(asked_works):
+    w = asked_works.with_answer("글쎄")
+    assert bot.handle_answer(works_env(w), w.answer) == "unclear"
+    last = w.fake.room(w.qroom)[-1]["content"]
+    assert "1 또는 2로 답해 주세요" in last and last.endswith(f"확인함 · {w.answer_id}")
+    assert [q.qid for q in open_questions(w.cfg)] == [QID]
+
+
+def test_answer_access_skipped_without_notice(asked_works):
+    w = asked_works
+    n = len(w.fake.room(w.qroom))
+    assert bot.handle_answer(works_env(w, access=False), w.answer) == "skipped-access"
+    assert len(w.fake.room(w.qroom)) == n and w.handled == []
+
+
+def test_answer_handler_error_reopens(asked_works, monkeypatch):
+    w = asked_works
+
+    def boom(cfg_, q, value, now):
+        raise RuntimeError("처리기 오류")
+    sys.modules["fake_works_handlers"].h = boom
+    assert bot.handle_answer(works_env(w), w.answer) == "failed"
+    assert "처리하지 못함" in w.fake.room(w.qroom)[-1]["content"]
+    assert [q.qid for q in open_questions(w.cfg)] == [QID] and not lock_held(w)
+
+
+def test_catch_up_answers_before_questions_resent(asked_works):
+    result, ctx = run_works_catch_up(asked_works)
+    assert result.counts["answered"] == 1 and not open_questions(asked_works.cfg)
+
+
+def test_sweep_questions_skips_unclear_then_answers(tmp_path, asked_works):
+    w = asked_works
+    w.fake.rooms[w.qroom].clear()  # 첫 답 "1"을 지우고 다시 답한다
+    w.with_answer("글쎄")
+    w.fake.says("2", thread=w.qid_msg)
+    w.fake.advance(3)
+    env = works_env(w)
+    assert bot.sweep_questions(env, env.link) == (1, 0)
+    assert [q.qid for q in open_questions(w.cfg)] == []
+    assert w.handled == [("keep",)]
+    assert "1 또는 2로 답해 주세요" in "\n".join(m["content"] for m in w.fake.room(w.qroom))
