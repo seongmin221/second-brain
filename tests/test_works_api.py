@@ -173,3 +173,29 @@ def test_members_and_token(fake):
     with pytest.raises(WorksError) as e:
         read_token("svc", run=lambda *a, **k: P())
     assert e.value.kind == "no-token" and e.value.fault
+
+
+def test_window_count_is_thread_safe(fake, monkeypatch):
+    import threading
+    api = fake.api
+    real_used = api._used
+
+    def slow_used(now):  # 셈과 기록 사이에 다른 스레드가 끼어들 틈을 만든다
+        n = real_used(now)
+        threading.Event().wait(0.001)
+        return n
+    monkeypatch.setattr(api, "_used", slow_used)
+    ok, bad = [], []
+
+    def call():
+        try:
+            api._slot("list", False, False)
+            ok.append(1)
+        except WorksError:
+            bad.append(1)
+    ts = [threading.Thread(target=call) for _ in range(30)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert len(ok) == 18 and len(bad) == 12

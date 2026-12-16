@@ -23,7 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from sb.config import LOG_DIR, Config
+from sb.config import LOG_DIR, SB_HOME, Config
 from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
@@ -633,9 +633,9 @@ class Bot:
 
     # ---- 점검 한 번 ----
 
-    def tick(self) -> None:
+    def _probe(self, now: datetime) -> None:
+        """probe를 쓰고(시간 제한 안에서) 접근을 판정한다."""
         from sb.session_start import call_within
-        now = self._clock()
         try:
             finished, _ = call_within(lambda: self._write_probe(self.cfg, now, self._sb_home), self._probe_budget,
                                       name="sb-bot-probe")
@@ -644,6 +644,10 @@ class Bot:
         except Exception as e:
             self.log(f"probe를 쓰지 못함: {type(e).__name__}: {e}")
         self._check(now)
+
+    def tick(self) -> None:
+        now = self._clock()
+        self._probe(now)
         ok = self.accessible(now)
         if ok and self.client is None:
             try:
@@ -737,6 +741,102 @@ class Bot:
             self._sleep(CHECK_INTERVAL)
 
 
+# ---- Works 상주 봇 (설계 6.5) ----
+
+POLL_INTERVAL = 30  # Works 한 바퀴 주기 (사용자 결정: 30초 고정)
+
+
+class WorksBot(Bot):
+    """30초마다 한 바퀴 읽고, CHECK_INTERVAL마다 probe를 쓴다. 접근 창 안에서만 읽는다(Slack 봇의 연결과 같은 자리).
+    접근 창에 처음 들어오면 최근 보고·질문 스레드를 한 번 훑는다(밀린 답장)."""
+
+    def __init__(self, cfg: Config, messenger, *, poller=None, link=None, **kw):
+        from sb.messenger.works_link import WorksLink, WorksPoller
+        super().__init__(cfg, messenger, "", **kw)
+        self.link = link or WorksLink(messenger, cfg, device=cfg.device, log=self.log)
+        self.poller = poller or WorksPoller(self.link, cfg)
+        self.active = False
+        self._last_probe: Optional[datetime] = None
+
+    def env(self) -> Env:
+        e = super().env()
+        e.api = None
+        e.link = self.link
+        return e
+
+    def tick(self) -> None:
+        now = self._clock()
+        probed = self._last_probe is None or (now - self._last_probe).total_seconds() >= CHECK_INTERVAL
+        if probed:
+            self._last_probe = now
+            self._probe(now)
+        if not self.accessible(now):
+            if self.active:
+                self.log("드라이브 접근이 확인되지 않아 Works 확인을 멈춤")
+            self.active = False
+            return
+        if not self.active:
+            self.active = True
+            self.log("Works 확인을 시작함 (30초마다)")
+            self._sweep_later()
+        elif probed and self.retry:
+            self._sweep_later()
+        try:
+            jobs = self.poller.round(now.date().isoformat())
+        except Exception as e:  # 한 바퀴의 실패로 봇이 멈추지 않는다
+            self.log(f"폴링 실패: {type(e).__name__}: {e}")
+            return
+        for kind, reply in jobs:
+            self.enqueue(("reply" if kind == "reply" else "answer", reply))
+
+    def _do(self, job: tuple) -> None:
+        kind, arg = job
+        if kind not in ("answer", "sweep"):
+            return super()._do(job)
+        try:
+            if kind == "answer":
+                if try_answer(self.env(), arg) in RETRY_STATES:
+                    self.retry = True
+                return
+            env = self.env()
+            done, deferred = sweep(env, self.channel, self.user, self._clock().date().isoformat(),
+                                   parked=self.parked)
+            answered, later = sweep_questions(env, self.link)
+            self.log(f"훑기: 답장 {done}개 반영, {deferred}개 미룸, 질문 답 {answered}개")
+            if deferred or later:
+                self.retry = True
+        except Exception as e:
+            self.log(f"작업 실패 ({kind}): {type(e).__name__}: {e}")
+
+    def run_forever(self) -> None:
+        import threading
+        threading.Thread(target=self._worker, name="sb-bot-worker", daemon=True).start()
+        while True:
+            self.tick()
+            self._sleep(POLL_INTERVAL)
+
+
+def _run_works(cfg: Config, log: Callable[[str], None]) -> int:
+    from sb.messenger import works as wmod
+    from sb.messenger.works_api import WorksError, record_fault, works_service
+    try:
+        wmod.read_token(works_service(cfg.purpose))  # 토큰이 없으면 고칠 때까지 다시 뜨지 않는다
+        messenger = wmod.WorksMessenger(cfg, sb_home=SB_HOME, log=log)
+    except MessengerError as e:
+        log(f"Works 설정이 덜 돼 끝남: {e}")
+        if isinstance(e, WorksError):
+            record_fault(cfg, e, _now(), SB_HOME)
+        sys.stderr.write(f"sb bot: {e}\n")
+        return 0
+    try:
+        log(f"시작: {cfg.purpose}/{cfg.device} (Works)")
+        WorksBot(cfg, messenger, log=log, sb_home=SB_HOME).run_forever()
+    except Exception as e:
+        log(f"봇이 멈춤: {type(e).__name__}: {e}")
+        return 1
+    return 1
+
+
 def _config_path() -> Path:
     import os
 
@@ -763,8 +863,11 @@ def main(args: List[str]) -> int:
         lines = doctor(cfg)
         sys.stdout.write("\n".join(lines) + "\n")
         return 0 if all(line.startswith("OK") for line in lines) else 1
-    if not isinstance(cfg.messenger, dict) or cfg.messenger.get("type") != "slack":
-        log("메신저가 Slack이 아니라 끝남 (config.json의 messenger)")
+    kind = cfg.messenger.get("type") if isinstance(cfg.messenger, dict) else None
+    if kind == "works":
+        return _run_works(cfg, log)
+    if kind != "slack":
+        log("메신저가 Slack·Works가 아니라 끝남 (config.json의 messenger)")
         return 0
     try:
         messenger = SlackMessenger(cfg)

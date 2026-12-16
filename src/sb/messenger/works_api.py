@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -118,6 +119,7 @@ class WorksApi:
         self._on_fault = on_fault
         self._calls: deque = deque()
         self._paused_until = 0.0
+        self._mutex = threading.Lock()  # 봇은 폴링(주 스레드)과 처리(작업 스레드)가 같은 창을 쓴다
         self._clean = False
 
     def __repr__(self) -> str:
@@ -133,18 +135,18 @@ class WorksApi:
     def _slot(self, op: str, send: bool, wait: bool) -> None:
         cap = PER_WINDOW if send else PER_WINDOW - SEND_RESERVE
         while True:
-            now = self._clock()
-            if now < self._paused_until:
-                if not wait:
-                    raise WorksError(op, "budget")
-                self._sleep(self._paused_until - now)
-                continue
-            if self._used(now) < cap:
-                self._calls.append(now)
-                return
+            with self._mutex:
+                now = self._clock()
+                if now < self._paused_until:
+                    pause = self._paused_until - now
+                elif self._used(now) < cap:
+                    self._calls.append(now)
+                    return
+                else:
+                    pause = max(0.01, WINDOW - (now - self._calls[0]))
             if not wait:
                 raise WorksError(op, "budget")
-            self._sleep(max(0.01, WINDOW - (now - self._calls[0])))
+            self._sleep(pause)
 
     # ---- 호출 ----
 
