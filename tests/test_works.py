@@ -1,0 +1,115 @@
+from __future__ import annotations
+
+import pytest
+
+from fake_works import FakeWorks
+from sb.config import Config
+from sb.messenger import MessengerError, Question, get_messenger
+from sb.messenger.works import WorksMessenger
+from sb.messenger.works_api import WorksError, read_fault
+from sb.messenger.works_msg import parse_key, works_len
+
+WORKS_CONF = {"type": "works", "base": "https://works.example.invalid/v1.0/", "channel": "CH", "user": "UME",
+              "sender": "USB"}
+Q = Question("demote-20261217-ab12", "demote", "「노트」를 내릴까요?", (("demote", "내리기"), ("keep", "유지")))
+
+
+@pytest.fixture
+def fake():
+    return FakeWorks()
+
+
+@pytest.fixture
+def cfg_with(tmp_path):
+    def make(conf):
+        return Config("work", "mac-mini-user", tmp_path / "brain", conf)
+    return make
+
+
+@pytest.fixture
+def m(fake, cfg_with, tmp_path):
+    return WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sb_home=tmp_path / "sbhome")
+
+
+def test_send_text_mentions_and_returns_key(m, fake):
+    key = m.send_text("📒 보고")
+    msg = fake.room("CH")[-1]
+    assert msg["content"] == "@이름UME\n📒 보고" and parse_key(key)[2] == int(msg["messageId"])
+    assert fake.received[-1] == "<@UME>\n📒 보고"
+
+
+def test_send_text_escapes_body_not_mention(m, fake):
+    m.send_text("a <b> & c")
+    assert fake.received[-1] == "<@UME>\na &lt;b&gt; &amp; c"
+    m.send_text("조용히", mention=False)
+    assert fake.received[-1] == "조용히"
+
+
+def test_mentioned_chunks_fit_with_head(m, fake):
+    parent = m.send_text("요약")
+    m.send_text("\n".join(["<&>" * 90] * 30), thread=parent)
+    room = m.thread_room(parent)
+    assert room == fake.thread_room_of(parse_key(parent)[2])
+    assert len(fake.received) > 2
+    assert all(len(raw) <= 2000 for raw in fake.received[1:])  # 받은 원문(escape 뒤, 멘션 토큰 포함)
+    assert all(c["content"].startswith("@이름UME\n(") for c in fake.room(room))
+
+
+def test_send_file_plain_unmentioned(m, fake, tmp_path):
+    p = tmp_path / "r.md"
+    p.write_text("# 보고\n1. [[노트]] — 이유\n", encoding="utf-8")
+    parent = m.send_text("요약")
+    key = m.send_file(p, thread=parent)
+    body = fake.room(m.thread_room(parent))[0]["content"]
+    assert body == "■ 보고\n1. 「노트」 — 이유" and "@" not in body
+    assert parse_key(key)[1] == m.thread_room(parent)
+    with pytest.raises(MessengerError):
+        m.send_file(p)
+
+
+def test_ask_top_level_with_numbers(m, fake):
+    ref = m.ask(Q, thread="W:0000000001:CH:0000000001")
+    msg = fake.room("CH")[-1]
+    assert "threadChannelId" not in msg and "[질문 demote-20261217-ab12]" in msg["content"]
+    assert "1. 내리기  2. 유지" in msg["content"] and msg["content"].startswith("@이름UME\n")
+    assert parse_key(ref)[1] == "CH"
+    room = m.reask(Q, ref)
+    assert fake.room(room)[-1]["content"] == "@이름UME\n아직 답 없음 · 1. 내리기  2. 유지"
+
+
+def test_maybe_resolved_by_lookup(m, fake):
+    fake.drop_after_create("post")
+    key = m.send_text("보고")
+    assert parse_key(key)[2] == int(fake.room("CH")[-1]["messageId"])
+    assert len(fake.sent()) == 1  # 다시 보내지 않았다
+
+
+def test_maybe_not_found_raises(m, fake):
+    fake.next_status("post", 503)
+    with pytest.raises(WorksError) as e:
+        m.send_text("보고")
+    assert e.value.sent == "maybe"
+
+
+def test_wrong_sender_blocks(m, fake, tmp_path):
+    fake.post_sender = "UOTHER"
+    with pytest.raises(WorksError) as e:
+        m.send_text("x")
+    assert e.value.kind == "wrong-sender"
+    assert read_fault(m.cfg, tmp_path / "sbhome")["kind"] == "wrong-sender"
+    n = len(fake.calls)
+    with pytest.raises(WorksError):
+        m.send_text("y")
+    assert len(fake.calls) == n
+
+
+@pytest.mark.parametrize("conf", [{}, {"user": "U", "sender": "U"}, {"user": "U", "sender": ""}])
+def test_bad_config(conf, cfg_with):
+    with pytest.raises(MessengerError):
+        WorksMessenger(cfg_with({"type": "works", "base": "b", "channel": "c", **conf}), api=object())
+
+
+def test_get_messenger_works(cfg_with, monkeypatch):
+    monkeypatch.setattr("sb.messenger.works.read_token", lambda s: "t")
+    m = get_messenger(cfg_with(WORKS_CONF))
+    assert type(m).__name__ == "WorksMessenger" and m.channel() == "CH"

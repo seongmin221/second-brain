@@ -106,6 +106,9 @@ def get_messenger(cfg: Config, log_dir: Path = LOG_DIR) -> Messenger:
         except ImportError as e:
             raise MessengerError(f"Slack 메신저를 불러오지 못함: {e}") from e
         return mod.SlackMessenger(cfg)
+    if kind == "works":
+        mod = importlib.import_module("sb.messenger.works")
+        return mod.WorksMessenger(cfg)
     raise MessengerError(f"모르는 messenger type: {kind!r}")
 
 
