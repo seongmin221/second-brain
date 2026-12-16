@@ -1,0 +1,211 @@
+"""Works 연결부 (설계 6.5·6.6·6.7): 처리 표시·완료 표시·스레드 읽기와 30초 한 바퀴 폴링.
+
+Works에는 반응이 없고 두 기기가 같은 보내는 계정을 쓰므로, 스레드 답글에 기기 이름과 답장 번호를 적어 표시한다.
+- 처리 표시 `처리 중 · <기기> · <답장 번호>`(멘션 없음). LLM 직전에 달고(late), SETTLE 뒤 다시 읽어 살아 있는
+  표시 중 가장 앞선 것(초, messageId)이 내 것일 때만 처리한다. 살아 있음 = 같은 번호의 완료 줄이 없고 STALE 안.
+- 완료 줄: 되짚는 글의 마지막 줄 `반영함 · <답장 번호>`, 반영하지 않은 안내는 `확인함 · <답장 번호>`.
+- Reply 칸: channel = 스레드 방, thread_ts = 원글 키, ts = 답장 키.
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+from sb.config import Config
+from sb.link import Reply
+from sb.messenger import MessengerError
+from sb.messenger.works import WorksMessenger
+from sb.messenger.works_msg import WMsg, parse_key, read_msg
+from sb.report import thread_room_of
+
+STALE = 600
+SETTLE = 2.0
+ROOM_PAGES = 20
+PARENT_PAGES = 2
+STATE_FILE = "works-cursors.json"
+_MARKER = re.compile(r"^처리 중 · (.+) · (\d+)$")
+_DONE = re.compile(r"(?:^|\n)(?:반영함|확인함) · (\d+)$")
+
+
+def marker_text(device: str, reply_id: int) -> str:
+    return f"처리 중 · {device} · {reply_id}"
+
+
+def parse_marker(content: str) -> Optional[Tuple[str, int]]:
+    m = _MARKER.match(content.strip())
+    return (m.group(1), int(m.group(2))) if m else None
+
+
+def parse_done(content: str) -> Optional[int]:
+    m = _DONE.search(content.strip())
+    return int(m.group(1)) if m else None
+
+
+# ---- 기기 로컬 상태 (원글 → 방, 방 커서) ----
+
+def _state_path(cfg: Config, sb_home: Path) -> Path:
+    from sb.state import local_dir
+    return local_dir(cfg, sb_home) / STATE_FILE
+
+
+def load_state(cfg: Config, sb_home: Path) -> dict:
+    try:
+        data = json.loads(_state_path(cfg, sb_home).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("rooms", {})
+    data.setdefault("cursors", {})
+    return data
+
+
+def save_state(cfg: Config, sb_home: Path, data: dict) -> None:
+    from sb.fsio import atomic_write_text
+    try:
+        atomic_write_text(_state_path(cfg, sb_home), json.dumps(data, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+class WorksLink:
+    claim_when = "late"
+
+    def __init__(self, messenger: WorksMessenger, cfg: Config, *, device: str,
+                 sleep: Optional[Callable[[float], None]] = None, wallclock: Optional[Callable[[], float]] = None,
+                 sb_home: Optional[Path] = None, log: Optional[Callable[[str], None]] = None):
+        self.messenger = messenger
+        self.cfg = cfg
+        self.device = device
+        self.sleep = sleep or messenger.sleep
+        self.wallclock = wallclock or messenger.wallclock
+        self.sb_home = Path(sb_home) if sb_home is not None else messenger.sb_home
+        self.log = log or (lambda s: None)
+
+    # ---- 읽기 ----
+
+    def read_room(self, room: str, base_sec: int = 0, *, wait: bool = True, pages: int = ROOM_PAGES) -> List[WMsg]:
+        out: List[WMsg] = []
+        cursor: Optional[str] = None
+        for _ in range(pages):
+            msgs, cursor = (self.messenger.api.list(room, cursor=cursor, wait=wait) if cursor
+                            else self.messenger.api.list(room, base_sec=base_sec, wait=wait))
+            out += [w for w in (read_msg(m, room) for m in msgs) if w is not None]
+            if not cursor:
+                break
+        return out
+
+    def is_user_msg(self, w: WMsg) -> bool:
+        return (w.sender_id == self.messenger.user and w.sender_type == "user"
+                and (w.type or "NORMAL") == "NORMAL" and w.status != "RECALLED" and bool(w.content.strip()))
+
+    def _ours(self, w: WMsg) -> bool:
+        return w.sender_id == self.messenger.sender
+
+    def done_ids(self, msgs: List[WMsg]) -> set:
+        return {d for d in (parse_done(w.content) for w in msgs if self._ours(w)) if d is not None}
+
+    def replies_in(self, msgs: List[WMsg], parent_key: str) -> List[Reply]:
+        """완료 줄이 없는 사용자 글."""
+        done = self.done_ids(msgs)
+        return [Reply(w.room, parent_key, w.key, self.messenger.user, w.content)
+                for w in msgs if self.is_user_msg(w) and w.id not in done]
+
+    def room_of(self, parent_ref: str, *, lookup: bool = True) -> Optional[str]:
+        """원글 키의 스레드 방: 메신저 → 보고 JSON → 로컬 → (lookup) 채널을 원글 시각부터 읽어 threadChannelId."""
+        room = self.messenger.thread_room(parent_ref) or thread_room_of(self.cfg, parent_ref)
+        state = None
+        if not room:
+            state = load_state(self.cfg, self.sb_home)
+            room = state["rooms"].get(parent_ref)
+        if room or not lookup:
+            return room
+        parsed = parse_key(parent_ref)
+        if parsed is None or parsed[1] != self.messenger.channel():
+            return None
+        sec, _, mid = parsed
+        for w in self.read_room(self.messenger.channel(), sec, pages=PARENT_PAGES):
+            if w.id == mid:
+                if w.thread_room:
+                    self.remember_room(parent_ref, w.thread_room)
+                return w.thread_room
+            if w.sec > sec:
+                break
+        return None
+
+    def remember_room(self, parent_ref: str, room: str) -> None:
+        state = load_state(self.cfg, self.sb_home)
+        if state["rooms"].get(parent_ref) != room:
+            state["rooms"][parent_ref] = room
+            save_state(self.cfg, self.sb_home, state)
+
+    # ---- Link ----
+
+    @staticmethod
+    def _rid(reply: Reply) -> int:
+        parsed = parse_key(reply.ts)
+        if parsed is None:
+            raise MessengerError("Works 답장 키가 아님")
+        return parsed[2]
+
+    def claim(self, reply: Reply) -> bool:
+        rid = self._rid(reply)
+        mine = parse_key(self.messenger.post_in_thread(marker_text(self.device, rid), reply.thread_ts,
+                                                       mention=False))
+        if mine is None:  # pragma: no cover - post_in_thread는 늘 키를 준다
+            return False
+        my_sec, _, my_id = mine
+        self.sleep(SETTLE)
+        msgs = self.read_room(reply.channel, max(0, (parse_key(reply.ts) or (0,))[0]))
+        if rid in self.done_ids(msgs):
+            return False
+        now = self.wallclock()
+        live = {(w.sec, w.id) for w in msgs
+                if self._ours(w) and (parse_marker(w.content) or ("", -1))[1] == rid and now - w.sec < STALE}
+        live.add((my_sec, my_id))
+        first = min(live)
+        if first != (my_sec, my_id):
+            self.log(f"답장 {rid}: 다른 기기의 처리 표시가 먼저 있음")
+        return first == (my_sec, my_id)
+
+    def unclaim(self, reply: Reply) -> None:
+        """Works 표시는 뗄 수 없다. 완료 줄이 없으면 STALE 뒤 다른 시도가 이어받는다."""
+
+    def finish(self, reply: Reply, text: str, *, repaired: bool) -> None:
+        rid = self._rid(reply)
+        if repaired:
+            msgs = self.read_room(reply.channel, max(0, (parse_key(reply.ts) or (0,))[0]))
+            if rid in self.done_ids(msgs):
+                return
+        self.messenger.post_in_thread(f"{text}\n반영함 · {rid}", reply.thread_ts, mention=True)
+
+    def notice(self, reply: Reply, text: str) -> None:
+        try:
+            rid = self._rid(reply)
+            self.messenger.post_in_thread(f"{text}\n확인함 · {rid}", reply.thread_ts, mention=True)
+        except MessengerError as e:
+            self.log(f"안내를 보내지 못함: {e}")
+
+    def pending(self, parent_ref: str) -> List[Reply]:
+        room = self.room_of(parent_ref)
+        if not room:
+            return []
+        parsed = parse_key(parent_ref)
+        return self.replies_in(self.read_room(room, parsed[0] if parsed else 0), parent_ref)
+
+
+def link_for(messenger, cfg: Config, *, device: Optional[str] = None,
+             log: Optional[Callable[[str], None]] = None):
+    """메신저에 맞는 연결부. 답장을 받지 않는 메신저(파일·없음)면 None."""
+    from sb.link import SlackLink
+    from sb.messenger.slack import SlackMessenger
+    if isinstance(messenger, SlackMessenger):
+        return SlackLink(messenger.api, messenger.user, log, None)
+    if isinstance(messenger, WorksMessenger):
+        return WorksLink(messenger, cfg, device=device or cfg.device, log=log)
+    return None
+
+

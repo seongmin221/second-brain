@@ -313,20 +313,36 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
 
 
 def catch_up(ctx: RunContext) -> StepResult:
-    """루틴 단계 3: 보고 스레드를 다시 읽어 ✅ 없는 답장만 처리한다 (D31, D86). 루틴 lock 안에서 돈다."""
+    """루틴 단계 3: 보고 스레드를 다시 읽어 완료 표시 없는 답장만 처리한다 (D31, D86). 루틴 lock 안에서 돈다.
+    Works면 질문 스레드의 번호 답도 처리한다(설계 6.7). 남은 질문은 루틴 끝(_send_questions)에서 다시 묻는다."""
+    from sb.messenger.works_link import WorksLink, link_for
     messenger = ctx.messenger
-    if not isinstance(messenger, SlackMessenger):
-        return StepResult("skipped", "Slack 아님")
-    env = Env(cfg=ctx.cfg, api=messenger.api, holder="routine", llm=ctx.llm, now=_now, log=ctx.log,
-              device=ctx.cfg.device, store=ctx.store, lock=ctx.lock,
+    link = link_for(messenger, ctx.cfg, log=ctx.log)
+    if link is None:
+        return StepResult("skipped", "답장을 받는 메신저(Slack·Works)가 아님")
+    env = Env(cfg=ctx.cfg, api=getattr(messenger, "api", None), holder="routine", llm=ctx.llm, now=_now,
+              log=ctx.log, device=ctx.cfg.device, store=ctx.store, lock=ctx.lock, link=link,
               report_for=lambda d: ctx.report if d == ctx.today else Report(ctx.cfg, d, None, None))
     try:
-        channel = messenger.channel()
-        done, deferred = sweep(env, channel, messenger.user, ctx.today)
-    except SlackError as e:  # 보내기 실패와 같은 원칙: 단계를 실패시키지 않는다
-        ctx.log(f"Slack 응답 점검을 하지 못함: {e}")
-        return StepResult("ok", f"Slack 오류: {e.error}", {"applied": 0, "deferred": 0})
-    return StepResult("ok", f"답장 {done}개 반영, {deferred}개 미룸", {"applied": done, "deferred": deferred})
+        channel = messenger.channel()  # type: ignore[attr-defined]
+        done, deferred = sweep(env, channel, messenger.user, ctx.today)  # type: ignore[attr-defined]
+    except MessengerError as e:  # 보내기 실패와 같은 원칙: 단계를 실패시키지 않는다
+        ctx.log(f"메신저 응답 점검을 하지 못함: {e}")
+        code = getattr(e, "error", None) or getattr(e, "kind", None) or type(e).__name__
+        return StepResult("ok", f"메신저 오류: {code}", {"applied": 0, "deferred": 0})
+    counts = {"applied": done, "deferred": deferred}
+    text = f"답장 {done}개 반영, {deferred}개 미룸"
+    if isinstance(link, WorksLink):
+        answered, later = sweep_questions(env, link)
+        counts["answered"] = answered
+        counts["deferred"] += later
+        text += f", 질문 답 {answered}개"
+    return StepResult("ok", text, counts)
+
+
+def sweep_questions(env: Env, link) -> Tuple[int, int]:
+    """Works 질문 답 훑기 (Task 7에서 채운다)."""
+    return 0, 0
 
 
 # ---- 버튼 답 ----

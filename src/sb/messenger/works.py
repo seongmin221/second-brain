@@ -31,7 +31,8 @@ FIELDS = ("base", "channel", "user", "sender")
 
 class WorksMessenger:
     def __init__(self, cfg: Config, api: Optional[WorksApi] = None, *, sb_home: Path = SB_HOME,
-                 wallclock: Callable[[], float] = time.time, log: Optional[Callable[[str], None]] = None):
+                 wallclock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+                 log: Optional[Callable[[str], None]] = None):
         conf = cfg.messenger or {}
         values = {}
         for k in FIELDS:
@@ -48,6 +49,8 @@ class WorksMessenger:
         self.sender = values["sender"]
         self.sb_home = Path(sb_home)
         self._wallclock = wallclock
+        self.wallclock = wallclock  # 연결부(works_link)가 같은 시계·sleep을 쓴다
+        self.sleep = sleep
         self.thread_rooms: Dict[str, str] = {}
         self.blocked = False
         if api is None:
