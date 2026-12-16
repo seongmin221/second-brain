@@ -221,3 +221,133 @@ def link_for(messenger, cfg: Config, *, device: Optional[str] = None,
     return None
 
 
+
+
+# ---- 30초 한 바퀴 (설계 6.5) ----
+
+ROUND_THREADS = 3
+HOT = 600
+MARGIN = 2
+TOP_COUNT = 100
+ROUND_PAGES = 2
+
+
+class WorksPoller:
+    """한 바퀴: (방을 모르는 open 질문이 있으면) 채널 최상위 1회 + 스레드 방 ROUND_THREADS회.
+    방 커서 (초, messageId)는 기기 로컬이다. "지금 − MARGIN초"까지 다 지난 초만 확정한다.
+    호출은 모두 기다리지 않는다(wait=False): 한도·일시 오류면 그 방 커서를 옮기지 않고 바퀴를 끝낸다."""
+
+    def __init__(self, link: WorksLink, cfg: Config, *, wallclock: Optional[Callable[[], float]] = None,
+                 sb_home: Optional[Path] = None, days: Optional[int] = None):
+        self.link = link
+        self.cfg = cfg
+        self.wallclock = wallclock or link.wallclock
+        self.sb_home = Path(sb_home) if sb_home is not None else link.sb_home
+        self.days = days
+
+    def _discover(self, state: dict, refs: List[str]) -> None:
+        secs = [p[0] for p in (parse_key(r) for r in refs) if p is not None]
+        if not secs:
+            return
+        channel = self.link.messenger.channel()
+        msgs, _ = self.link.messenger.api.list(channel, base_sec=min(secs), count=TOP_COUNT, wait=False)
+        wanted = set(refs)
+        for w in (read_msg(m, channel) for m in msgs):
+            if w is not None and w.key in wanted and w.thread_room:
+                state["rooms"][w.key] = w.thread_room
+
+    def _candidates(self, state: dict, today: str) -> List[Tuple[str, str, str]]:
+        from sb.bot import CATCH_UP_DAYS, recent_report_refs
+        from sb.messenger import open_questions, question_ref
+        out: List[Tuple[str, str, str]] = []
+        unknown: List[str] = []
+        questions = []
+        for q in open_questions(self.cfg, on_error=self.link.log):
+            ref, room = question_ref(self.cfg, q.qid)
+            if ref:
+                questions.append((ref, room or state["rooms"].get(ref)))
+        unknown = [ref for ref, room in questions if not room]
+        if unknown:
+            self._discover(state, unknown)
+        for _, ref in recent_report_refs(self.cfg, today, self.days or CATCH_UP_DAYS):
+            if parse_key(ref) is None:
+                continue
+            room = self.link.messenger.thread_room(ref) or thread_room_of(self.cfg, ref) or state["rooms"].get(ref)
+            if room:
+                out.append(("reply", ref, room))
+        for ref, room in questions:
+            room = room or state["rooms"].get(ref)
+            if room:
+                out.append(("answer", ref, room))
+        return out
+
+    def _order(self, cands: List[Tuple[str, str, str]], state: dict, now: float) -> List[Tuple[str, str, str]]:
+        def key(c):
+            cur = state["cursors"].get(c[2]) or {}
+            hot = now - float(cur.get("hot_at") or 0) < HOT
+            return (bool(cur.get("full")), not hot, float(cur.get("read_at") or 0))
+        seen = set()
+        uniq = []
+        for c in cands:
+            if c[2] not in seen:
+                seen.add(c[2])
+                uniq.append(c)
+        return sorted(uniq, key=key)
+
+    def _read(self, kind: str, ref: str, room: str, cur: dict, now: float) -> Tuple[List[Tuple[str, Reply]], dict]:
+        parent = parse_key(ref)
+        last = (int(cur.get("sec", parent[0] if parent else 0)), int(cur.get("id", 0)))
+        msgs: List[WMsg] = []
+        cursor: Optional[str] = None
+        reached_end = False
+        api = self.link.messenger.api
+        for _ in range(ROUND_PAGES):
+            page, cursor = (api.list(room, cursor=cursor, wait=False) if cursor
+                            else api.list(room, base_sec=last[0], wait=False))
+            msgs += [w for w in (read_msg(m, room) for m in page) if w is not None]
+            if not cursor:
+                reached_end = True
+                break
+        done = self.link.done_ids(msgs)
+        limit = now - MARGIN
+        hot_at = float(cur.get("hot_at") or 0)
+        jobs: List[Tuple[str, Reply]] = []
+        for w in sorted(msgs, key=lambda m: (m.sec, m.id)):
+            if (w.sec, w.id) <= last:
+                continue
+            if w.sec > limit:
+                break
+            last = (w.sec, w.id)
+            user = self.link.is_user_msg(w)
+            if user or self.link._ours(w):
+                hot_at = max(hot_at, float(w.sec))
+            if user and w.id not in done:
+                jobs.append((kind, Reply(room, ref, w.key, self.link.messenger.user, w.content)))
+        new = {"sec": last[0], "id": last[1], "full": bool(cur.get("full")) or reached_end, "read_at": now,
+               "hot_at": hot_at}
+        return jobs, new
+
+    def round(self, today: str) -> List[Tuple[str, Reply]]:
+        now = self.wallclock()
+        state = load_state(self.cfg, self.sb_home)
+        jobs: List[Tuple[str, Reply]] = []
+        try:
+            for kind, ref, room in self._order(self._candidates(state, today), state, now)[:ROUND_THREADS]:
+                cur = state["cursors"].get(room) or {}
+                try:
+                    got, cur = self._read(kind, ref, room, cur, now)
+                except MessengerError as e:
+                    self.link.log(f"폴링: 방을 읽지 못함 ({kind}): {e}")
+                    if getattr(e, "transient", False):
+                        break
+                    continue
+                state["cursors"][room] = cur
+                jobs += got
+        except MessengerError as e:
+            self.link.log(f"폴링: 채널을 읽지 못함: {e}")
+        finally:
+            fresh = load_state(self.cfg, self.sb_home)  # 같은 프로세스의 다른 쓰기(remember_room)를 잃지 않게 합친다
+            fresh["rooms"].update(state["rooms"])
+            fresh["cursors"].update(state["cursors"])
+            save_state(self.cfg, self.sb_home, fresh)
+        return jobs
