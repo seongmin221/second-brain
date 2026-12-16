@@ -28,6 +28,7 @@ from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
 from sb.lock import Lock, LockBusy
+from sb.link import CHECK, EYES, REPLY_SUBTYPES, Link, Reply, SlackLink, pending_replies, user_reply  # noqa: F401
 from sb.messenger import MessengerError
 from sb.messenger.slack import SlackError, SlackMessenger
 from sb.notes import NoteStore
@@ -35,32 +36,36 @@ from sb.report import Report, find_by_message_ref, reports_dir
 from sb.routine import RunContext, StepResult
 from sb.state import StateError, new_run_id, read_json, state_dir
 
-EYES = "eyes"
-CHECK = "white_check_mark"
 CATCH_UP_DAYS = 14
 APPLIED_STATES = ("applied", "repaired")
 # 봇의 5분 재시도 규칙 (리뷰 2): LLM을 부르기 전에 막힌 것과 일시적 Slack 오류만 다시 한다.
 # LLM 실패와 다시 해도 같은 오류는 봇이 다시 하지 않고(PARK) 루틴의 하루 한 번 catch_up에 맡긴다.
 # skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 어느 쪽도 아니다.
-RETRY_STATES = ("skipped-access", "skipped-busy", "slack-transient")
-PARK_STATES = ("llm-failed", "slack-error")  # 작업 예외도 봇이 접는다(Bot._do)
+RETRY_STATES = ("skipped-access", "skipped-busy", "messenger-transient")
+PARK_STATES = ("llm-failed", "messenger-error")  # 작업 예외도 봇이 접는다(Bot._do)
 
 
 def _now() -> datetime:
     return datetime.now().astimezone()
 
 
-# ---- state/slack/applied.jsonl ----
+# ---- state/messenger/applied.jsonl (옛 경로 state/slack/applied.jsonl도 읽는다, 설계 6.6) ----
 
 def applied_path(cfg: Config) -> Path:
+    return state_dir(cfg) / "messenger" / "applied.jsonl"
+
+
+def _old_applied_path(cfg: Config) -> Path:
     return state_dir(cfg) / "slack" / "applied.jsonl"
 
 
 def applied_rows(cfg: Config) -> List[dict]:
-    try:
-        text = applied_path(cfg).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
+    text = ""
+    for path in (_old_applied_path(cfg), applied_path(cfg)):
+        try:
+            text += path.read_text(encoding="utf-8") + "\n"
+        except FileNotFoundError:
+            continue
     out = []
     for line in text.splitlines():
         try:
@@ -86,15 +91,6 @@ def thread_history(cfg: Config, thread_ts: str) -> List[dict]:
 # ---- 답장 하나 ----
 
 @dataclass
-class Reply:
-    channel: str
-    thread_ts: str
-    ts: str
-    user: str
-    text: str
-
-
-@dataclass
 class Env:
     """process_reply가 쓰는 것. 봇과 루틴의 차이는 access_ok·acquire(봇)와 store·lock(루틴)뿐이다."""
     cfg: Config
@@ -109,25 +105,16 @@ class Env:
     access_ok: Optional[Callable[[], bool]] = None  # 봇만: 반영 직전 접근 확인 (D86)
     acquire: Optional[Callable[[], Lock]] = None  # 봇만: lock.acquire(holder="bot")
     lock: Optional[Lock] = None  # 루틴: ctx.lock (항목 사이에 refresh)
+    link: Optional[Link] = None  # 메신저 연결부. None이면 api로 SlackLink를 만든다
 
 
-def _react(env: Env, reply: Reply, name: str) -> bool:
-    """반응을 단다. 이미 달려 있으면 False."""
-    try:
-        env.api.call("reactions.add", channel=reply.channel, timestamp=reply.ts, name=name)  # type: ignore[attr-defined]
-        return True
-    except SlackError as e:
-        if e.error == "already_reacted":
-            return False
-        raise
-
-
-def _unreact(env: Env, reply: Reply, name: str) -> None:
-    try:
-        env.api.call("reactions.remove", channel=reply.channel, timestamp=reply.ts, name=name)  # type: ignore[attr-defined]
-    except SlackError as e:
-        if e.error != "no_reaction":
-            env.log(f"반응을 떼지 못함 ({reply.ts} {name}): {e}")
+def link_of(env: Env, channel: Optional[str] = None, user: Optional[str] = None) -> Link:
+    if env.link is None:
+        env.link = SlackLink(env.api, user, env.log, channel)
+    elif isinstance(env.link, SlackLink):
+        env.link.channel = channel or env.link.channel
+        env.link.user = user or env.link.user
+    return env.link
 
 
 def _leave(env: Env, reply: Reply, why: str, result: str) -> str:
@@ -186,13 +173,9 @@ def _apply(env: Env, reply: Reply, date: str, plan: Plan, lock: Optional[Lock]) 
     return row
 
 
-def _finish(env: Env, reply: Reply, row: dict) -> None:
-    """✅를 달고 👀를 뗀 뒤 되짚는 답. ✅가 이미 있었으면(앞에서 끝까지 했음) 답을 다시 하지 않는다."""
-    fresh = _react(env, reply, CHECK)
-    _unreact(env, reply, EYES)
-    if fresh:
-        env.api.call("chat.postMessage", channel=reply.channel, thread_ts=reply.thread_ts,  # type: ignore[attr-defined]
-                     text=str(row.get("summary") or "반영함"))
+def _finish(env: Env, reply: Reply, row: dict, repaired: bool = False) -> None:
+    """완료 표시와 되짚는 답(연결부). 이미 완료 표시가 있으면 답을 다시 하지 않는다."""
+    link_of(env).finish(reply, str(row.get("summary") or "반영함"), repaired=repaired)
 
 
 def process_reply(env: Env, reply: Reply) -> str:
@@ -200,8 +183,12 @@ def process_reply(env: Env, reply: Reply) -> str:
     👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 이 시도가 단 👀만 떼고 나간다(리뷰 1-3,
     리뷰 2-4). 그래야 다음 훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 남(죽은 봇)이 단
     👀는 떼지 않고, 루틴 catch_up이 반영해 ✅를 달 때 정리한다(루틴은 👀를 보지 않는다).
-    예외(SlackError·OSError 등)는 그대로 낸다."""
-    mine = _react(env, reply, EYES)  # 이 시도가 👀를 달았는가
+    예외(MessengerError·OSError 등)는 그대로 낸다.
+    연결부가 late(Works)면 처음에는 표시를 달지 않고 _attempt가 LLM 직전에 단다(설계 6.6). 그 표시는 뗄 수 없다."""
+    link = link_of(env)
+    if link.claim_when == "late":
+        return _attempt(env, reply)
+    mine = link.claim(reply)  # 이 시도가 👀를 달았는가
     if not mine and env.holder == "bot":
         env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")
         return "skipped-other"
@@ -209,10 +196,10 @@ def process_reply(env: Env, reply: Reply) -> str:
         result = _attempt(env, reply)
     except Exception:
         if mine:
-            _unreact(env, reply, EYES)
+            link.unclaim(reply)
         raise
     if result not in APPLIED_STATES and mine:
-        _unreact(env, reply, EYES)  # 남(죽은 봇)이 단 👀는 떼지 않는다 (리뷰 2-4). ✅로 끝나면 _finish가 뗀다
+        link.unclaim(reply)  # 남(죽은 봇)이 단 👀는 떼지 않는다 (리뷰 2-4). ✅로 끝나면 finish가 뗀다
     return result
 
 
@@ -227,7 +214,7 @@ def _attempt(env: Env, reply: Reply) -> str:
         return _leave(env, reply, "보고 스레드가 아님", "skipped-other")
     row = _applied_row(cfg, reply.ts)
     if row is not None:
-        _finish(env, reply, row)
+        _finish(env, reply, row, repaired=True)
         return "repaired"
     if env.access_ok is not None and not env.access_ok():
         return _leave(env, reply, "드라이브 접근 확인 전", "skipped-access")
@@ -242,6 +229,8 @@ def _attempt(env: Env, reply: Reply) -> str:
         row = _applied_row(cfg, reply.ts)  # lock 안에서 다시 본다
         result = "repaired" if row is not None else "applied"
         if row is None:
+            if link_of(env).claim_when == "late" and not link_of(env).claim(reply):
+                return _leave(env, reply, "다른 기기가 처리 중", "skipped-other")
             try:
                 plan = interpret(env.llm, _report(env, date), reply.text, thread_history(cfg, reply.thread_ts))
             except LlmError as e:
@@ -250,55 +239,11 @@ def _attempt(env: Env, reply: Reply) -> str:
     finally:
         if owned is not None:
             owned.release()
-    _finish(env, reply, row)
+    _finish(env, reply, row, repaired=result == "repaired")
     return result
 
 
 # ---- 스레드 훑기 (루틴 catch_up과 봇 연결 때) ----
-
-def _has_bot_check(msg: dict, bot_user_id: str) -> bool:
-    for r in msg.get("reactions") or []:
-        if r.get("name") == CHECK and bot_user_id in (r.get("users") or []):
-            return True
-    return False
-
-
-REPLY_SUBTYPES = ("thread_broadcast",)  # "채널(DM)에도 보내기"로 단 답장. message_changed·deleted 등은 무시 (리뷰 1-5)
-
-
-def user_reply(msg: dict, channel: str, user: str) -> Optional[Reply]:
-    """메시지 하나가 처리할 답장인지: 스레드 안 답장(부모 아님), 설정 사용자, 봇 글 아님, subtype은
-    REPLY_SUBTYPES만. 실시간 이벤트(reply_from_event)와 훑기(pending_replies)가 같이 쓴다."""
-    thread_ts, ts = msg.get("thread_ts"), msg.get("ts")
-    if not thread_ts or not ts or thread_ts == ts:
-        return None
-    if msg.get("user") != user or msg.get("bot_id"):
-        return None
-    if msg.get("subtype") and msg.get("subtype") not in REPLY_SUBTYPES:
-        return None
-    return Reply(channel, str(thread_ts), str(ts), user, str(msg.get("text") or ""))
-
-
-def pending_replies(messages: List[dict], channel: str, user: str, bot_user_id: str) -> List[Reply]:
-    """✅(봇)가 없는 사용자 답장."""
-    out = []
-    for m in messages:
-        reply = user_reply(m, channel, user)
-        if reply is not None and not _has_bot_check(m, bot_user_id):
-            out.append(reply)
-    return out
-
-
-def _replies(api, channel: str, ts: str) -> List[dict]:
-    out: List[dict] = []
-    cursor = None
-    while True:
-        res = api.call("conversations.replies", channel=channel, ts=ts, cursor=cursor, limit=200)
-        out += list(res.get("messages") or [])
-        cursor = (res.get("response_metadata") or {}).get("next_cursor")
-        if not res.get("has_more") or not cursor:
-            return out
-
 
 def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> List[Tuple[str, str]]:
     """(날짜, 보고 메시지 ts). 오늘부터 days일 전까지의 보고. 파일 ref(file:…)는 뺀다."""
@@ -322,12 +267,12 @@ def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> Li
 
 
 def try_reply(env: Env, reply: Reply) -> str:
-    """process_reply의 결과, 또는 Slack 오류면 slack-transient/slack-error."""
+    """process_reply의 결과, 또는 메신저 오류면 messenger-transient/messenger-error."""
     try:
         return process_reply(env, reply)
-    except SlackError as e:
-        env.log(f"답장 {reply.ts}: Slack 오류: {e}")
-        return "slack-transient" if e.transient else "slack-error"
+    except MessengerError as e:
+        env.log(f"답장 {reply.ts}: 메신저 오류: {e}")
+        return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
 
 
 def park_key(reply: Reply) -> Tuple[str, str]:
@@ -340,18 +285,21 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
     """최근 보고 스레드의 ✅ 없는 답장을 차례로 처리한다. (반영한 수, 미룬 수).
     미룬 수는 5분 재시도 대상(RETRY_STATES)과 일시적 오류로 읽지 못한 스레드다. 0이 아니면 봇은 다음 점검 때
     다시 훑는다. parked(봇만)를 주면 그 안의 답장은 건너뛰고, PARK_STATES로 끝난 답장을 넣는다.
-    한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
-    bot_user_id = str(env.api.call("auth.test").get("user_id") or "")  # type: ignore[attr-defined]
+    한 스레드의 메신저 오류는 그 스레드만 건너뛴다."""
+    link = link_of(env, channel, user)
+    begin = getattr(link, "begin_sweep", None)
+    if callable(begin):
+        begin()
     done = deferred = 0
     for date, ref in recent_report_refs(env.cfg, today, days):
         try:
-            messages = _replies(env.api, channel, ref)
-        except SlackError as e:
-            env.log(f"보고 {date} 스레드를 읽지 못함 ({ref}): {e}")
-            if e.transient:
+            replies = link.pending(ref)
+        except MessengerError as e:
+            env.log(f"보고 {date} 스레드를 읽지 못함: {e}")
+            if getattr(e, "transient", False):
                 deferred += 1
             continue
-        for reply in pending_replies(messages, channel, user, bot_user_id):
+        for reply in replies:
             if parked is not None and park_key(reply) in parked:
                 continue
             result = try_reply(env, reply)
@@ -384,10 +332,7 @@ def catch_up(ctx: RunContext) -> StepResult:
 # ---- 버튼 답 ----
 
 def _notice(env: Env, channel: str, thread_ts: str, text: str) -> None:
-    try:
-        env.api.call("chat.postMessage", channel=channel, thread_ts=thread_ts, text=text)  # type: ignore[attr-defined]
-    except SlackError as e:
-        env.log(f"안내를 보내지 못함: {e}")
+    link_of(env).notice(Reply(channel, thread_ts, thread_ts, "", ""), text)
 
 
 def handle_action(env: Env, payload: dict, user: str) -> str:

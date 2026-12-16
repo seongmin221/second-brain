@@ -107,7 +107,7 @@ def note_paths(w):
 
 
 def applied_rows(w):
-    p = state_dir(w.cfg) / "slack" / "applied.jsonl"
+    p = bot.applied_path(w.cfg)
     return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
 
