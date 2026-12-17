@@ -196,12 +196,29 @@ class WorksLink:
         """Works 표시는 뗄 수 없다. 완료 줄이 없으면 STALE 뒤 다른 시도가 이어받는다."""
 
     def finish(self, reply: Reply, text: str, *, repaired: bool) -> None:
+        """되짚는 글을 보낸다. repaired면 먼저 스레드를 읽어, 완료 줄이 있으면 그만두고, 나눠 보내다 끊긴 앞 조각이
+        이미 있으면 남은 조각만 보낸다."""
         rid = self._rid(reply)
+        body = f"{text}\n반영함 · {rid}"
+        skip = 0
         if repaired:
             msgs = self.read_room(reply.channel, max(0, (parse_key(reply.ts) or (0,))[0]))
             if rid in self.done_ids(msgs):
                 return
-        self.messenger.post_in_thread(f"{text}\n반영함 · {rid}", reply.thread_ts, mention=True)
+            skip = self._sent_prefix(msgs, reply, self.messenger.parts(body, mention=True))
+        self.messenger.post_in_thread(body, reply.thread_ts, mention=True, skip=skip)
+
+    def _sent_prefix(self, msgs: List[WMsg], reply: Reply, parts: List[str]) -> int:
+        """답장 뒤 우리 글 가운데 앞 조각부터 차례로 이미 간 조각 수. 마지막 조각(완료 줄)은 세지 않는다."""
+        from sb.messenger.works import body_of
+        after = parse_key(reply.ts)
+        bodies = [body_of(w.content, True) for w in sorted(msgs, key=lambda m: (m.sec, m.id))
+                  if self._ours(w) and (after is None or (w.sec, w.id) > (after[0], after[2]))]
+        n = 0
+        for b in bodies:
+            if n < len(parts) - 1 and b == parts[n]:
+                n += 1
+        return n
 
     def notice(self, reply: Reply, text: str) -> None:
         try:

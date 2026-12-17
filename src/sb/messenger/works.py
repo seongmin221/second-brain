@@ -78,10 +78,15 @@ class WorksMessenger:
     def _head(self) -> str:
         return f"<@{self.user}>\n"
 
-    def post_in_thread(self, text: str, parent_key: Optional[str], mention: bool = True) -> str:
-        """글 하나(넘으면 조각들)를 채널(parent_key 없음) 또는 그 원글의 스레드에 보낸다. 첫 조각의 키."""
+    def parts(self, text: str, mention: bool = True) -> List[str]:
+        """보낼 조각들(escape 전, 멘션 머리 없이)."""
+        return split_chunks(text, head_room=len(self._head()) if mention else 0)
+
+    def post_in_thread(self, text: str, parent_key: Optional[str], mention: bool = True, skip: int = 0) -> str:
+        """글 하나(넘으면 조각들)를 채널(parent_key 없음) 또는 그 원글의 스레드에 보낸다. 보낸 첫 조각의 키.
+        skip: 이미 간 앞 조각 수(끊긴 되짚기를 이어 보낼 때). 그 조각들은 보내지 않는다."""
         head = self._head() if mention else ""
-        parts = split_chunks(text, head_room=len(head))
+        parts = self.parts(text, mention)[skip:]
         keys = [self._post_one(head + escape(p), p, parent_key, mention).key for p in parts]
         return keys[0]
 

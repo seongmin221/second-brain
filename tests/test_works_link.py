@@ -275,3 +275,34 @@ def test_bot_logs_have_no_room_ids(works_world):
     w.fake.advance(700)
     bot.try_reply(env, works_reply(w))
     assert logs and not any(w.room in line or "CH" in line for line in logs)
+
+
+def test_repaired_long_finish_does_not_resend_sent_chunks(works_world, monkeypatch):
+    """되짚기를 나눠 보내다 끊기면, 다시 보낼 때 이미 간 앞 조각은 보내지 않고 남은 조각만 보낸다."""
+    from sb.messenger.works import WorksMessenger
+    from sb.messenger.works_api import WorksError
+    w = works_world
+    r = works_reply(w)
+    link = make_link(w)
+    text = "\n".join(f"줄 {i} " + "가" * 90 for i in range(40))  # 2,000자를 넘어 조각 여럿
+    real = WorksMessenger._post_one
+    sent = {"n": 0}
+
+    def flaky(self, *a, **k):
+        sent["n"] += 1
+        if sent["n"] == 2:
+            raise WorksError("thread", "server", 500, "no")
+        return real(self, *a, **k)
+    monkeypatch.setattr(WorksMessenger, "_post_one", flaky)
+    with pytest.raises(WorksError):
+        link.finish(r, text, repaired=False)
+    monkeypatch.undo()
+    link.finish(r, text, repaired=True)
+    chunks = [m["content"] for m in w.fake.room(w.room) if m["sender"]["id"] == "USB" and "줄 0 " in m["content"]]
+    assert len(chunks) == 1  # 첫 조각은 한 번만
+    ours = [m["content"] for m in w.fake.room(w.room) if m["sender"]["id"] == "USB" and "(" in m["content"][:12]]
+    heads = [c.split("\n")[1] for c in ours]
+    n = len(heads)
+    assert n >= 2 and heads == [f"({k}/{n})" for k in range(1, n + 1)]
+    assert ours[-1].endswith(f"반영함 · {w.reply_id}")
+    assert link.is_done(r)
