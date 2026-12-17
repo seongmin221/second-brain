@@ -251,12 +251,15 @@ HOT = 600
 MARGIN = 2
 TOP_COUNT = 100
 ROUND_PAGES = 2
+GONE_BACKOFF = 3600.0  # 404·410 방을 다시 읽기까지: 1시간부터 두 배, 최대 하루
+GONE_BACKOFF_MAX = 86400.0
 ROUND_READ_BUDGET = 10.0  # 바퀴마다 드라이브(질문·보고 JSON) 읽기를 기다리는 시간
 
 
 class WorksPoller:
     """한 바퀴: (방을 모르는 open 질문이 있으면) 채널 최상위 1회 + 스레드 방 ROUND_THREADS회.
     드라이브 읽기는 작업 스레드에서 ROUND_READ_BUDGET초만 기다린다: 드라이브가 멈춰도 봇의 tick은 멈추지 않는다.
+    404·410인 방은 GONE_BACKOFF초(이어지면 두 배, 최대 GONE_BACKOFF_MAX초) 동안 읽지 않는다.
     방 커서 (초, messageId)는 기기 로컬이다. "지금 − MARGIN초"까지 다 지난 초만 확정한다.
     호출은 모두 기다리지 않는다(wait=False): 한도·일시 오류면 그 방 커서를 옮기지 않고 바퀴를 끝낸다."""
 
@@ -394,7 +397,9 @@ class WorksPoller:
         state = load_state(self.cfg, self.sb_home)
         jobs: List[Tuple[str, Reply]] = []
         try:
-            for kind, ref, room in self._order(self._candidates(state, today), state, now)[:ROUND_THREADS]:
+            ordered = [c for c in self._order(self._candidates(state, today), state, now)
+                       if now >= float((state["cursors"].get(c[2]) or {}).get("skip_until") or 0)]
+            for kind, ref, room in ordered[:ROUND_THREADS]:
                 cur = state["cursors"].get(room) or {}
                 try:
                     got, cur = self._read(kind, ref, room, cur, now)
@@ -402,6 +407,11 @@ class WorksPoller:
                     self.link.log(f"폴링: 방을 읽지 못함 ({kind}): {e}")
                     if getattr(e, "transient", False):
                         break
+                    if getattr(e, "kind", None) == "gone":  # 사라진 방: 물러나 다른 방의 칸을 차지하지 않는다
+                        gone = int(cur.get("gone") or 0) + 1
+                        state["cursors"][room] = {**cur, "gone": gone, "read_at": now,
+                                                  "skip_until": now + min(GONE_BACKOFF * 2 ** (gone - 1),
+                                                                          GONE_BACKOFF_MAX)}
                     continue
                 state["cursors"][room] = cur
                 jobs += got

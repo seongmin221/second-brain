@@ -193,3 +193,21 @@ def test_stuck_drive_does_not_stall_round(tmp_path, monkeypatch):
             break
         time.sleep(0.02)
     assert [r.text for _, r in w.poller.round(TODAY)] == ["1번 제외"]
+
+
+def test_gone_room_does_not_take_a_slot_every_round(poll_world):
+    """계속 404인 방은 바퀴마다 읽지 않는다(물러난다). 다른 방은 그대로 읽는다."""
+    w = poll_world.with_reports(2)
+    r = Report(w.w.cfg, "2026-11-01", w.w.cfg.device, "gone")
+    key = w.w.m.send_text("📒 오래된 보고")
+    r.add_message_ref(key, "nope")  # 방이 사라짐(404)
+    w.fake.advance(5)
+    w.poller.days = 60
+    reads = 0
+    for _ in range(20):  # 10분
+        n = len(w.fake.calls)
+        w.poller.round(TODAY)
+        reads += w.fake.calls[n:].count(("list", "nope"))
+        w.fake.advance(30)
+    assert reads <= 2
+    assert all(c.get("full") for room, c in w.cursors()["cursors"].items() if room != "nope")
