@@ -953,6 +953,8 @@ def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory:
         return f"{'OK' if good else 'FAIL'} {text}"
 
     conf = cfg.messenger if isinstance(cfg.messenger, dict) else {}
+    if not conf:
+        return [ok(False, "설정: config.json에 messenger 설정이 없음 (type slack 또는 works)")]
     if conf.get("type") != "slack":
         return [ok(False, "설정: config.json의 messenger.type이 slack이 아님")]
     lines = []
