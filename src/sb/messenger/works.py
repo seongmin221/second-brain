@@ -9,7 +9,8 @@
 - 메시지 키 W:<초>:<방>:<messageId>. 스레드 답글 응답의 channelId(스레드 방)를 thread_rooms에 둔다.
 - 결과 불명이면 보낸 시각 −1초 ~ +120초 안의 보내는 계정 글에서 같은 본문을 찾는다(같은 프로세스 안이라 본문을 직접
   비교한다. 설계 6.4의 HMAC 지문 대신, 계획의 판단).
-- 응답 작성자가 sender가 아니면(다른 계정 토큰) 이 프로세스는 더 보내지 않는다.
+- 응답 작성자가 sender가 아니면(다른 계정 토큰) 이 프로세스는 더 보내지 않는다. 다른 계정 토큰도 읽기는 성공하므로
+  wrong-sender 기록은 읽기 성공으로 지우지 않고, 작성자가 맞는 보내기가 성공해야 지운다.
 """
 from __future__ import annotations
 
@@ -20,7 +21,8 @@ from typing import Callable, Dict, List, Optional
 
 from sb.config import SB_HOME, Config
 from sb.messenger import MessengerError, Question
-from sb.messenger.works_api import WorksApi, WorksError, clear_fault, read_token, record_fault, works_service
+from sb.messenger.works_api import (WorksApi, WorksError, clear_fault, read_fault, read_token, record_fault,
+                                       works_service)
 from sb.messenger.works_msg import WMsg, escape, parse_key, read_msg, split_chunks, to_plain
 
 LOOKUP_BEFORE = 1
@@ -53,6 +55,7 @@ class WorksMessenger:
         self.sleep = sleep
         self.thread_rooms: Dict[str, str] = {}
         self.blocked = False
+        self._sender_ok = False
         if api is None:
             api = WorksApi(self.base, lambda: read_token(works_service(cfg.purpose)), on_fault=self._on_fault,
                            log=log)
@@ -60,7 +63,8 @@ class WorksMessenger:
 
     def _on_fault(self, err: Optional[WorksError]) -> None:
         if err is None:
-            clear_fault(self.cfg, self.sb_home)
+            if (read_fault(self.cfg, self.sb_home) or {}).get("kind") != "wrong-sender":
+                clear_fault(self.cfg, self.sb_home)
         else:
             record_fault(self.cfg, err, datetime.now().astimezone(), self.sb_home)
 
@@ -106,6 +110,9 @@ class WorksMessenger:
             err = WorksError(op, "wrong-sender")
             self._on_fault(err)
             raise err
+        if not self._sender_ok:  # 이 프로세스의 첫 보내기 성공: wrong-sender까지 모든 고장 기록을 지운다
+            self._sender_ok = True
+            clear_fault(self.cfg, self.sb_home)
         w = read_msg(resp, str(resp.get("channelId") or ""))
         if w is None:
             raise WorksError(op, "bad-response", sent="maybe")

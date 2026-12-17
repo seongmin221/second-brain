@@ -136,3 +136,35 @@ def test_incomplete_read_is_network_error(fake):
     with pytest.raises(WorksError) as e:
         fake.api.post("CH", "x")
     assert (e.value.kind, e.value.sent) == ("network", "maybe")
+
+
+def _hooked(fake, cfg, sb_home):
+    """새 프로세스처럼: 고장 기록을 쓰는 WorksApi를 단 메신저."""
+    from sb.messenger.works_api import WorksApi
+    m = WorksMessenger(cfg, api=fake.api, wallclock=fake.now, sb_home=sb_home)
+    m.api = WorksApi(fake.base, lambda: fake.token, opener=fake.http, clock=fake.now, sleep=fake.advance,
+                     on_fault=m._on_fault)
+    return m
+
+
+def test_wrong_sender_fault_survives_read_until_good_send(fake, cfg_with, tmp_path):
+    """다른 계정 토큰은 읽기에 성공한다: 새 프로세스의 첫 읽기 성공이 wrong-sender 기록을 지우지 않는다."""
+    cfg, sb_home = cfg_with(WORKS_CONF), tmp_path / "sbhome"
+    fake.post_sender = "UOTHER"
+    with pytest.raises(WorksError):
+        _hooked(fake, cfg, sb_home).send_text("x")
+    m = _hooked(fake, cfg, sb_home)  # 봇이 다시 뜸
+    m.api.list("CH", base_sec=0)
+    assert read_fault(cfg, sb_home)["kind"] == "wrong-sender"
+    fake.post_sender = "USB"  # 사용자가 보내는 계정 토큰으로 고침
+    m.send_text("y")
+    assert read_fault(cfg, sb_home) is None
+
+
+def test_auth_fault_still_cleared_by_read(fake, cfg_with, tmp_path):
+    from sb.messenger.works_api import record_fault
+    from datetime import datetime
+    cfg, sb_home = cfg_with(WORKS_CONF), tmp_path / "sbhome"
+    record_fault(cfg, WorksError("list", "auth", 401), datetime.now().astimezone(), sb_home)
+    _hooked(fake, cfg, sb_home).api.list("CH", base_sec=0)
+    assert read_fault(cfg, sb_home) is None
