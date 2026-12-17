@@ -251,20 +251,26 @@ HOT = 600
 MARGIN = 2
 TOP_COUNT = 100
 ROUND_PAGES = 2
+ROUND_READ_BUDGET = 10.0  # 바퀴마다 드라이브(질문·보고 JSON) 읽기를 기다리는 시간
 
 
 class WorksPoller:
     """한 바퀴: (방을 모르는 open 질문이 있으면) 채널 최상위 1회 + 스레드 방 ROUND_THREADS회.
+    드라이브 읽기는 작업 스레드에서 ROUND_READ_BUDGET초만 기다린다: 드라이브가 멈춰도 봇의 tick은 멈추지 않는다.
     방 커서 (초, messageId)는 기기 로컬이다. "지금 − MARGIN초"까지 다 지난 초만 확정한다.
     호출은 모두 기다리지 않는다(wait=False): 한도·일시 오류면 그 방 커서를 옮기지 않고 바퀴를 끝낸다."""
 
     def __init__(self, link: WorksLink, cfg: Config, *, wallclock: Optional[Callable[[], float]] = None,
-                 sb_home: Optional[Path] = None, days: Optional[int] = None):
+                 sb_home: Optional[Path] = None, days: Optional[int] = None,
+                 read_budget: float = ROUND_READ_BUDGET):
+        import threading
         self.link = link
         self.cfg = cfg
         self.wallclock = wallclock or link.wallclock
         self.sb_home = Path(sb_home) if sb_home is not None else link.sb_home
         self.days = days
+        self.read_budget = read_budget
+        self._reading = threading.Lock()
 
     def _discover(self, state: dict, refs: List[str]) -> None:
         secs = [p[0] for p in (parse_key(r) for r in refs) if p is not None]
@@ -277,27 +283,56 @@ class WorksPoller:
             if w is not None and w.key in wanted and w.thread_room:
                 state["rooms"][w.key] = w.thread_room
 
-    def _candidates(self, state: dict, today: str) -> List[Tuple[str, str, str]]:
+    def _drive_refs(self, today: str) -> Tuple[List[Tuple[str, Optional[str]]], List[Tuple[str, Optional[str]]]]:
+        """드라이브(질문·보고 JSON)에서 (질문 원글, 방)과 (보고 원글, 방). 작업 스레드에서 돈다."""
         from sb.bot import CATCH_UP_DAYS, recent_report_refs
         from sb.messenger import open_questions, question_ref
-        out: List[Tuple[str, str, str]] = []
-        unknown: List[str] = []
-        questions = []
+        questions: List[Tuple[str, Optional[str]]] = []
         for q in open_questions(self.cfg, on_error=self.link.log):
             ref, room = question_ref(self.cfg, q.qid)
             if ref:
-                questions.append((ref, room or state["rooms"].get(ref)))
-        unknown = [ref for ref, room in questions if not room]
-        reports = []
+                questions.append((ref, room))
+        reports: List[Tuple[str, Optional[str]]] = []
         for _, ref in recent_report_refs(self.cfg, today, self.days or CATCH_UP_DAYS):
-            if parse_key(ref) is None:
-                continue
-            room = self.link.messenger.thread_room(ref) or thread_room_of(self.cfg, ref) or state["rooms"].get(ref)
-            reports.append((ref, room))
-            if not room:  # 본문 보내기가 실패한 보고: 사용자가 답하면 채널에 threadChannelId가 생긴다
-                unknown.append(ref)
+            if parse_key(ref) is not None:
+                reports.append((ref, self.link.messenger.thread_room(ref) or thread_room_of(self.cfg, ref)))
+        return questions, reports
+
+    def reading(self) -> bool:
+        """앞 바퀴의 드라이브 읽기가 아직 돌고 있는가."""
+        return self._reading.locked()
+
+    def _read_drive(self, today: str):
+        """_drive_refs를 read_budget초 안에서만 기다린다. 못 끝나면 None(이번 바퀴는 건너뜀).
+        멈춘 읽기가 남아 있으면 새로 시작하지 않는다(멈춘 드라이브에 스레드가 쌓이지 않게)."""
+        from sb.session_start import call_within
+        if not self._reading.acquire(blocking=False):
+            self.link.log("폴링: 앞 드라이브 읽기가 아직 끝나지 않아 이번 바퀴를 건너뜀")
+            return None
+
+        def work():
+            try:
+                return self._drive_refs(today)
+            finally:
+                self._reading.release()
+        finished, value = call_within(work, self.read_budget, name="sb-works-refs")
+        if not finished:
+            self.link.log(f"폴링: 드라이브를 {self.read_budget:g}초 안에 읽지 못해 이번 바퀴를 건너뜀"
+                          " (클라우드 드라이브가 멈췄을 수 있음)")
+            return None
+        return value
+
+    def _candidates(self, state: dict, today: str) -> List[Tuple[str, str, str]]:
+        got = self._read_drive(today)
+        if got is None:
+            return []
+        questions = [(ref, room or state["rooms"].get(ref)) for ref, room in got[0]]
+        reports = [(ref, room or state["rooms"].get(ref)) for ref, room in got[1]]
+        unknown = [ref for ref, room in questions if not room]
+        unknown += [ref for ref, room in reports if not room]  # 본문 보내기가 실패한 보고: 답하면 방이 생긴다
         if unknown:
             self._discover(state, unknown)
+        out: List[Tuple[str, str, str]] = []
         for ref, room in reports:
             room = room or state["rooms"].get(ref)
             if room:

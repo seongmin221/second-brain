@@ -162,3 +162,34 @@ def test_report_with_unknown_room_found_by_round(tmp_path):
         jobs += w.poller.round(TODAY)
         w.fake.advance(30)
     assert [(k, r.text) for k, r in jobs] == [("reply", "1번 제외. 틀림 / 2번 제외")]
+
+
+def test_stuck_drive_does_not_stall_round(tmp_path, monkeypatch):
+    """폴러의 드라이브 읽기(질문·보고)가 멈춰도 바퀴는 시간 제한 안에 끝나고, 멈춘 읽기를 또 시작하지 않는다."""
+    import threading
+    import time
+
+    import sb.messenger as messenger
+    w = PollWorld(tmp_path)
+    w.fake.says("1번 제외", thread=w.parent_id)
+    w.fake.advance(3)
+    w.poller = WorksPoller(w.link, w.w.cfg, read_budget=0.2)
+    gate = threading.Event()
+    started = []
+    real = messenger.open_questions
+
+    def stuck(cfg, on_error=None):
+        started.append(1)
+        gate.wait(10)
+        return real(cfg, on_error=on_error)
+    monkeypatch.setattr(messenger, "open_questions", stuck)
+    t0 = time.monotonic()
+    assert w.poller.round(TODAY) == []
+    assert w.poller.round(TODAY) == []  # 앞 읽기가 아직 멈춰 있음: 새로 시작하지 않는다
+    assert time.monotonic() - t0 < 2 and len(started) == 1
+    gate.set()
+    for _ in range(50):
+        if not w.poller.reading():
+            break
+        time.sleep(0.02)
+    assert [r.text for _, r in w.poller.round(TODAY)] == ["1번 제외"]
