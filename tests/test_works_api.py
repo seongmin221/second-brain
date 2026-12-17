@@ -199,3 +199,52 @@ def test_window_count_is_thread_safe(fake, monkeypatch):
     for t in ts:
         t.join()
     assert len(ok) == 18 and len(bad) == 12
+
+
+def test_fault_backs_off_instead_of_calling_every_round(fake):
+    """401이 계속되면 30초 폴링이 매번 호출하지 않는다: 고장 뒤 물러난 동안은 호출 없이 같은 고장을 낸다."""
+    fake.token = "new"  # 저장된 토큰이 틀림 (보내는 계정 PAT가 바뀜)
+    api = WorksApi(fake.base, lambda: "old", opener=fake.http, clock=fake.now, sleep=fake.advance)
+    for _ in range(20):  # 30초 × 20 = 10분
+        with pytest.raises(WorksError) as e:
+            api.list("CH", base_sec=0, wait=False)
+        assert e.value.kind == "auth" and e.value.fault and e.value.sent == "no"
+        fake.advance(30)
+    assert len(fake.calls) <= 10  # 물러나지 않으면 40회(바퀴마다 401 → 토큰 다시 읽기 → 401)
+
+
+def test_fault_backoff_ends_and_success_resets(fake):
+    tokens = {"v": "old"}
+    fake.token = "new"
+    api = WorksApi(fake.base, lambda: tokens["v"], opener=fake.http, clock=fake.now, sleep=fake.advance)
+    with pytest.raises(WorksError):
+        api.list("CH", base_sec=0, wait=False)
+    tokens["v"] = "new"  # 사용자가 토큰을 고침
+    n = len(fake.calls)
+    with pytest.raises(WorksError):
+        api.list("CH", base_sec=0, wait=False)  # 아직 물러난 동안: 호출 없음
+    assert len(fake.calls) == n
+    fake.advance(60)
+    api.list("CH", base_sec=0, wait=False)  # 물러남이 끝나면 토큰을 다시 읽어 성공
+    fake.token = "newer"
+    tokens["v"] = "newer-wrong"
+    with pytest.raises(WorksError):
+        api.list("CH", base_sec=0, wait=False)
+    fake.advance(60)  # 성공이 물러남을 처음(60초)으로 되돌렸다
+    tokens["v"] = "newer"
+    api.list("CH", base_sec=0, wait=False)
+
+
+def test_no_token_backs_off_keychain_reads(fake):
+    reads = []
+
+    def reader():
+        reads.append(1)
+        raise WorksError("keychain", "no-token")
+    api = WorksApi(fake.base, reader, opener=fake.http, clock=fake.now, sleep=fake.advance)
+    for _ in range(20):
+        with pytest.raises(WorksError) as e:
+            api.list("CH", base_sec=0, wait=False)
+        assert e.value.kind == "no-token"
+        fake.advance(30)
+    assert len(reads) <= 5 and fake.calls == []

@@ -5,6 +5,8 @@
 - 결과: 성공이면 응답 JSON, 실패면 WorksError(sent: no = 확실히 안 감, maybe = 결과 불명).
 - 토큰은 Keychain에서만 읽고 로그·예외 문구·repr에 넣지 않는다. 로그에는 호출 종류·상태 코드·걸린 시간·남은 한도만.
 - 고장(401·403·토큰 없음·다른 계정)은 on_fault(err), 성공은 on_fault(None)으로 알린다(설계 6.10).
+- 고장 뒤 물러나기: 고장이 나면 FAULT_BACKOFF초(고장이 이어질 때마다 두 배, 최대 FAULT_BACKOFF_MAX초) 동안 이
+  프로세스의 호출은 HTTP·Keychain 없이 같은 고장을 낸다. 끝나면 토큰을 다시 읽어 한 번 해 보고, 성공하면 처음으로 돌아간다.
 """
 from __future__ import annotations
 
@@ -33,6 +35,8 @@ PER_WINDOW = 20
 SEND_RESERVE = 2
 MAX_TRIES = 6
 FAULT_FILE = "works-fault.json"
+FAULT_BACKOFF = 60.0
+FAULT_BACKOFF_MAX = 600.0
 
 TRANSIENT_KINDS = frozenset({"ratelimited", "server", "network", "budget"})
 FAULT_KINDS = frozenset({"auth", "scope", "no-token", "wrong-sender"})
@@ -122,6 +126,9 @@ class WorksApi:
         self._paused_until = 0.0
         self._mutex = threading.Lock()  # 봇은 폴링(주 스레드)과 처리(작업 스레드)가 같은 창을 쓴다
         self._clean = False
+        self._held: Optional[WorksError] = None  # 물러난 동안 낼 고장
+        self._held_until = 0.0
+        self._backoff = FAULT_BACKOFF
 
     def __repr__(self) -> str:
         return "WorksApi(<token>)"
@@ -151,8 +158,20 @@ class WorksApi:
 
     # ---- 호출 ----
 
+    def _check_held(self, op: str) -> None:
+        with self._mutex:
+            held = self._held if self._clock() < self._held_until else None
+        if held is not None:
+            raise WorksError(op, held.kind, held.status, "no")
+
     def _fault(self, err: Optional[WorksError]) -> None:
-        """고장이면 늘 알린다. 성공은 이 프로세스의 첫 성공과 고장 뒤 첫 성공만 알린다(앞 프로세스의 기록도 지운다)."""
+        """고장이면 늘 알리고 물러난다. 성공은 이 프로세스의 첫 성공과 고장 뒤 첫 성공만 알린다(앞 프로세스의 기록도 지운다)."""
+        with self._mutex:
+            if err is None:
+                self._held, self._backoff = None, FAULT_BACKOFF
+            else:
+                self._held, self._held_until = err, self._clock() + self._backoff
+                self._backoff = min(self._backoff * 2, FAULT_BACKOFF_MAX)
         if self._on_fault is None or (err is None and self._clean):
             return
         try:
@@ -175,6 +194,7 @@ class WorksApi:
         send = method == "POST"
         reread = False
         for _ in range(MAX_TRIES):
+            self._check_held(op)
             self._slot(op, send, wait)
             token = self._token_value(op)
             url = self._base + path + ("?" + urllib.parse.urlencode(query, quote_via=urllib.parse.quote)
