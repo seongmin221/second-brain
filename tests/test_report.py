@@ -174,3 +174,13 @@ def test_report_save_then_other_stage_numbers_in_order(tmp_path):
     r.save()
     r.add("promote", _ap("p1", action="move_tier"), "y")
     assert [(i.n, i.title) for i in r.finalize()] == [(1, "p1"), (2, "e1")]
+
+
+def test_thread_rooms_saved_and_found(tmp_path):
+    from sb.report import thread_room_of
+    cfg = _cfg(tmp_path)
+    r = Report(cfg, "2026-12-16", "d", "run")
+    r.add_message_ref("W:1:CH:1", "thr1")
+    r.add_message_ref("W:2:CH:2")
+    assert Report(cfg, "2026-12-16", None, None).thread_rooms == {"W:1:CH:1": "thr1"}
+    assert thread_room_of(cfg, "W:1:CH:1") == "thr1" and thread_room_of(cfg, "W:9:CH:9") is None

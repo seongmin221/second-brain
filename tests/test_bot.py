@@ -107,7 +107,7 @@ def note_paths(w):
 
 
 def applied_rows(w):
-    p = state_dir(w.cfg) / "slack" / "applied.jsonl"
+    p = bot.applied_path(w.cfg)
     return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines()] if p.exists() else []
 
 
@@ -1069,3 +1069,17 @@ def test_other_bot_eyes_is_not_retried(world):
     b.tick()
     b.drain()
     assert not b.retry and applied_rows(w) == []
+
+
+def test_main_doctor_without_messenger_says_missing(tmp_path, monkeypatch, capsys):
+    """config.json에 messenger가 없으면(null) Slack 점검으로 빠지지 않고 설정이 없다고 안내한다."""
+    monkeypatch.setenv("SB_CONFIG", str(write_cfg(tmp_path)))
+    monkeypatch.setattr(bot, "LOG_DIR", tmp_path / "logs")
+    assert bot.main(["doctor"]) == 1
+    out = capsys.readouterr().out
+    assert out.strip() == "FAIL 설정: config.json에 messenger 설정이 없음 (type slack 또는 works)"
+
+
+def test_doctor_other_type_still_says_not_slack(world):
+    lines, _ = run_doctor(world, messenger={"type": "file"})
+    assert lines == ["FAIL 설정: config.json의 messenger.type이 slack이 아님"]

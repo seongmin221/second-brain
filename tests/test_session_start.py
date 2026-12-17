@@ -182,3 +182,28 @@ def test_call_within_late_error_is_dropped():
     import time
     time.sleep(0.05)
     assert called == []
+
+
+def test_session_start_warns_on_fault(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from sb.messenger.works_api import WorksError, clear_fault, record_fault
+    cfg_work = Config("work", "mac-mini-user", tmp_path / "brain",
+                      {"type": "works", "base": "b", "channel": "c", "user": "u", "sender": "s"})
+    (tmp_path / "brain").mkdir()
+    sb_home = tmp_path / "sbh"
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=timezone(timedelta(hours=9)))
+    record_fault(cfg_work, WorksError("list", "auth", 401, "no"), now, sb_home)
+    _, warns = build_context(cfg_work, None, False, sb_home=sb_home)
+    assert any("Works 메신저가 끊겼습니다(auth, 12/16부터)" in w for w in warns)
+    clear_fault(cfg_work, sb_home)
+    _, warns = build_context(cfg_work, None, False, sb_home=sb_home)
+    assert not any("Works" in w for w in warns)
+
+
+def test_call_within_does_not_keep_finished_workers():
+    """상주 봇은 30초마다 call_within을 부른다: 끝난 스레드가 _workers에 쌓이지 않는다(리뷰 12-17 #1)."""
+    from sb.session_start import call_within
+    for i in range(50):
+        assert call_within(lambda i=i: i, 1.0, name="t") == (True, i)
+    assert sum(1 for w in ss._workers if not w.is_alive()) <= 1

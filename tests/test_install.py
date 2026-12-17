@@ -532,3 +532,12 @@ def test_install_again_relaunches_bot(env):
     install(app, cfg, home, NOW, launchctl_run=rec)
     assert [c[1:3] for c in rec.calls if c[1] == "kickstart"] == [["kickstart", "-k"]]
     assert all("routine" not in c[-1] for c in rec.calls if c[1] in ("kickstart", "bootout"))
+
+
+def test_install_works_adds_bot_agent(env):
+    from conftest import LaunchctlRecorder
+    app, home, cfg = env
+    cfg = Config(cfg.purpose, cfg.device, cfg.brain_root,
+                 {"type": "works", "base": "b", "channel": "c", "user": "u", "sender": "s"})
+    install(app, cfg, home, NOW, launchctl_run=LaunchctlRecorder())
+    assert (home / "Library" / "LaunchAgents" / "dev.second-brain.personal.bot.plist").exists()

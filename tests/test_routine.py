@@ -1042,3 +1042,76 @@ def test_unwritable_notice_marks_do_not_crash_or_spam(env, monkeypatch):
     for i in range(3):
         assert env.run(now=NOW + timedelta(minutes=5 * i)).status == "no-access"
     assert env.messages() == [] and "알림 표시(wait-record)를 쓰지 못해" in env.log_text()
+
+
+# ---- Works: 보고 스레드 방, 질문 글 ref, 같은 스레드에 다시 묻기 ----
+
+from fake_works import FakeWorks  # noqa: E402
+from sb.messenger import question_ref  # noqa: E402
+from sb.messenger.works import WorksMessenger  # noqa: E402
+from sb.messenger.works_msg import parse_key  # noqa: E402
+from sb.state import read_json  # noqa: E402
+
+WORKS_CONF = {"type": "works", "base": "https://works.example.invalid/v1.0/", "channel": "CH", "user": "UME",
+              "sender": "USB"}
+
+
+@pytest.fixture
+def works_env(env):
+    env.cfg = Config("work", "mac-mini-user", env.brain, WORKS_CONF)
+    env.fake = FakeWorks()
+    env.messenger = WorksMessenger(env.cfg, api=env.fake.api, wallclock=env.fake.now, sleep=env.fake.advance,
+                                   sb_home=env.home)
+    return env
+
+
+def _works_question():
+    return Question("demote-20261207-ab12", "demote", "X를 내릴까요?", (("demote", "내리기"), ("keep", "유지")),
+                    {"note_id": "n"})
+
+
+def test_works_report_records_thread_room(works_env, steps_mod):
+    def add(ctx):
+        ctx.report.add("extract", _applied("A"), "이유")
+        return StepResult("ok")
+    assert works_env.run(steps=[steps_mod.make("one", add)]).status == "ran"
+    data = read_json(works_env.brain / "state" / "reports" / f"{TODAY}.json")
+    (ref,) = data["message_refs"]
+    assert data["thread_rooms"][ref] == works_env.fake.thread_room_of(parse_key(ref)[2])
+
+
+def test_works_question_asked_once_then_reasked_in_thread(works_env, steps_mod):
+    w = works_env
+    q = _works_question()
+
+    def ask(ctx):
+        ctx.questions.append(q)
+        return StepResult("ok")
+    assert w.run(steps=[steps_mod.make("one", ask)]).status == "ran"
+    ref, room = question_ref(w.cfg, q.qid)
+    assert parse_key(ref)[1] == "CH" and room is None
+    top = len(w.fake.room("CH"))
+    assert w.run(steps=[steps_mod.make("two")], now=NOW + timedelta(days=1)).status == "ran"  # 답 없음
+    assert len(w.fake.room("CH")) == top  # 새 최상위 글 없음(보고할 것도 없음)
+    _, room = question_ref(w.cfg, q.qid)
+    assert w.fake.room(room)[-1]["content"] == "@이름UME\n아직 답 없음 · 1. 내리기  2. 유지"
+    assert question_ref(w.cfg, q.qid)[0] == ref
+
+
+def test_file_messenger_question_ref_recorded(env, steps_mod):
+    def ask(ctx):
+        ctx.questions.append(_question())
+        return StepResult("ok")
+    assert env.run(steps=[steps_mod.make("one", ask)]).status == "ran"
+    assert question_ref(env.cfg, "demote-20261207-ab12")[0] == "file-1"
+
+
+def test_switch_to_works_asks_slack_question_fresh(works_env, steps_mod):
+    w = works_env
+    q = _works_question()
+    from sb.messenger import record_question, set_question_ref
+    record_question(w.cfg, q)
+    set_question_ref(w.cfg, q.qid, ref="1765850000.000100")  # Slack 때 보낸 글
+    assert w.run(steps=[steps_mod.make("one")]).status == "ran"
+    ref, _ = question_ref(w.cfg, q.qid)
+    assert parse_key(ref) is not None and "[질문 " in w.fake.room("CH")[-1]["content"]

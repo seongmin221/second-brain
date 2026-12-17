@@ -141,12 +141,12 @@ def _read_settings(path: Path) -> dict:
 
 def _install_agents(app: Path, cfg: Config, home: Path, messenger: object, launcher_ok: bool,
                     launchctl_run: Optional[Callable]) -> List[str]:
-    """루틴 LaunchAgent를 올리고, 봇은 메신저가 slack일 때만 두고 아니면 있던 것을 내린다.
+    """루틴 LaunchAgent를 올리고, 봇은 메신저가 slack·works일 때만 두고 아니면 있던 것을 내린다.
     sb-launcher가 없으면(D91) 올리거나 바꾸지 않는다: python을 바로 띄우는 job은 brain을 읽지 못한다.
     내리는 것은 실행 파일과 상관없으므로 그때도 한다."""
     from sb import launchd
     done: List[str] = []
-    slack = isinstance(messenger, dict) and messenger.get("type") == "slack"
+    slack = isinstance(messenger, dict) and messenger.get("type") in ("slack", "works")  # 상주 봇이 필요한 메신저
     if not launcher_ok:
         done.append("경고: launchd 실행 파일이 없어 LaunchAgent를 올리거나 바꾸지 않음."
                     " Xcode Command Line Tools(xcode-select --install)를 설치한 뒤 sb install을 다시 실행하세요")

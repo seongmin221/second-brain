@@ -23,11 +23,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from sb.config import LOG_DIR, Config
+from sb.config import LOG_DIR, SB_HOME, Config
 from sb.exclude import Plan, exclude_item, interpret, undo_item
 from sb.fsio import append_jsonl
 from sb.llm import LlmError
 from sb.lock import Lock, LockBusy
+from sb.link import (CHECK, EYES, REPLY_SUBTYPES, ClaimBusy, Link, Reply, SlackLink,  # noqa: F401
+                     pending_replies, user_reply)
 from sb.messenger import MessengerError
 from sb.messenger.slack import SlackError, SlackMessenger
 from sb.notes import NoteStore
@@ -35,32 +37,36 @@ from sb.report import Report, find_by_message_ref, reports_dir
 from sb.routine import RunContext, StepResult
 from sb.state import StateError, new_run_id, read_json, state_dir
 
-EYES = "eyes"
-CHECK = "white_check_mark"
 CATCH_UP_DAYS = 14
 APPLIED_STATES = ("applied", "repaired")
 # 봇의 5분 재시도 규칙 (리뷰 2): LLM을 부르기 전에 막힌 것과 일시적 Slack 오류만 다시 한다.
 # LLM 실패와 다시 해도 같은 오류는 봇이 다시 하지 않고(PARK) 루틴의 하루 한 번 catch_up에 맡긴다.
 # skipped-other(다른 봇이 처리 중·보고 스레드 아님)는 어느 쪽도 아니다.
-RETRY_STATES = ("skipped-access", "skipped-busy", "slack-transient")
-PARK_STATES = ("llm-failed", "slack-error")  # 작업 예외도 봇이 접는다(Bot._do)
+RETRY_STATES = ("skipped-access", "skipped-busy", "messenger-transient")
+PARK_STATES = ("llm-failed", "messenger-error")  # 작업 예외도 봇이 접는다(Bot._do)
 
 
 def _now() -> datetime:
     return datetime.now().astimezone()
 
 
-# ---- state/slack/applied.jsonl ----
+# ---- state/messenger/applied.jsonl (옛 경로 state/slack/applied.jsonl도 읽는다, 설계 6.6) ----
 
 def applied_path(cfg: Config) -> Path:
+    return state_dir(cfg) / "messenger" / "applied.jsonl"
+
+
+def _old_applied_path(cfg: Config) -> Path:
     return state_dir(cfg) / "slack" / "applied.jsonl"
 
 
 def applied_rows(cfg: Config) -> List[dict]:
-    try:
-        text = applied_path(cfg).read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return []
+    text = ""
+    for path in (_old_applied_path(cfg), applied_path(cfg)):
+        try:
+            text += path.read_text(encoding="utf-8") + "\n"
+        except FileNotFoundError:
+            continue
     out = []
     for line in text.splitlines():
         try:
@@ -86,15 +92,6 @@ def thread_history(cfg: Config, thread_ts: str) -> List[dict]:
 # ---- 답장 하나 ----
 
 @dataclass
-class Reply:
-    channel: str
-    thread_ts: str
-    ts: str
-    user: str
-    text: str
-
-
-@dataclass
 class Env:
     """process_reply가 쓰는 것. 봇과 루틴의 차이는 access_ok·acquire(봇)와 store·lock(루틴)뿐이다."""
     cfg: Config
@@ -109,30 +106,28 @@ class Env:
     access_ok: Optional[Callable[[], bool]] = None  # 봇만: 반영 직전 접근 확인 (D86)
     acquire: Optional[Callable[[], Lock]] = None  # 봇만: lock.acquire(holder="bot")
     lock: Optional[Lock] = None  # 루틴: ctx.lock (항목 사이에 refresh)
+    link: Optional[Link] = None  # 메신저 연결부. None이면 api로 SlackLink를 만든다
 
 
-def _react(env: Env, reply: Reply, name: str) -> bool:
-    """반응을 단다. 이미 달려 있으면 False."""
-    try:
-        env.api.call("reactions.add", channel=reply.channel, timestamp=reply.ts, name=name)  # type: ignore[attr-defined]
-        return True
-    except SlackError as e:
-        if e.error == "already_reacted":
-            return False
-        raise
+def link_of(env: Env, channel: Optional[str] = None, user: Optional[str] = None) -> Link:
+    if env.link is None:
+        env.link = SlackLink(env.api, user, env.log, channel)
+    elif isinstance(env.link, SlackLink):
+        env.link.channel = channel or env.link.channel
+        env.link.user = user or env.link.user
+    return env.link
 
 
-def _unreact(env: Env, reply: Reply, name: str) -> None:
-    try:
-        env.api.call("reactions.remove", channel=reply.channel, timestamp=reply.ts, name=name)  # type: ignore[attr-defined]
-    except SlackError as e:
-        if e.error != "no_reaction":
-            env.log(f"반응을 떼지 못함 ({reply.ts} {name}): {e}")
+def tag(key: str) -> str:
+    """로그용 메시지 이름. Works 키(W:<초>:<방>:<번호>)는 방 ID를 빼고 #번호만 (설계 6.2)."""
+    from sb.messenger.works_msg import parse_key
+    parsed = parse_key(key)
+    return f"#{parsed[2]}" if parsed else str(key)
 
 
 def _leave(env: Env, reply: Reply, why: str, result: str) -> str:
     """반영하지 않고 남긴다. 👀는 process_reply가 뗀다. 다음 catch_up·봇 훑기가 처리한다."""
-    env.log(f"답장 {reply.ts}: {result} ({why})")
+    env.log(f"답장 {tag(reply.ts)}: {result} ({why})")
     return result
 
 
@@ -181,18 +176,14 @@ def _apply(env: Env, reply: Reply, date: str, plan: Plan, lock: Optional[Lock]) 
            "errors": [r.text for r in results if r.kind == "error"] + list(plan.rejected),
            "summary": summary_text(results, plan)}
     append_jsonl(applied_path(cfg), row)
-    env.log(f"답장 {reply.ts}: 반영 (보고 {date}, 제외 {row['excluded']}, 되돌림 {row['undone']},"
+    env.log(f"답장 {tag(reply.ts)}: 반영 (보고 {date}, 제외 {row['excluded']}, 되돌림 {row['undone']},"
             f" 못 함 {len(row['errors'])}개)")
     return row
 
 
-def _finish(env: Env, reply: Reply, row: dict) -> None:
-    """✅를 달고 👀를 뗀 뒤 되짚는 답. ✅가 이미 있었으면(앞에서 끝까지 했음) 답을 다시 하지 않는다."""
-    fresh = _react(env, reply, CHECK)
-    _unreact(env, reply, EYES)
-    if fresh:
-        env.api.call("chat.postMessage", channel=reply.channel, thread_ts=reply.thread_ts,  # type: ignore[attr-defined]
-                     text=str(row.get("summary") or "반영함"))
+def _finish(env: Env, reply: Reply, row: dict, repaired: bool = False) -> None:
+    """완료 표시와 되짚는 답(연결부). 이미 완료 표시가 있으면 답을 다시 하지 않는다."""
+    link_of(env).finish(reply, str(row.get("summary") or "반영함"), repaired=repaired)
 
 
 def process_reply(env: Env, reply: Reply) -> str:
@@ -200,19 +191,23 @@ def process_reply(env: Env, reply: Reply) -> str:
     👀는 이 시도의 표시다: ✅로 끝나지 않은 시도는 예외로 끝나더라도 이 시도가 단 👀만 떼고 나간다(리뷰 1-3,
     리뷰 2-4). 그래야 다음 훑기가 다른 봇이 처리 중인 것(already_reacted)으로 오해하지 않는다. 남(죽은 봇)이 단
     👀는 떼지 않고, 루틴 catch_up이 반영해 ✅를 달 때 정리한다(루틴은 👀를 보지 않는다).
-    예외(SlackError·OSError 등)는 그대로 낸다."""
-    mine = _react(env, reply, EYES)  # 이 시도가 👀를 달았는가
+    예외(MessengerError·OSError 등)는 그대로 낸다.
+    연결부가 late(Works)면 처음에는 표시를 달지 않고 _attempt가 LLM 직전에 단다(설계 6.6). 그 표시는 뗄 수 없다."""
+    link = link_of(env)
+    if link.claim_when == "late":
+        return _attempt(env, reply)
+    mine = link.claim(reply)  # 이 시도가 👀를 달았는가
     if not mine and env.holder == "bot":
-        env.log(f"답장 {reply.ts}: skipped-other (다른 봇이 처리 중)")
+        env.log(f"답장 {tag(reply.ts)}: skipped-other (다른 봇이 처리 중)")
         return "skipped-other"
     try:
         result = _attempt(env, reply)
     except Exception:
         if mine:
-            _unreact(env, reply, EYES)
+            link.unclaim(reply)
         raise
     if result not in APPLIED_STATES and mine:
-        _unreact(env, reply, EYES)  # 남(죽은 봇)이 단 👀는 떼지 않는다 (리뷰 2-4). ✅로 끝나면 _finish가 뗀다
+        link.unclaim(reply)  # 남(죽은 봇)이 단 👀는 떼지 않는다 (리뷰 2-4). ✅로 끝나면 finish가 뗀다
     return result
 
 
@@ -227,7 +222,7 @@ def _attempt(env: Env, reply: Reply) -> str:
         return _leave(env, reply, "보고 스레드가 아님", "skipped-other")
     row = _applied_row(cfg, reply.ts)
     if row is not None:
-        _finish(env, reply, row)
+        _finish(env, reply, row, repaired=True)
         return "repaired"
     if env.access_ok is not None and not env.access_ok():
         return _leave(env, reply, "드라이브 접근 확인 전", "skipped-access")
@@ -242,6 +237,12 @@ def _attempt(env: Env, reply: Reply) -> str:
         row = _applied_row(cfg, reply.ts)  # lock 안에서 다시 본다
         result = "repaired" if row is not None else "applied"
         if row is None:
+            if link_of(env).claim_when == "late":
+                try:
+                    if not link_of(env).claim(reply):
+                        return _leave(env, reply, "이미 완료 표시가 있음", "skipped-other")
+                except ClaimBusy:
+                    return _leave(env, reply, "다른 기기가 처리 중", "skipped-busy")
             try:
                 plan = interpret(env.llm, _report(env, date), reply.text, thread_history(cfg, reply.thread_ts))
             except LlmError as e:
@@ -250,55 +251,11 @@ def _attempt(env: Env, reply: Reply) -> str:
     finally:
         if owned is not None:
             owned.release()
-    _finish(env, reply, row)
+    _finish(env, reply, row, repaired=result == "repaired")
     return result
 
 
 # ---- 스레드 훑기 (루틴 catch_up과 봇 연결 때) ----
-
-def _has_bot_check(msg: dict, bot_user_id: str) -> bool:
-    for r in msg.get("reactions") or []:
-        if r.get("name") == CHECK and bot_user_id in (r.get("users") or []):
-            return True
-    return False
-
-
-REPLY_SUBTYPES = ("thread_broadcast",)  # "채널(DM)에도 보내기"로 단 답장. message_changed·deleted 등은 무시 (리뷰 1-5)
-
-
-def user_reply(msg: dict, channel: str, user: str) -> Optional[Reply]:
-    """메시지 하나가 처리할 답장인지: 스레드 안 답장(부모 아님), 설정 사용자, 봇 글 아님, subtype은
-    REPLY_SUBTYPES만. 실시간 이벤트(reply_from_event)와 훑기(pending_replies)가 같이 쓴다."""
-    thread_ts, ts = msg.get("thread_ts"), msg.get("ts")
-    if not thread_ts or not ts or thread_ts == ts:
-        return None
-    if msg.get("user") != user or msg.get("bot_id"):
-        return None
-    if msg.get("subtype") and msg.get("subtype") not in REPLY_SUBTYPES:
-        return None
-    return Reply(channel, str(thread_ts), str(ts), user, str(msg.get("text") or ""))
-
-
-def pending_replies(messages: List[dict], channel: str, user: str, bot_user_id: str) -> List[Reply]:
-    """✅(봇)가 없는 사용자 답장."""
-    out = []
-    for m in messages:
-        reply = user_reply(m, channel, user)
-        if reply is not None and not _has_bot_check(m, bot_user_id):
-            out.append(reply)
-    return out
-
-
-def _replies(api, channel: str, ts: str) -> List[dict]:
-    out: List[dict] = []
-    cursor = None
-    while True:
-        res = api.call("conversations.replies", channel=channel, ts=ts, cursor=cursor, limit=200)
-        out += list(res.get("messages") or [])
-        cursor = (res.get("response_metadata") or {}).get("next_cursor")
-        if not res.get("has_more") or not cursor:
-            return out
-
 
 def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> List[Tuple[str, str]]:
     """(날짜, 보고 메시지 ts). 오늘부터 days일 전까지의 보고. 파일 ref(file:…)는 뺀다."""
@@ -322,12 +279,12 @@ def recent_report_refs(cfg: Config, today: str, days: int = CATCH_UP_DAYS) -> Li
 
 
 def try_reply(env: Env, reply: Reply) -> str:
-    """process_reply의 결과, 또는 Slack 오류면 slack-transient/slack-error."""
+    """process_reply의 결과, 또는 메신저 오류면 messenger-transient/messenger-error."""
     try:
         return process_reply(env, reply)
-    except SlackError as e:
-        env.log(f"답장 {reply.ts}: Slack 오류: {e}")
-        return "slack-transient" if e.transient else "slack-error"
+    except MessengerError as e:
+        env.log(f"답장 {tag(reply.ts)}: 메신저 오류: {e}")
+        return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
 
 
 def park_key(reply: Reply) -> Tuple[str, str]:
@@ -340,18 +297,21 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
     """최근 보고 스레드의 ✅ 없는 답장을 차례로 처리한다. (반영한 수, 미룬 수).
     미룬 수는 5분 재시도 대상(RETRY_STATES)과 일시적 오류로 읽지 못한 스레드다. 0이 아니면 봇은 다음 점검 때
     다시 훑는다. parked(봇만)를 주면 그 안의 답장은 건너뛰고, PARK_STATES로 끝난 답장을 넣는다.
-    한 스레드의 Slack 오류는 그 스레드만 건너뛴다."""
-    bot_user_id = str(env.api.call("auth.test").get("user_id") or "")  # type: ignore[attr-defined]
+    한 스레드의 메신저 오류는 그 스레드만 건너뛴다."""
+    link = link_of(env, channel, user)
+    begin = getattr(link, "begin_sweep", None)
+    if callable(begin):
+        begin()
     done = deferred = 0
     for date, ref in recent_report_refs(env.cfg, today, days):
         try:
-            messages = _replies(env.api, channel, ref)
-        except SlackError as e:
-            env.log(f"보고 {date} 스레드를 읽지 못함 ({ref}): {e}")
-            if e.transient:
+            replies = link.pending(ref)
+        except MessengerError as e:
+            env.log(f"보고 {date} 스레드를 읽지 못함: {e}")
+            if getattr(e, "transient", False):
                 deferred += 1
             continue
-        for reply in pending_replies(messages, channel, user, bot_user_id):
+        for reply in replies:
             if parked is not None and park_key(reply) in parked:
                 continue
             result = try_reply(env, reply)
@@ -365,29 +325,153 @@ def sweep(env: Env, channel: str, user: str, today: str, days: int = CATCH_UP_DA
 
 
 def catch_up(ctx: RunContext) -> StepResult:
-    """루틴 단계 3: 보고 스레드를 다시 읽어 ✅ 없는 답장만 처리한다 (D31, D86). 루틴 lock 안에서 돈다."""
+    """루틴 단계 3: 보고 스레드를 다시 읽어 완료 표시 없는 답장만 처리한다 (D31, D86). 루틴 lock 안에서 돈다.
+    Works면 질문 스레드의 번호 답도 처리한다(설계 6.7). 남은 질문은 루틴 끝(_send_questions)에서 다시 묻는다."""
+    from sb.messenger.works_link import WorksLink, link_for
     messenger = ctx.messenger
-    if not isinstance(messenger, SlackMessenger):
-        return StepResult("skipped", "Slack 아님")
-    env = Env(cfg=ctx.cfg, api=messenger.api, holder="routine", llm=ctx.llm, now=_now, log=ctx.log,
-              device=ctx.cfg.device, store=ctx.store, lock=ctx.lock,
+    link = link_for(messenger, ctx.cfg, log=ctx.log)
+    if link is None:
+        return StepResult("skipped", "답장을 받는 메신저(Slack·Works)가 아님")
+    env = Env(cfg=ctx.cfg, api=getattr(messenger, "api", None), holder="routine", llm=ctx.llm, now=_now,
+              log=ctx.log, device=ctx.cfg.device, store=ctx.store, lock=ctx.lock, link=link,
               report_for=lambda d: ctx.report if d == ctx.today else Report(ctx.cfg, d, None, None))
     try:
-        channel = messenger.channel()
-        done, deferred = sweep(env, channel, messenger.user, ctx.today)
-    except SlackError as e:  # 보내기 실패와 같은 원칙: 단계를 실패시키지 않는다
-        ctx.log(f"Slack 응답 점검을 하지 못함: {e}")
-        return StepResult("ok", f"Slack 오류: {e.error}", {"applied": 0, "deferred": 0})
-    return StepResult("ok", f"답장 {done}개 반영, {deferred}개 미룸", {"applied": done, "deferred": deferred})
+        channel = messenger.channel()  # type: ignore[attr-defined]
+        done, deferred = sweep(env, channel, messenger.user, ctx.today)  # type: ignore[attr-defined]
+    except MessengerError as e:  # 보내기 실패와 같은 원칙: 단계를 실패시키지 않는다
+        ctx.log(f"메신저 응답 점검을 하지 못함: {e}")
+        code = getattr(e, "error", None) or getattr(e, "kind", None) or type(e).__name__
+        return StepResult("ok", f"메신저 오류: {code}", {"applied": 0, "deferred": 0})
+    counts = {"applied": done, "deferred": deferred}
+    text = f"답장 {done}개 반영, {deferred}개 미룸"
+    if isinstance(link, WorksLink):
+        answered, later = sweep_questions(env, link)
+        counts["answered"] = answered
+        counts["deferred"] += later
+        text += f", 질문 답 {answered}개"
+    return StepResult("ok", text, counts)
+
+
+# ---- 질문 번호 답 (Works, 설계 6.7) ----
+
+def parse_choice(text: str, options) -> Optional[str]:
+    """답 글 → 선택지 value. 1..n 번호 또는 선택지 이름과 똑같은 글. 아니면 None. LLM을 쓰지 않는다."""
+    t = str(text or "").strip()
+    opts = list(options or [])
+    if t.isdigit():
+        n = int(t)
+        return opts[n - 1][0] if 1 <= n <= len(opts) else None
+    for value, label in opts:
+        if t == label:
+            return value
+    return None
+
+
+_RO = {1: "로", 2: "로", 3: "으로", 4: "로", 5: "로", 6: "으로", 7: "로", 8: "로", 9: "로", 0: "으로"}
+
+
+def _choice_hint(n: int) -> str:
+    nums = [str(i) for i in range(1, n + 1)]
+    if n <= 1:
+        return "1로 답해 주세요"
+    head = ", ".join(nums[:-1])
+    return f"{head} 또는 {nums[-1]}{_RO[n % 10]} 답해 주세요"
+
+
+def handle_answer(env: Env, reply: Reply) -> str:
+    """질문 스레드의 번호 답: 질문 찾기 → 접근 → lock → open인가 → 번호 → 처리 표시 → dispatch_answer → 결과 글.
+    결과: answered, unclear, already, ignored, skipped-access, skipped-busy, skipped-other, failed.
+    접근·lock으로 막히면 글을 달지 않는다(완료 줄이 생기면 다시 시도하지 않으므로). 다음 훑기가 다시 한다."""
+    from sb.messenger import dispatch_answer, find_question_by_ref, open_questions
+    link = link_of(env)
+    q = find_question_by_ref(env.cfg, reply.thread_ts)
+    if q is None:
+        return "ignored"
+    if env.access_ok is not None and not env.access_ok():
+        env.log(f"질문 답 {q.qid}: skipped-access")
+        return "skipped-access"
+    owned = None
+    if env.acquire is not None:
+        try:
+            owned = env.acquire()
+        except LockBusy:
+            env.log(f"질문 답 {q.qid}: skipped-busy")
+            return "skipped-busy"
+    try:
+        is_done = getattr(link, "is_done", None)
+        if q.qid not in {o.qid for o in open_questions(env.cfg, on_error=env.log)}:
+            if callable(is_done) and is_done(reply):  # 이 답은 이미 처리했다(큐에 한 번 더 있었음): 글을 달지 않는다
+                return "already"
+            link.notice(reply, "이미 처리됨")
+            return "already"
+        value = parse_choice(reply.text, q.options)
+        if value is None:
+            if callable(is_done) and is_done(reply):
+                return "unclear"
+            link.notice(reply, _choice_hint(len(q.options)))
+            return "unclear"
+        if link.claim_when == "late":
+            try:
+                if not link.claim(reply):
+                    return "already"
+            except ClaimBusy:
+                env.log(f"질문 답 {q.qid}: skipped-busy (다른 기기가 처리 중)")
+                return "skipped-busy"
+        try:
+            text = dispatch_answer(env.cfg, q.qid, value, by=reply.user, now=env.now())
+        except Exception as e:  # 처리기 실패: dispatch_answer가 질문을 open으로 되돌렸다
+            env.log(f"질문 답 {q.qid}: failed ({type(e).__name__}: {e})")
+            link.notice(reply, f"처리하지 못함: {type(e).__name__}: {e}. 다시 답해 주세요")
+            return "failed"
+    finally:
+        if owned is not None:
+            owned.release()
+    if text == "이미 처리됨":
+        link.notice(reply, text)
+        return "already"
+    label = dict(q.options).get(value, value)
+    link.finish(reply, f"→ {label} ({text})", repaired=False)
+    env.log(f"질문 답 {q.qid}: answered ({value})")
+    return "answered"
+
+
+def try_answer(env: Env, reply: Reply) -> str:
+    try:
+        return handle_answer(env, reply)
+    except MessengerError as e:
+        env.log(f"질문 답 {tag(reply.ts)}: 메신저 오류: {e}")
+        return "messenger-transient" if getattr(e, "transient", False) else "messenger-error"
+
+
+def sweep_questions(env: Env, link) -> Tuple[int, int]:
+    """open 질문마다 완료 줄 없는 답을 차례로 본다. 반영되거나 막히면 그 질문은 거기서 멈춘다. (답한 수, 미룬 수)."""
+    from sb.messenger import open_questions
+    answered = deferred = 0
+    for q in open_questions(env.cfg, on_error=env.log):
+        try:
+            replies = link.question_pending(q)
+        except MessengerError as e:
+            env.log(f"질문 {q.qid} 스레드를 읽지 못함: {e}")
+            if getattr(e, "transient", False):
+                deferred += 1
+            continue
+        for reply in replies:
+            result = try_answer(env, reply)
+            if result == "answered":
+                answered += 1
+                break
+            if result in RETRY_STATES:
+                deferred += 1
+                break
+            if result not in ("unclear", "already"):
+                break
+    return answered, deferred
 
 
 # ---- 버튼 답 ----
 
 def _notice(env: Env, channel: str, thread_ts: str, text: str) -> None:
-    try:
-        env.api.call("chat.postMessage", channel=channel, thread_ts=thread_ts, text=text)  # type: ignore[attr-defined]
-    except SlackError as e:
-        env.log(f"안내를 보내지 못함: {e}")
+    link_of(env).notice(Reply(channel, thread_ts, thread_ts, "", ""), text)
 
 
 def handle_action(env: Env, payload: dict, user: str) -> str:
@@ -571,9 +655,9 @@ class Bot:
 
     # ---- 점검 한 번 ----
 
-    def tick(self) -> None:
+    def _probe(self, now: datetime) -> None:
+        """probe를 쓰고(시간 제한 안에서) 접근을 판정한다."""
         from sb.session_start import call_within
-        now = self._clock()
         try:
             finished, _ = call_within(lambda: self._write_probe(self.cfg, now, self._sb_home), self._probe_budget,
                                       name="sb-bot-probe")
@@ -582,6 +666,10 @@ class Bot:
         except Exception as e:
             self.log(f"probe를 쓰지 못함: {type(e).__name__}: {e}")
         self._check(now)
+
+    def tick(self) -> None:
+        now = self._clock()
+        self._probe(now)
         ok = self.accessible(now)
         if ok and self.client is None:
             try:
@@ -675,6 +763,102 @@ class Bot:
             self._sleep(CHECK_INTERVAL)
 
 
+# ---- Works 상주 봇 (설계 6.5) ----
+
+POLL_INTERVAL = 30  # Works 한 바퀴 주기 (사용자 결정: 30초 고정)
+
+
+class WorksBot(Bot):
+    """30초마다 한 바퀴 읽고, CHECK_INTERVAL마다 probe를 쓴다. 접근 창 안에서만 읽는다(Slack 봇의 연결과 같은 자리).
+    접근 창에 처음 들어오면 최근 보고·질문 스레드를 한 번 훑는다(밀린 답장)."""
+
+    def __init__(self, cfg: Config, messenger, *, poller=None, link=None, **kw):
+        from sb.messenger.works_link import WorksLink, WorksPoller
+        super().__init__(cfg, messenger, "", **kw)
+        self.link = link or WorksLink(messenger, cfg, device=cfg.device, log=self.log)
+        self.poller = poller or WorksPoller(self.link, cfg)
+        self.active = False
+        self._last_probe: Optional[datetime] = None
+
+    def env(self) -> Env:
+        e = super().env()
+        e.api = None
+        e.link = self.link
+        return e
+
+    def tick(self) -> None:
+        now = self._clock()
+        probed = self._last_probe is None or (now - self._last_probe).total_seconds() >= CHECK_INTERVAL
+        if probed:
+            self._last_probe = now
+            self._probe(now)
+        if not self.accessible(now):
+            if self.active:
+                self.log("드라이브 접근이 확인되지 않아 Works 확인을 멈춤")
+            self.active = False
+            return
+        if not self.active:
+            self.active = True
+            self.log("Works 확인을 시작함 (30초마다)")
+            self._sweep_later()
+        elif probed and self.retry:
+            self._sweep_later()
+        try:
+            jobs = self.poller.round(now.date().isoformat())
+        except Exception as e:  # 한 바퀴의 실패로 봇이 멈추지 않는다
+            self.log(f"폴링 실패: {type(e).__name__}: {e}")
+            return
+        for kind, reply in jobs:
+            self.enqueue(("reply" if kind == "reply" else "answer", reply))
+
+    def _do(self, job: tuple) -> None:
+        kind, arg = job
+        if kind not in ("answer", "sweep"):
+            return super()._do(job)
+        try:
+            if kind == "answer":
+                if try_answer(self.env(), arg) in RETRY_STATES:
+                    self.retry = True
+                return
+            env = self.env()
+            done, deferred = sweep(env, self.channel, self.user, self._clock().date().isoformat(),
+                                   parked=self.parked)
+            answered, later = sweep_questions(env, self.link)
+            self.log(f"훑기: 답장 {done}개 반영, {deferred}개 미룸, 질문 답 {answered}개")
+            if deferred or later:
+                self.retry = True
+        except Exception as e:
+            self.log(f"작업 실패 ({kind}): {type(e).__name__}: {e}")
+
+    def run_forever(self) -> None:
+        import threading
+        threading.Thread(target=self._worker, name="sb-bot-worker", daemon=True).start()
+        while True:
+            self.tick()
+            self._sleep(POLL_INTERVAL)
+
+
+def _run_works(cfg: Config, log: Callable[[str], None]) -> int:
+    from sb.messenger import works as wmod
+    from sb.messenger.works_api import WorksError, record_fault, works_service
+    try:
+        wmod.read_token(works_service(cfg.purpose))  # 토큰이 없으면 고칠 때까지 다시 뜨지 않는다
+        messenger = wmod.WorksMessenger(cfg, sb_home=SB_HOME, log=log)
+    except MessengerError as e:
+        log(f"Works 설정이 덜 돼 끝남: {e}")
+        if isinstance(e, WorksError):
+            record_fault(cfg, e, _now(), SB_HOME)
+        sys.stderr.write(f"sb bot: {e}\n")
+        return 0
+    try:
+        log(f"시작: {cfg.purpose}/{cfg.device} (Works)")
+        WorksBot(cfg, messenger, log=log, sb_home=SB_HOME).run_forever()
+    except Exception as e:
+        log(f"봇이 멈춤: {type(e).__name__}: {e}")
+        return 1
+    return 1
+
+
 def _config_path() -> Path:
     import os
 
@@ -698,11 +882,18 @@ def main(args: List[str]) -> int:
         sys.stderr.write(f"sb bot: {e}\n")
         return 0
     if args[0] == "doctor":
-        lines = doctor(cfg)
+        if isinstance(cfg.messenger, dict) and cfg.messenger.get("type") == "works":
+            from sb import works_cli
+            lines = works_cli.doctor(cfg)
+        else:
+            lines = doctor(cfg)
         sys.stdout.write("\n".join(lines) + "\n")
         return 0 if all(line.startswith("OK") for line in lines) else 1
-    if not isinstance(cfg.messenger, dict) or cfg.messenger.get("type") != "slack":
-        log("메신저가 Slack이 아니라 끝남 (config.json의 messenger)")
+    kind = cfg.messenger.get("type") if isinstance(cfg.messenger, dict) else None
+    if kind == "works":
+        return _run_works(cfg, log)
+    if kind != "slack":
+        log("메신저가 Slack·Works가 아니라 끝남 (config.json의 messenger)")
         return 0
     try:
         messenger = SlackMessenger(cfg)
@@ -762,6 +953,8 @@ def doctor(cfg: Config, *, token_reader: Optional[Callable] = None, api_factory:
         return f"{'OK' if good else 'FAIL'} {text}"
 
     conf = cfg.messenger if isinstance(cfg.messenger, dict) else {}
+    if not conf:
+        return [ok(False, "설정: config.json에 messenger 설정이 없음 (type slack 또는 works)")]
     if conf.get("type") != "slack":
         return [ok(False, "설정: config.json의 messenger.type이 slack이 아님")]
     lines = []

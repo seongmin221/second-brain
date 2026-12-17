@@ -83,6 +83,10 @@ class Report:
         refs = data.get("message_refs")
         old = data.get("message_ref")
         self.message_refs: List[str] = [str(r) for r in refs] if isinstance(refs, list) else ([str(old)] if old else [])
+        rooms = data.get("thread_rooms")
+        # Works: 보고 원글 키 → 스레드 방 (설계 6.3). Slack에서는 비어 있다
+        self.thread_rooms: Dict[str, str] = ({str(k): str(v) for k, v in rooms.items() if v}
+                                             if isinstance(rooms, dict) else {})
         if run_id is not None and not any(r.get("run_id") == run_id for r in self.runs):
             self.runs.append({"run_id": run_id, "device": device, "sb_version": __version__})
 
@@ -128,7 +132,7 @@ class Report:
         write_json(_json_path(self.cfg, self.date), {
             "v": 1, "date": self.date, "purpose": self.cfg.purpose, "runs": self.runs,
             "items": [asdict(i) for i in self.items], "failures": self.failures, "notes": self.notes,
-            "message_refs": self.message_refs})
+            "message_refs": self.message_refs, "thread_rooms": self.thread_rooms})
 
     def md_path(self) -> Path:
         return self.cfg.brain_root / "reports" / f"{self.date}.md"
@@ -139,9 +143,11 @@ class Report:
         atomic_write_text(path, self.render_markdown())
         return path
 
-    def add_message_ref(self, ref: str) -> None:
+    def add_message_ref(self, ref: str, thread_room: Optional[str] = None) -> None:
         if ref not in self.message_refs:
             self.message_refs.append(ref)
+        if thread_room:
+            self.thread_rooms[ref] = thread_room
         self._save()
 
     # ---- 글 ----
@@ -217,6 +223,22 @@ class Report:
 
 def load_items(cfg: Config, date: str) -> Dict[int, ReportItem]:
     return {i.n: i for i in Report(cfg, date, None, None).items if i.n}
+
+
+def thread_room_of(cfg: Config, ref: str) -> Optional[str]:
+    """Works 보고 원글 키의 스레드 방. 보고 JSON에 없으면 None."""
+    folder = reports_dir(cfg)
+    if not folder.is_dir():
+        return None
+    for path in sorted(folder.glob("*.json"), reverse=True):
+        try:
+            data = read_json(path)
+        except StateError:
+            continue
+        rooms = (data or {}).get("thread_rooms")
+        if isinstance(rooms, dict) and rooms.get(ref):
+            return str(rooms[ref])
+    return None
 
 
 def find_by_message_ref(cfg: Config, ref: str) -> Optional[str]:
