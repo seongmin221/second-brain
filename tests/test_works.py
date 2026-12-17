@@ -28,7 +28,8 @@ def cfg_with(tmp_path):
 
 @pytest.fixture
 def m(fake, cfg_with, tmp_path):
-    return WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sb_home=tmp_path / "sbhome")
+    return WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sleep=fake.advance,
+                          sb_home=tmp_path / "sbhome")
 
 
 def test_send_text_mentions_and_returns_key(m, fake):
@@ -118,7 +119,8 @@ def test_get_messenger_works(cfg_with, monkeypatch):
 def test_maybe_thread_reply_resolves_room_from_parent(m, fake, cfg_with, tmp_path):
     parent = m.send_text("요약")
     m.send_text("본문", thread=parent, mention=False)
-    fresh = WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sb_home=tmp_path / "sbhome")
+    fresh = WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sleep=fake.advance,
+                           sb_home=tmp_path / "sbhome")
     fake.drop_after_create("thread")
     key = fresh.send_text("되짚기", thread=parent)
     assert parse_key(key)[1] == fake.thread_room_of(parse_key(parent)[2])
@@ -141,7 +143,7 @@ def test_incomplete_read_is_network_error(fake):
 def _hooked(fake, cfg, sb_home):
     """새 프로세스처럼: 고장 기록을 쓰는 WorksApi를 단 메신저."""
     from sb.messenger.works_api import WorksApi
-    m = WorksMessenger(cfg, api=fake.api, wallclock=fake.now, sb_home=sb_home)
+    m = WorksMessenger(cfg, api=fake.api, wallclock=fake.now, sleep=fake.advance, sb_home=sb_home)
     m.api = WorksApi(fake.base, lambda: fake.token, opener=fake.http, clock=fake.now, sleep=fake.advance,
                      on_fault=m._on_fault)
     return m
@@ -168,3 +170,24 @@ def test_auth_fault_still_cleared_by_read(fake, cfg_with, tmp_path):
     record_fault(cfg, WorksError("list", "auth", 401), datetime.now().astimezone(), sb_home)
     _hooked(fake, cfg, sb_home).api.list("CH", base_sec=0)
     assert read_fault(cfg, sb_home) is None
+
+
+@pytest.mark.parametrize("delay", [1.5, 4.0])
+def test_maybe_lookup_waits_for_visibility(fake, cfg_with, tmp_path, delay):
+    """결과 불명 조회는 글이 목록에 보일 때까지 조금 기다린 뒤 찾는다(바로 찾으면 못 찾아 다시 보내게 된다)."""
+    fake.list_delay = delay
+    m = WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sleep=fake.advance,
+                       sb_home=tmp_path / "sbhome")
+    fake.drop_after_create("post")
+    key = m.send_text("보고")
+    assert parse_key(key)[2] == int(fake.room("CH")[-1]["messageId"]) and len(fake.sent()) == 1
+
+
+def test_maybe_lookup_gives_up_when_never_visible(fake, cfg_with, tmp_path):
+    fake.list_delay = 1000
+    m = WorksMessenger(cfg_with(WORKS_CONF), api=fake.api, wallclock=fake.now, sleep=fake.advance,
+                       sb_home=tmp_path / "sbhome")
+    fake.drop_after_create("post")
+    with pytest.raises(WorksError) as e:
+        m.send_text("보고")
+    assert e.value.sent == "maybe"

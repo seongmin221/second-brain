@@ -1060,7 +1060,8 @@ WORKS_CONF = {"type": "works", "base": "https://works.example.invalid/v1.0/", "c
 def works_env(env):
     env.cfg = Config("work", "mac-mini-user", env.brain, WORKS_CONF)
     env.fake = FakeWorks()
-    env.messenger = WorksMessenger(env.cfg, api=env.fake.api, wallclock=env.fake.now, sb_home=env.home)
+    env.messenger = WorksMessenger(env.cfg, api=env.fake.api, wallclock=env.fake.now, sleep=env.fake.advance,
+                                   sb_home=env.home)
     return env
 
 

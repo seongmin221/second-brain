@@ -99,7 +99,8 @@ def works_cli_world(tmp_path, monkeypatch):
     log_dir = tmp_path / "logs"
     monkeypatch.setattr(bot, "LOG_DIR", log_dir)
     monkeypatch.setattr(works_cli, "make_messenger",
-                        lambda cfg: WorksMessenger(cfg, api=fake.api, wallclock=fake.now, sb_home=tmp_path / "sbh"))
+                        lambda cfg: WorksMessenger(cfg, api=fake.api, wallclock=fake.now, sleep=fake.advance,
+                                                   sb_home=tmp_path / "sbh"))
     return SimpleNamespace(fake=fake, log_dir=log_dir, tmp=tmp_path)
 
 

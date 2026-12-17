@@ -5,6 +5,7 @@
 - 스레드 답글이 원글에 threadChannelId를 만들고, 답글 응답의 channelId는 스레드 방
 - 받은 content는 원문을 received에 두고, `<@X>`는 `@이름X`로 바꾼 뒤 escape를 풀어 저장한다
 - 2xx가 아니면 urllib.error.HTTPError, 한도 헤더 ratelimit-remaining·ratelimit-reset
+- list_delay초: 만든 글이 목록 읽기에 보이기까지의 지연(기본 0). 보내기 응답에는 바로 나온다
 """
 from __future__ import annotations
 
@@ -67,6 +68,7 @@ class FakeWorks:
         self._status: Dict[str, List[Tuple[int, dict]]] = {}
         self._drop: Dict[str, int] = {}
         self._thread_seq = 0
+        self.list_delay = 0.0
         self.api = WorksApi(self.base, lambda: self.token, opener=self.http, clock=self.now, sleep=self.advance)
 
     # ---- 시계 ----
@@ -88,7 +90,8 @@ class FakeWorks:
         sec = int(self.now()) if sec is None else int(sec)
         m = {"channelId": room, "messageId": str(len(lst) + 1), "messageType": type_, "messageStatus": "NORMAL",
              "sender": {"id": sender, "type": sender_type}, "content": content,
-             "createdTime": datetime.fromtimestamp(sec, KST).strftime("%Y-%m-%dT%H:%M:%S+09:00"), "_sec": sec}
+             "createdTime": datetime.fromtimestamp(sec, KST).strftime("%Y-%m-%dT%H:%M:%S+09:00"), "_sec": sec,
+             "_at": self.now()}
         lst.append(m)
         return m
 
@@ -190,7 +193,8 @@ class FakeWorks:
             bt = q.get("baseTime")
             base_sec = int(datetime.fromisoformat(bt).timestamp()) if bt else 0
             offset = 0
-        msgs = sorted((m for m in self.rooms[room] if m["_sec"] >= base_sec),
+        seen = self.now() - self.list_delay
+        msgs = sorted((m for m in self.rooms[room] if m["_sec"] >= base_sec and m["_at"] <= seen),
                       key=lambda m: (m["_sec"], int(m["messageId"])))
         page = msgs[offset:offset + count]
         nxt = f"{base_sec}:{offset + count}" if offset + count < len(msgs) else None

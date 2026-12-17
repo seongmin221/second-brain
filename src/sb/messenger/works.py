@@ -8,7 +8,8 @@
 - 2,000자(escape 뒤)를 넘으면 줄 경계에서 나눠 (k/n)을 붙인다.
 - 메시지 키 W:<초>:<방>:<messageId>. 스레드 답글 응답의 channelId(스레드 방)를 thread_rooms에 둔다.
 - 결과 불명이면 보낸 시각 −1초 ~ +120초 안의 보내는 계정 글에서 같은 본문을 찾는다(같은 프로세스 안이라 본문을 직접
-  비교한다. 설계 6.4의 HMAC 지문 대신, 계획의 판단).
+  비교한다. 설계 6.4의 HMAC 지문 대신, 계획의 판단). 만든 글이 목록에 보이기까지 늦을 수 있어 LOOKUP_SETTLE초씩
+  기다린 뒤 찾는다(못 찾으면 한 번 더 기다려 찾는다).
 - 응답 작성자가 sender가 아니면(다른 계정 토큰) 이 프로세스는 더 보내지 않는다. 다른 계정 토큰도 읽기는 성공하므로
   wrong-sender 기록은 읽기 성공으로 지우지 않고, 작성자가 맞는 보내기가 성공해야 지운다.
 """
@@ -28,6 +29,7 @@ from sb.messenger.works_msg import WMsg, escape, parse_key, read_msg, split_chun
 LOOKUP_BEFORE = 1
 LOOKUP_AFTER = 120
 LOOKUP_PAGES = 3
+LOOKUP_SETTLE = (2.0, 5.0)
 FIELDS = ("base", "channel", "user", "sender")
 
 
@@ -100,7 +102,12 @@ class WorksMessenger:
         except WorksError as e:
             if e.sent != "maybe":
                 raise
-            found = self._lookup(plain, mentioned, parent_key, sent_at)
+            found = None
+            for settle in LOOKUP_SETTLE:
+                self.sleep(settle)
+                found = self._lookup(plain, mentioned, parent_key, sent_at)
+                if found is not None:
+                    break
             if found is None:
                 raise
             resp = found
