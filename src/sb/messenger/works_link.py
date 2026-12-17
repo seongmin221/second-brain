@@ -274,17 +274,24 @@ class WorksPoller:
         self.days = days
         self.read_budget = read_budget
         self._reading = threading.Lock()
+        self._looked: dict = {}  # 원글 키 → 최상위에서 마지막으로 찾아본 시각 (방 찾기 차례)
 
     def _discover(self, state: dict, refs: List[str]) -> None:
-        secs = [p[0] for p in (parse_key(r) for r in refs) if p is not None]
+        """방을 모르는 원글들의 threadChannelId를 채널 최상위 1쪽에서 찾는다. 쪽의 시작은 가장 오래 안 본 원글이다
+        (가장 옛 원글에 고정하면, 답 없는 옛 질문 뒤로 TOP_COUNT개 넘게 지난 원글을 못 찾는다)."""
+        secs = {r: p[0] for r, p in ((r, parse_key(r)) for r in refs) if p is not None}
         if not secs:
             return
+        start = min(secs, key=lambda r: (self._looked.get(r, 0.0), secs[r]))
         channel = self.link.messenger.channel()
-        msgs, _ = self.link.messenger.api.list(channel, base_sec=min(secs), count=TOP_COUNT, wait=False)
-        wanted = set(refs)
+        msgs, _ = self.link.messenger.api.list(channel, base_sec=secs[start], count=TOP_COUNT, wait=False)
+        now = self.wallclock()
+        self._looked[start] = now
         for w in (read_msg(m, channel) for m in msgs):
-            if w is not None and w.key in wanted and w.thread_room:
-                state["rooms"][w.key] = w.thread_room
+            if w is not None and w.key in secs:
+                self._looked[w.key] = now
+                if w.thread_room:
+                    state["rooms"][w.key] = w.thread_room
 
     def _drive_refs(self, today: str) -> Tuple[List[Tuple[str, Optional[str]]], List[Tuple[str, Optional[str]]]]:
         """드라이브(질문·보고 JSON)에서 (질문 원글, 방)과 (보고 원글, 방). 작업 스레드에서 돈다."""

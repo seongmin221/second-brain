@@ -34,7 +34,7 @@ class PollWorld:
         return self
 
     def with_open_questions(self, n):
-        for k in range(n):
+        for k in range(len(self.question_ids), len(self.question_ids) + n):
             q = Question(f"demote-20261207-q{k:03d}", "demote", f"Q{k}?", (("demote", "내리기"), ("keep", "유지")))
             record_question(self.w.cfg, q)
             ref = self.w.m.ask(q)
@@ -211,3 +211,19 @@ def test_gone_room_does_not_take_a_slot_every_round(poll_world):
         w.fake.advance(30)
     assert reads <= 2
     assert all(c.get("full") for room, c in w.cursors()["cursors"].items() if room != "nope")
+
+
+def test_question_found_past_first_top_level_page(poll_world):
+    """방을 모르는 질문 찾기가 최상위 1쪽(100개)에 갇히지 않는다: 답 없는 옛 질문 뒤 100개 넘게 지나 물은 질문도 찾는다."""
+    w = poll_world.with_open_questions(1)  # 아직 답이 없는 옛 질문
+    for i in range(120):
+        w.fake.says(f"잡담 {i}", sender="UOTHER")
+    w.fake.advance(5)
+    w.with_open_questions(1)
+    w.fake.says("1", thread=w.question_ids[1])
+    w.fake.advance(5)
+    jobs = []
+    for _ in range(4):
+        jobs += w.poller.round(TODAY)
+        w.fake.advance(30)
+    assert [(k, r.text) for k, r in jobs] == [("answer", "1")]
