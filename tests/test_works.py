@@ -191,3 +191,11 @@ def test_maybe_lookup_gives_up_when_never_visible(fake, cfg_with, tmp_path):
     with pytest.raises(WorksError) as e:
         m.send_text("보고")
     assert e.value.sent == "maybe"
+
+
+@pytest.mark.parametrize("text", ["", "  \n  "])
+def test_blank_unmentioned_text_not_sent(m, fake, text):
+    """공백만 있는 글은 Works가 400을 낸다: 호출 전에 막는다."""
+    with pytest.raises(MessengerError) as e:
+        m.send_text(text, thread=None, mention=False)
+    assert not isinstance(e.value, WorksError) and fake.calls == []

@@ -121,7 +121,7 @@ def _cut(line: str, room: int) -> Tuple[str, str]:
 
 def split_chunks(text: str, max_len: int = WORKS_MAX, head_room: int = 0) -> List[str]:
     """escape 전 글 → 조각들. 각 조각은 머리 (k/n)와 head_room까지 넣어 escape 뒤 max_len 안이다.
-    줄 경계에서 자르고 한 줄이 넘으면 코드 포인트로 자른다. 경계의 빈 줄은 버린다."""
+    줄 경계에서 자르고 한 줄이 넘으면 코드 포인트로 자른다. 경계의 빈 줄과 공백만 남은 조각은 버린다."""
     limit = max_len - head_room
     if works_len(text) <= limit:
         return [text]
@@ -135,7 +135,7 @@ def split_chunks(text: str, max_len: int = WORKS_MAX, head_room: int = 0) -> Lis
             nonlocal cur
             if cur is not None:
                 v = cur.strip("\n")
-                if v:
+                if v.strip():
                     parts.append(v)
             cur = None
 
@@ -146,7 +146,8 @@ def split_chunks(text: str, max_len: int = WORKS_MAX, head_room: int = 0) -> Lis
             push()
             while works_len(line) > room:
                 a, line = _cut(line, room)
-                parts.append(a)
+                if a.strip():
+                    parts.append(a)
             cur = line
         push()
         if len(str(len(parts))) <= digits:

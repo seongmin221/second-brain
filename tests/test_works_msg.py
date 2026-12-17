@@ -54,3 +54,10 @@ def test_split_long_single_line_and_drops_boundary_blanks():
 def test_to_plain_report_syntax():
     md = "# 2026-12-16 보고 (회사)\n\n## 단기기억\n### 교훈\n1. [[노트]] — 이유\n- 기기 m"
     assert to_plain(md) == "■ 2026-12-16 보고 (회사)\n\n[단기기억]\n[교훈]\n1. 「노트」 — 이유\n· 기기 m"
+
+
+def test_split_drops_whitespace_only_chunks():
+    from sb.messenger.works_msg import split_chunks
+    parts = split_chunks("가" * 1990 + "\n" + " " * 1993 + "\n" + "나")
+    assert all(p.split("\n", 1)[1].strip() for p in parts)
+    assert parts[-1].endswith("나") and parts[0].startswith("(1/2)\n")

@@ -87,6 +87,8 @@ class WorksMessenger:
         skip: 이미 간 앞 조각 수(끊긴 되짚기를 이어 보낼 때). 그 조각들은 보내지 않는다."""
         head = self._head() if mention else ""
         parts = self.parts(text, mention)[skip:]
+        if not parts or not (head or text.strip()):  # 공백만 있는 글은 Works가 400을 낸다
+            raise MessengerError("보낼 글이 비어 있음")
         keys = [self._post_one(head + escape(p), p, parent_key, mention).key for p in parts]
         return keys[0]
 
