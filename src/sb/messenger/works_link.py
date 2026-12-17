@@ -431,7 +431,7 @@ class WorksPoller:
                     self.link.log(f"폴링: 방을 읽지 못함 ({kind}): {e}")
                     if getattr(e, "transient", False):
                         break
-                    if getattr(e, "kind", None) == "gone":  # 사라진 방: 물러나 다른 방의 칸을 차지하지 않는다
+                    if getattr(e, "kind", None) in ("gone", "scope"):  # 사라진 방·접근 못 하는 방: 물러나 다른 방의 칸을 차지하지 않는다
                         gone = int(cur.get("gone") or 0) + 1
                         state["cursors"][room] = {**cur, "gone": gone, "read_at": now,
                                                   "skip_until": now + min(GONE_BACKOFF * 2 ** (gone - 1),

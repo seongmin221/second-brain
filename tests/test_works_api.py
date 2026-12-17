@@ -235,6 +235,35 @@ def test_fault_backoff_ends_and_success_resets(fake):
     api.list("CH", base_sec=0, wait=False)
 
 
+
+def test_scope_fault_on_one_call_does_not_hold_other_calls(fake):
+    """403(scope)은 그 방만의 문제일 수 있다: 봇 전체를 물러나게 하지 않는다(리뷰 12-17 #3). 물러나기는 401·토큰 없음만."""
+    fake.next_status("list", 403)
+    with pytest.raises(WorksError) as e:
+        fake.api.list("CH", base_sec=0, wait=False)
+    assert e.value.kind == "scope"
+    n = len(fake.calls)
+    fake.api.post("CH", "다른 호출은 바로 간다")
+    assert len(fake.calls) == n + 1
+
+
+def test_fault_drops_cached_token_so_fixed_token_is_read(fake):
+    """고장 뒤에는 토큰을 다시 읽는다: 403 뒤 사용자가 고친 토큰을 재시작 없이 쓴다(리뷰 12-17 #2)."""
+    reads = []
+
+    def reader():
+        reads.append(1)
+        return fake.token
+    api = WorksApi(fake.base, reader, opener=fake.http, clock=fake.now, sleep=fake.advance)
+    fake.next_status("list", 403)
+    with pytest.raises(WorksError):
+        api.list("CH", base_sec=0, wait=False)
+    assert len(reads) == 1
+    fake.advance(600)
+    api.list("CH", base_sec=0, wait=False)
+    assert len(reads) == 2
+
+
 def test_no_token_backs_off_keychain_reads(fake):
     reads = []
 

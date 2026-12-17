@@ -34,6 +34,13 @@ _REASONS = {DATALESS: "내려받지 못함", TIMEOUT: "시간 초과"}
 
 _workers: List[threading.Thread] = []
 
+
+def _track(worker: threading.Thread) -> None:
+    """worker를 _workers에 올린다. 끝난 스레드는 먼저 뺀다: 상주 봇이 30초마다 부르므로 쌓이면 안 된다(리뷰 12-17 #1).
+    reads_pending은 살아 있는 스레드만 보므로 hook 동작은 같다."""
+    _workers[:] = [w for w in _workers if w.is_alive()]
+    _workers.append(worker)
+
 CONTEXT_LIMIT = 9500
 TRUNCATED = "…(잘림)"
 
@@ -107,7 +114,7 @@ def read_sources(brain_root: Path, paths: List[Path], budget: float) -> Dict[Pat
                 results[p] = (ERROR, type(e).__name__)
 
     worker = threading.Thread(target=work, name="sb-read", daemon=True)
-    _workers.append(worker)
+    _track(worker)
     worker.start()
     worker.join(budget)
     return {p: results.get(p, (TIMEOUT, None)) for p in paths}
@@ -144,7 +151,7 @@ def call_within(fn: Callable[[], object], budget: float, name: str = "sb-check",
                 pass
 
     worker = threading.Thread(target=work, name=name, daemon=True)
-    _workers.append(worker)
+    _track(worker)
     worker.start()
     worker.join(budget)
     with guard:  # join이 끝난 뒤 worker가 막 끝냈을 수 있으므로, 포기 여부를 worker와 같은 자물쇠 안에서 정한다

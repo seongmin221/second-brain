@@ -69,6 +69,7 @@ class FakeWorks:
         self._drop: Dict[str, int] = {}
         self._thread_seq = 0
         self.list_delay = 0.0
+        self.forbidden: set = set()  # list가 403인 방 (보내는 계정이 그 방에 접근할 수 없음)
         self.api = WorksApi(self.base, lambda: self.token, opener=self.http, clock=self.now, sleep=self.advance)
 
     # ---- 시계 ----
@@ -184,6 +185,8 @@ class FakeWorks:
                      status)
 
     def _list(self, room: str, q: dict) -> _Resp:
+        if room in self.forbidden:
+            raise self._error("x", 403)
         if room not in self.rooms:
             raise self._error("x", 404)
         count = int(q.get("count", "100"))

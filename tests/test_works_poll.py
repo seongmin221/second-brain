@@ -213,6 +213,24 @@ def test_gone_room_does_not_take_a_slot_every_round(poll_world):
     assert all(c.get("full") for room, c in w.cursors()["cursors"].items() if room != "nope")
 
 
+
+def test_forbidden_room_backs_off_and_others_still_read(poll_world):
+    """403인 방도 404 방처럼 그 방만 물러난다: 매 바퀴 첫 차례로 다시 걸려 다른 방을 막지 않는다(리뷰 12-17 #3)."""
+    w = poll_world.with_reports(2)
+    rooms = [room for room in w.fake.rooms if room != "CH"]
+    bad = rooms[0]
+    w.fake.forbidden.add(bad)
+    reads, others = 0, 0
+    for _ in range(20):  # 10분
+        n = len(w.fake.calls)
+        w.poller.round(TODAY)
+        got = w.fake.calls[n:]
+        reads += got.count(("list", bad))
+        others += sum(1 for c in got if c[0] == "list" and c[1] not in (bad, "CH"))
+        w.fake.advance(30)
+    assert reads <= 2 and others > 0
+
+
 def test_question_found_past_first_top_level_page(poll_world):
     """방을 모르는 질문 찾기가 최상위 1쪽(100개)에 갇히지 않는다: 답 없는 옛 질문 뒤 100개 넘게 지나 물은 질문도 찾는다."""
     w = poll_world.with_open_questions(1)  # 아직 답이 없는 옛 질문

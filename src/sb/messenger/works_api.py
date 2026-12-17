@@ -5,8 +5,10 @@
 - 결과: 성공이면 응답 JSON, 실패면 WorksError(sent: no = 확실히 안 감, maybe = 결과 불명).
 - 토큰은 Keychain에서만 읽고 로그·예외 문구·repr에 넣지 않는다. 로그에는 호출 종류·상태 코드·걸린 시간·남은 한도만.
 - 고장(401·403·토큰 없음·다른 계정)은 on_fault(err), 성공은 on_fault(None)으로 알린다(설계 6.10).
-- 고장 뒤 물러나기: 고장이 나면 FAULT_BACKOFF초(고장이 이어질 때마다 두 배, 최대 FAULT_BACKOFF_MAX초) 동안 이
-  프로세스의 호출은 HTTP·Keychain 없이 같은 고장을 낸다. 끝나면 토큰을 다시 읽어 한 번 해 보고, 성공하면 처음으로 돌아간다.
+- 고장 뒤 물러나기: 토큰 전체 고장(401·토큰 없음, HOLD_KINDS)이 나면 FAULT_BACKOFF초(이어질 때마다 두 배, 최대
+  FAULT_BACKOFF_MAX초) 동안 이 프로세스의 호출은 HTTP·Keychain 없이 같은 고장을 낸다. 끝나면 토큰을 다시 읽어 한 번 해 보고,
+  성공하면 처음으로 돌아간다. 403(scope)은 그 방만의 문제일 수 있어 물러나지 않는다(방은 폴러가 따로 쉬게 한다).
+- 어떤 고장이든 토큰 캐시를 비운다: 사용자가 Keychain의 토큰을 고치면 다음 호출이 새 토큰을 읽는다.
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ FAULT_BACKOFF_MAX = 600.0
 
 TRANSIENT_KINDS = frozenset({"ratelimited", "server", "network", "budget"})
 FAULT_KINDS = frozenset({"auth", "scope", "no-token", "wrong-sender"})
+HOLD_KINDS = frozenset({"auth", "no-token"})  # 토큰 전체가 안 되는 고장만 프로세스 전체를 물러나게 한다
 
 
 class WorksError(MessengerError):
@@ -170,8 +173,10 @@ class WorksApi:
             if err is None:
                 self._held, self._backoff = None, FAULT_BACKOFF
             else:
-                self._held, self._held_until = err, self._clock() + self._backoff
-                self._backoff = min(self._backoff * 2, FAULT_BACKOFF_MAX)
+                self._token = None  # 고친 토큰을 재시작 없이 읽는다 (리뷰 12-17 #2)
+                if err.kind in HOLD_KINDS:
+                    self._held, self._held_until = err, self._clock() + self._backoff
+                    self._backoff = min(self._backoff * 2, FAULT_BACKOFF_MAX)
         if self._on_fault is None or (err is None and self._clean):
             return
         try:
